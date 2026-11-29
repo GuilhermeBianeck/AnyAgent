@@ -11,6 +11,8 @@
 **Competitor to beat:** MCPJungle (941 GitHub stars, Go-based MCP gateway/registry). They aggregate existing MCP servers. We wrap arbitrary processes into MCP tools. Different but adjacent.
 
 > **Status, November 2026.** The window above has closed for Claude-only users: Anthropic shipped Remote Control (Feb) and self-hosted environments with cross-session messaging (Aug). The model-agnostic, self-hosted position remains open. The November requirements refresh ([`REQUIREMENTS-2026-11.md`](REQUIREMENTS-2026-11.md)) shipped MCP 2026-07-28 support, agent definition pinning, scoped tokens, an MCP audit log, task cancel/progress, and A2A, which brings Phase 6.2 forward. Checkboxes below are updated where the code confirms them.
+>
+> **Interface (proposed).** [`PRD-v3-operator-console.md`](PRD-v3-operator-console.md) proposes AnyAgent Console, an iOS-style phone and web interface served by the hub, after a round of core fixes. It would replace item 1.3 below and reverse the "Mobile app" and "Complex UI" lines under "What NOT to Build" only if the owner approves its decisions OWN-01 and OWN-11. Until then those lines stand.
 
 ---
 
