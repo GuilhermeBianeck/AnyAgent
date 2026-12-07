@@ -1,4 +1,4 @@
-# Build every package and run the hub test suite on each push and PR.
+# Build, audit, and test every package on each push and PR.
 # Release binaries are built separately by release.yml on version tags.
 
 name: ci
@@ -15,10 +15,10 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           # node:sqlite needs >= 22.5
           node-version: '22.x'
@@ -27,23 +27,42 @@ jobs:
             hub/package-lock.json
             sdk/package-lock.json
             worker/package-lock.json
+            cli/package-lock.json
 
-      - name: SDK — install + build
+      - name: SDK — install, build, audit, test
         working-directory: sdk
-        run: npm ci && npm run build
+        run: |
+          npm ci
+          npm run build
+          npm audit --omit=dev --audit-level=high
+          npm test
 
-      - name: Hub — install + build
+      - name: Hub — install, build, typecheck tests, audit, test
         working-directory: hub
-        run: npm ci && npm run build
+        run: |
+          npm ci
+          npm run build
+          npm run typecheck:test
+          npm audit --omit=dev --audit-level=high
+          npm test
 
-      - name: Hub — typecheck tests
-        working-directory: hub
-        run: npm run typecheck:test
-
-      - name: Hub — test
-        working-directory: hub
-        run: npm test
-
-      - name: Worker — install + build
+      - name: Worker — install, build, audit, test
         working-directory: worker
-        run: npm ci && npm run build
+        run: |
+          npm ci
+          npm run build
+          npm audit --omit=dev --audit-level=high
+          npm test
+
+      - name: CLI — install, typecheck, bundle, audit, test
+        working-directory: cli
+        run: |
+          npm ci
+          npm run build
+          npm audit --omit=dev --audit-level=high
+          npm test
+
+      - name: Shell scripts — syntax check
+        run: |
+          bash -n setup.sh quickstart.sh add-worker.sh \
+            packaging/sea/install.sh packaging/sea/build.sh packaging/install-service.sh

@@ -13,7 +13,30 @@ GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 CYAN='\033[0;36m'
 RED='\033[0;31m'
+DIM='\033[2m'
 NC='\033[0m'
+
+# Portable timeout helper (macOS ships without GNU `timeout`).
+run_with_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@" &
+    local pid=$!
+    ( sleep "$secs" && kill "$pid" 2>/dev/null ) &
+    local killer=$!
+    wait "$pid" 2>/dev/null || true
+    kill "$killer" 2>/dev/null || true
+    wait "$killer" 2>/dev/null || true
+  fi
+}
+
+read_env_val() {
+  local file="$1" key="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
 
 NONINTERACTIVE=0
 VERIFY=0
@@ -148,27 +171,55 @@ else
   fi
 fi
 
-# --- Step 3: Auto-generate secrets -------------------------------------------
+# --- Step 3: Reuse or auto-generate secrets (non-destructive on re-run, V19) -
 
-WS_SECRET=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
-MCP_TOKEN=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
-echo ""
-echo -e "${GREEN}✓${NC} Generated WS_SECRET and MCP_TOKEN"
+EXISTING_WS_SECRET="$(read_env_val hub/.env WS_SECRET)"
+EXISTING_MCP_TOKEN="$(read_env_val hub/.env MCP_TOKEN)"
+EXISTING_WS_PORT="$(read_env_val hub/.env WS_PORT)"
+EXISTING_MCP_PORT="$(read_env_val hub/.env MCP_PORT)"
+EXISTING_MCP_HOST="$(read_env_val hub/.env MCP_HOST)"
+
+if [ -n "$EXISTING_WS_SECRET" ]; then
+  WS_SECRET="$EXISTING_WS_SECRET"
+  echo ""
+  echo -e "${GREEN}✓${NC} Reusing existing WS_SECRET from hub/.env"
+else
+  WS_SECRET=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
+  echo ""
+  echo -e "${GREEN}✓${NC} Generated WS_SECRET"
+fi
+
+if [ -n "$EXISTING_MCP_TOKEN" ]; then
+  MCP_TOKEN="$EXISTING_MCP_TOKEN"
+  echo -e "${GREEN}✓${NC} Reusing existing MCP_TOKEN from hub/.env"
+else
+  MCP_TOKEN=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
+  echo -e "${GREEN}✓${NC} Generated MCP_TOKEN"
+fi
+
+WS_PORT="${EXISTING_WS_PORT:-8080}"
+MCP_PORT="${EXISTING_MCP_PORT:-3000}"
 
 # --- Step 4: Write .env ------------------------------------------------------
 
 echo ""
 echo -e "${BOLD}Step 3: Installing hub...${NC}"
 
-{
-  [ -n "$BOT_TOKEN" ] && printf 'BOT_TOKEN=%s\n' "$BOT_TOKEN"
-  printf 'ALLOWED_USER_ID=%s\n' "$ALLOWED_USER_ID"
-  printf 'WS_PORT=8080\n'
-  printf 'WS_SECRET=%s\n' "$WS_SECRET"
-  printf 'MCP_PORT=3000\n'
-  printf 'MCP_TOKEN=%s\n' "$MCP_TOKEN"
-} > hub/.env
-chmod 600 hub/.env
+(
+  umask 077
+  mkdir -p hub/data hub/logs
+  chmod 700 hub/data hub/logs
+  {
+    [ -n "$BOT_TOKEN" ] && printf 'BOT_TOKEN=%s\n' "$BOT_TOKEN"
+    printf 'ALLOWED_USER_ID=%s\n' "$ALLOWED_USER_ID"
+    printf 'WS_PORT=%s\n' "$WS_PORT"
+    printf 'WS_SECRET=%s\n' "$WS_SECRET"
+    printf 'MCP_PORT=%s\n' "$MCP_PORT"
+    [ -n "$EXISTING_MCP_HOST" ] && printf 'MCP_HOST=%s\n' "$EXISTING_MCP_HOST"
+    printf 'MCP_TOKEN=%s\n' "$MCP_TOKEN"
+  } > hub/.env
+  chmod 600 hub/.env
+)
 
 # --- Step 5: Install + build --------------------------------------------------
 
@@ -183,14 +234,16 @@ echo -e "${GREEN}✓${NC} Hub built"
 if [ "$VERIFY" = "1" ]; then
   echo ""
   echo -e "${BOLD}Verifying hub boot (3s)...${NC}"
+  VERIFY_LOG="$PWD/hub/data/.verify.log"
+  (umask 077; : > "$VERIFY_LOG")
   # Start hub, wait for it to bind ports, then kill. If it crashes in 3s, setup failed.
-  (cd hub && timeout 3 node dist/index.js > /tmp/anyagent-verify.log 2>&1 &)
-  sleep 2
-  if grep -q "WebSocket gateway on port" /tmp/anyagent-verify.log; then
+  (cd hub && run_with_timeout 3 node dist/index.js < /dev/null > "$VERIFY_LOG" 2>&1) || true
+  if grep -q "WebSocket gateway on port" "$VERIFY_LOG"; then
     echo -e "${GREEN}✓${NC} Hub boots cleanly"
+    rm -f "$VERIFY_LOG"
   else
     echo -e "${RED}✗${NC} Hub failed to bind. Log:"
-    tail -20 /tmp/anyagent-verify.log
+    tail -20 "$VERIFY_LOG"
     die "Verification failed." "verify-failed"
   fi
 fi
@@ -230,7 +283,7 @@ echo -e "  1. In hub CLI:     ${CYAN}pair${NC}   (or ${CYAN}/pair${NC} in Telegr
 echo -e "  2. On that machine: ${CYAN}git clone <this-repo> && cd AnyAgent && ./add-worker.sh${NC}"
 echo ""
 echo -e "${BOLD}MCP clients (Claude Code, Cursor):${NC}"
-echo -e "  URL:    ${CYAN}http://${HUB_IP}:3000${NC}"
-echo -e "  Token:  see ${CYAN}hub/.env${NC} (MCP_TOKEN)"
-echo -e "  Health: ${CYAN}http://${HUB_IP}:3000/health${NC} (no auth)"
+echo -e "  Local URL: ${CYAN}http://127.0.0.1:${MCP_PORT}${NC}  ${DIM}(set MCP_HOST=0.0.0.0 in hub/.env for LAN access at http://${HUB_IP}:${MCP_PORT})${NC}"
+echo -e "  Token:     see ${CYAN}hub/.env${NC} (MCP_TOKEN)"
+echo -e "  Health:    ${CYAN}http://127.0.0.1:${MCP_PORT}/health${NC} (no auth)"
 echo ""

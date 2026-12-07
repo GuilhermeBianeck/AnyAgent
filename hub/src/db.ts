@@ -7,7 +7,7 @@
 // rather than `unknown[]`, and `.run().changes` is `number | bigint`. The `prep()`
 // helper below re-narrows both to the shapes our call sites were already using.
 import { DatabaseSync } from 'node:sqlite';
-import { mkdirSync } from 'fs';
+import { mkdirSync, chmodSync, existsSync } from 'fs';
 import { join } from 'path';
 import { createHash } from 'crypto';
 import type { NodeRow, PairCodeRow, AgentRow, SessionRow, DefaultAgentRow, TaskRow, TaskStatus, TaskSource, RoutingMethod } from './types.js';
@@ -19,7 +19,19 @@ import { dataDir as resolveDataDir } from './paths.js';
 const resolvedDataDir = resolveDataDir();
 mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
 
-const rawDb = new DatabaseSync(join(resolvedDataDir, 'anyagent.db'));
+const dbPath = join(resolvedDataDir, 'anyagent.db');
+const rawDb = new DatabaseSync(dbPath);
+// Harden SQLite mode explicitly (SEC-02, SEC-16, RT-11):
+// - foreign_keys: enforce node ownership at DB level
+// - WAL + busy_timeout: avoid SQLITE_BUSY across hub + CLI tools / backups
+// - secure_delete: overwrite deleted task intents/secrets on disk
+rawDb.exec(`
+  PRAGMA foreign_keys = ON;
+  PRAGMA journal_mode = WAL;
+  PRAGMA busy_timeout = 5000;
+  PRAGMA secure_delete = ON;
+`);
+try { if (existsSync(dbPath)) chmodSync(dbPath, 0o600); } catch { /* best effort */ }
 
 // Thin adapter — isomorphic to the API every call site in this file already uses.
 // Centralizing the `as unknown` casts + BigInt→number narrowing here keeps the
@@ -136,6 +148,26 @@ try { db.exec(`ALTER TABLE agents ADD COLUMN definition_hash TEXT NOT NULL DEFAU
 try { db.exec(`ALTER TABLE agents ADD COLUMN approved_hash TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE agents ADD COLUMN approved_json TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
 
+// Durable definition pins (SEC-01). Survives agent removal from a `declare`
+// payload so a compromised worker cannot bypass AR-3 in 2 frames by declaring
+// `agents: []` and then re-declaring a poisoned definition.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS agent_pins (
+    node_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    approved_hash TEXT NOT NULL,
+    approved_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (node_id, name),
+    FOREIGN KEY (node_id) REFERENCES nodes(node_id) ON DELETE CASCADE
+  );
+  INSERT OR IGNORE INTO agent_pins (node_id, name, approved_hash, approved_json)
+  SELECT a.node_id, a.name, a.approved_hash, a.approved_json
+  FROM agents a
+  JOIN nodes n ON n.node_id = a.node_id
+  WHERE a.approved_hash != '';
+`);
+
 // Session and default agent persistence
 db.exec(`
   CREATE TABLE IF NOT EXISTS sessions (
@@ -175,6 +207,16 @@ db.exec(`
 
 // `tasks` migrations — must run after the CREATE TABLE above.
 try { db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN token_label TEXT`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN approval_expires_at TEXT`); } catch { /* already exists */ }
+
+// Secondary indexes for hot queries (Phase 0 / storage hardening)
+db.exec(`
+  CREATE INDEX IF NOT EXISTS idx_tasks_node_status ON tasks(node_id, status);
+  CREATE INDEX IF NOT EXISTS idx_tasks_chat_created ON tasks(chat_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_tasks_token_status ON tasks(token_label, status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
+`);
 
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
 db.exec(`
@@ -188,6 +230,8 @@ db.exec(`
     last_used_at TEXT
   );
 `);
+try { db.exec(`ALTER TABLE mcp_tokens ADD COLUMN allow_context INTEGER NOT NULL DEFAULT 0`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE mcp_tokens ADD COLUMN node_bindings TEXT NOT NULL DEFAULT '{}'`); } catch { /* already exists */ }
 
 export interface McpTokenRow {
   id: number;
@@ -196,13 +240,29 @@ export interface McpTokenRow {
   /** '*' or a JSON array of allowlist entries ("name" or "name@alias"). */
   agents: string;
   readonly: number;
+  allow_context: number;
+  /** JSON map of alias -> immutable node_id resolved when the token was minted (SEC-06). */
+  node_bindings: string;
   created_at: string;
   last_used_at: string | null;
 }
 
-export function insertMcpToken(label: string, tokenSha256: string, agents: string, readonly: boolean): void {
-  db.prepare(`INSERT INTO mcp_tokens (label, token_sha256, agents, readonly) VALUES (?, ?, ?, ?)`)
-    .run(label, tokenSha256, agents, readonly ? 1 : 0);
+export function insertMcpToken(
+  label: string,
+  tokenSha256: string,
+  agents: string,
+  readonly: boolean,
+  opts?: { allowContext?: boolean; nodeBindings?: Record<string, string> },
+): void {
+  db.prepare(`INSERT INTO mcp_tokens (label, token_sha256, agents, readonly, allow_context, node_bindings) VALUES (?, ?, ?, ?, ?, ?)`)
+    .run(
+      label,
+      tokenSha256,
+      agents,
+      readonly ? 1 : 0,
+      opts?.allowContext ? 1 : 0,
+      JSON.stringify(opts?.nodeBindings ?? {}),
+    );
 }
 
 export function getMcpTokenByHash(tokenSha256: string): McpTokenRow | undefined {
@@ -241,7 +301,8 @@ export function deletePairCode(code: string): void {
 }
 
 export function deleteExpiredPairCodes(): void {
-  db.prepare(`DELETE FROM pair_codes WHERE expires_at < datetime('now')`).run();
+  // Normalize ISO 'T'/'Z' timestamps via SQLite datetime() so same-day expiry works (SEC-21).
+  db.prepare(`DELETE FROM pair_codes WHERE datetime(expires_at) < datetime('now')`).run();
 }
 
 // Node operations
@@ -293,8 +354,9 @@ export function insertNode(nodeId: string, publicKey: string, name?: string, des
 }
 
 export function updateNodeName(nodeId: string, name: string): void {
-  const alias = uniqueAlias(deriveAlias(name), nodeId);
-  db.prepare(`UPDATE nodes SET name = ?, alias = ? WHERE node_id = ?`).run(name, alias, nodeId);
+  // Freeze nodes.alias at pairing time so a compromised worker cannot hijack
+  // another machine's alias to defeat `name@alias` scoped tokens (SEC-06).
+  db.prepare(`UPDATE nodes SET name = ? WHERE node_id = ?`).run(name, nodeId);
 }
 
 export function updateNodeDescription(nodeId: string, description: string): void {
@@ -401,15 +463,49 @@ export function upsertAgent(name: string, nodeId: string, binary: string, args: 
   insertDeclaredAgent(nodeId, name, def, true);
 }
 
-export function insertDeclaredAgent(nodeId: string, name: string, def: AgentDefinition, approved: boolean): void {
+export interface AgentPinRow {
+  node_id: string;
+  name: string;
+  approved_hash: string;
+  approved_json: string;
+  updated_at: string;
+}
+
+export function getAgentPin(nodeId: string, name: string): AgentPinRow | undefined {
+  return db.prepare(`SELECT * FROM agent_pins WHERE node_id = ? AND name = ?`).get(nodeId, name) as AgentPinRow | undefined;
+}
+
+export function upsertAgentPin(nodeId: string, name: string, approvedHash: string, approvedJson: string): void {
+  if (!approvedHash) return;
+  db.prepare(
+    `INSERT INTO agent_pins (node_id, name, approved_hash, approved_json, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(node_id, name) DO UPDATE SET
+       approved_hash = excluded.approved_hash,
+       approved_json = excluded.approved_json,
+       updated_at = datetime('now')`
+  ).run(nodeId, name, approvedHash, approvedJson);
+}
+
+export function insertDeclaredAgent(
+  nodeId: string,
+  name: string,
+  def: AgentDefinition,
+  approved: boolean,
+  priorPin?: { approved_hash: string; approved_json: string },
+): void {
   const hash = definitionHash(def);
+  const defJson = definitionJson(def);
+  const approvedHash = approved ? hash : (priorPin?.approved_hash ?? '');
+  const approvedJson = approved ? defJson : (priorPin?.approved_json ?? '');
   db.prepare(
     `INSERT INTO agents (name, node_id, binary, args_json, description, capabilities, context_aware, definition_hash, approved_hash, approved_json)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name, nodeId, def.binary, JSON.stringify(def.args), def.description, JSON.stringify(def.capabilities),
-    def.contextAware ? 1 : 0, hash, approved ? hash : '', approved ? definitionJson(def) : '',
+    def.contextAware ? 1 : 0, hash, approvedHash, approvedJson,
   );
+  if (approved) upsertAgentPin(nodeId, name, hash, defJson);
 }
 
 /**
@@ -420,14 +516,19 @@ export function insertDeclaredAgent(nodeId: string, name: string, def: AgentDefi
  */
 export function updateDeclaredAgent(id: number, def: AgentDefinition, opts: { approve: boolean; resetTrust: boolean }): void {
   const hash = definitionHash(def);
+  const defJson = definitionJson(def);
   const sets = [
     'binary = ?', 'args_json = ?', 'description = ?', 'capabilities = ?', 'context_aware = ?', 'definition_hash = ?',
   ];
   const values: unknown[] = [def.binary, JSON.stringify(def.args), def.description, JSON.stringify(def.capabilities), def.contextAware ? 1 : 0, hash];
-  if (opts.approve) { sets.push('approved_hash = ?', 'approved_json = ?'); values.push(hash, definitionJson(def)); }
+  if (opts.approve) { sets.push('approved_hash = ?', 'approved_json = ?'); values.push(hash, defJson); }
   if (opts.resetTrust) sets.push('trusted = 0');
   values.push(id);
   db.prepare(`UPDATE agents SET ${sets.join(', ')} WHERE id = ?`).run(...values);
+  if (opts.approve) {
+    const row = db.prepare(`SELECT node_id, name FROM agents WHERE id = ?`).get(id) as { node_id: string; name: string } | undefined;
+    if (row) upsertAgentPin(row.node_id, row.name, hash, defJson);
+  }
 }
 
 export function deleteAgentById(id: number): void {
@@ -441,19 +542,48 @@ export function getAgentsByNodeIdAnyState(nodeId: string): AgentRow[] {
 
 /** Agents whose current definition differs from the approved one. */
 export function getPendingAgents(): AgentRow[] {
-  return db.prepare(`SELECT * FROM agents WHERE NOT (${APPROVED}) ORDER BY node_id, name`).all() as AgentRow[];
+  return db.prepare(
+    `SELECT a.* FROM agents a
+     JOIN nodes n ON n.node_id = a.node_id
+     WHERE n.approved = 1 AND NOT (a.${APPROVED})
+     ORDER BY a.node_id, a.name`
+  ).all() as AgentRow[];
 }
 
 export function getPendingAgentById(id: number): AgentRow | undefined {
-  return db.prepare(`SELECT * FROM agents WHERE id = ? AND NOT (${APPROVED})`).get(id) as AgentRow | undefined;
+  return db.prepare(
+    `SELECT a.* FROM agents a
+     JOIN nodes n ON n.node_id = a.node_id
+     WHERE a.id = ? AND n.approved = 1 AND NOT (a.${APPROVED})`
+  ).get(id) as AgentRow | undefined;
 }
 
-/** Approve the current definition of a quarantined agent. */
-export function approveAgentDefinition(id: number): boolean {
+/**
+ * Approve the current definition of a quarantined agent. When `expectedHash`
+ * is provided, refuses approval if the definition mutated between review and
+ * confirmation (TOCTOU protection, T17).
+ */
+export function approveAgentDefinition(id: number, expectedHash?: string): boolean {
   const row = db.prepare(`SELECT * FROM agents WHERE id = ?`).get(id) as AgentRow | undefined;
   if (!row || row.definition_hash === row.approved_hash) return false;
+  if (expectedHash && row.definition_hash !== expectedHash) return false;
+  const defJson = definitionJson(rowDefinition(row));
   db.prepare(`UPDATE agents SET approved_hash = definition_hash, approved_json = ? WHERE id = ?`)
-    .run(definitionJson(rowDefinition(row)), id);
+    .run(defJson, id);
+  upsertAgentPin(row.node_id, row.name, row.definition_hash, defJson);
+  return true;
+}
+
+/**
+ * Reject a quarantined agent definition: removes the pending row while
+ * preserving any prior pin in `agent_pins` so re-declaring the same change
+ * remains quarantined.
+ */
+export function rejectAgentDefinition(id: number, expectedHash?: string): boolean {
+  const row = db.prepare(`SELECT * FROM agents WHERE id = ?`).get(id) as AgentRow | undefined;
+  if (!row || row.definition_hash === row.approved_hash) return false;
+  if (expectedHash && row.definition_hash !== expectedHash) return false;
+  db.prepare(`DELETE FROM agents WHERE id = ?`).run(id);
   return true;
 }
 
@@ -503,12 +633,19 @@ export function getAgentByNameAndAlias(name: string, alias: string): AgentRow | 
  */
 export function getAgentByNameAndNode(name: string, nodeId: string): AgentRow | undefined {
   return db.prepare(
-    `SELECT * FROM agents WHERE name = ? AND node_id = ? AND ${APPROVED} LIMIT 1`
+    `SELECT a.* FROM agents a
+     JOIN nodes n ON n.node_id = a.node_id
+     WHERE a.name = ? AND a.node_id = ? AND n.approved = 1 AND a.${APPROVED}
+     LIMIT 1`
   ).get(name, nodeId) as AgentRow | undefined;
 }
 
 export function getAllAgents(): AgentRow[] {
-  return db.prepare(`SELECT * FROM agents WHERE ${APPROVED}`).all() as AgentRow[];
+  return db.prepare(
+    `SELECT a.* FROM agents a
+     JOIN nodes n ON n.node_id = a.node_id
+     WHERE n.approved = 1 AND a.${APPROVED}`
+  ).all() as AgentRow[];
 }
 
 // Session operations
@@ -555,10 +692,17 @@ export function deleteDefaultAgentByChatId(chatId: number): void {
 }
 
 // Task operations
-export function insertTask(taskId: string, source: TaskSource, intent: string, chatId?: number, retryCount?: number): void {
+export function insertTask(
+  taskId: string,
+  source: TaskSource,
+  intent: string,
+  chatId?: number,
+  retryCount?: number,
+  tokenLabel?: string,
+): void {
   db.prepare(
-    `INSERT INTO tasks (task_id, source, chat_id, intent, status, retry_count) VALUES (?, ?, ?, ?, 'submitted', ?)`
-  ).run(taskId, source, chatId ?? null, intent, retryCount ?? 0);
+    `INSERT INTO tasks (task_id, source, chat_id, intent, status, retry_count, token_label) VALUES (?, ?, ?, ?, 'submitted', ?, ?)`
+  ).run(taskId, source, chatId ?? null, intent, retryCount ?? 0, tokenLabel ?? null);
 }
 
 export function getTask(taskId: string): TaskRow | undefined {
@@ -567,7 +711,19 @@ export function getTask(taskId: string): TaskRow | undefined {
 
 const TERMINAL_STATUSES = TERMINAL_TASK_STATUSES;
 
-export function updateTaskStatus(taskId: string, status: TaskStatus, extra?: { agent_name?: string; node_id?: string; routing_method?: RoutingMethod; result_summary?: string; error?: string }): void {
+export function updateTaskStatus(
+  taskId: string,
+  status: TaskStatus,
+  extra?: {
+    agent_name?: string;
+    node_id?: string;
+    routing_method?: RoutingMethod;
+    result_summary?: string;
+    error?: string;
+    approval_expires_at?: string | null;
+  },
+): void {
+  const prev = db.prepare(`SELECT status, source FROM tasks WHERE task_id = ?`).get(taskId) as { status?: string; source?: string } | undefined;
   const sets = [`status = ?`, `updated_at = datetime('now')`];
   const values: unknown[] = [status];
   if (extra?.agent_name !== undefined) { sets.push('agent_name = ?'); values.push(extra.agent_name); }
@@ -575,13 +731,14 @@ export function updateTaskStatus(taskId: string, status: TaskStatus, extra?: { a
   if (extra?.routing_method !== undefined) { sets.push('routing_method = ?'); values.push(extra.routing_method); }
   if (extra?.result_summary !== undefined) { sets.push('result_summary = ?'); values.push(extra.result_summary); }
   if (extra?.error !== undefined) { sets.push('error = ?'); values.push(extra.error); }
+  if (extra?.approval_expires_at !== undefined) { sets.push('approval_expires_at = ?'); values.push(extra.approval_expires_at); }
   values.push(taskId);
   db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE task_id = ?`).run(...values);
 
-  // Emit terminal-state metrics + event log once per task
-  if (TERMINAL_STATUSES.includes(status)) {
-    const row = db.prepare(`SELECT source FROM tasks WHERE task_id = ?`).get(taskId) as { source?: string } | undefined;
-    const source = row?.source ?? 'unknown';
+  // Emit terminal-state metrics + event log ONCE per task (fixes RT-10 double-counting).
+  const wasAlreadyTerminal = prev?.status !== undefined && TERMINAL_STATUSES.includes(prev.status as TaskStatus);
+  if (TERMINAL_STATUSES.includes(status) && !wasAlreadyTerminal) {
+    const source = prev?.source ?? 'unknown';
     incTask(status, source);
     if (status === 'complete') {
       emitEvent('task.complete', { task_id: taskId });
@@ -609,6 +766,50 @@ export function getRecentCompletedTasksByChatId(chatId: number, limit: number = 
   return db.prepare(`SELECT * FROM tasks WHERE chat_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`).all(chatId, limit) as TaskRow[];
 }
 
+/**
+ * Scope-isolated recent completed tasks for spawn context (SEC-08 / RT-04).
+ * - MCP/A2A tokens see ONLY their own token_label's tasks (never admin/other tokens).
+ * - CLI (chatId=0, no tokenLabel) sees ONLY CLI tasks.
+ * - Telegram (chatId>0) sees ONLY that chat's tasks.
+ */
+export function getRecentCompletedTasksByScope(
+  chatId: number | null,
+  tokenLabel?: string | null,
+  limit: number = 5,
+): TaskRow[] {
+  if (tokenLabel) {
+    return db.prepare(
+      `SELECT * FROM tasks WHERE token_label = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+    ).all(tokenLabel, limit) as TaskRow[];
+  }
+  if (chatId === null || chatId === undefined) return [];
+  if (chatId === 0) {
+    return db.prepare(
+      `SELECT * FROM tasks WHERE source = 'cli' AND chat_id = 0 AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+    ).all(limit) as TaskRow[];
+  }
+  return getRecentCompletedTasksByChatId(chatId, limit);
+}
+
+export function getPendingApprovalTasks(limit: number = 20): TaskRow[] {
+  return db.prepare(
+    `SELECT * FROM tasks WHERE status = 'pending_approval' ORDER BY created_at DESC LIMIT ?`
+  ).all(limit) as TaskRow[];
+}
+
+export function expireStaleApprovals(): number {
+  const rows = db.prepare(
+    `SELECT task_id FROM tasks
+     WHERE status = 'pending_approval'
+       AND approval_expires_at IS NOT NULL
+       AND datetime(approval_expires_at) <= datetime('now')`
+  ).all() as Array<{ task_id: string }>;
+  for (const r of rows) {
+    updateTaskStatus(r.task_id, 'failed', { error: 'Approval timed out' });
+  }
+  return rows.length;
+}
+
 export function getQueuedTasksByNodeId(nodeId: string): TaskRow[] {
   return db.prepare(`SELECT * FROM tasks WHERE node_id = ? AND status = 'queued' ORDER BY created_at ASC`).all(nodeId) as TaskRow[];
 }
@@ -617,15 +818,20 @@ export function cleanOldTasks(daysToKeep: number = 30): void {
   db.prepare(`DELETE FROM tasks WHERE created_at < datetime('now', '-' || ? || ' days')`).run(daysToKeep);
 }
 
-// Startup cleanup: mark orphaned running/routed/pending_approval tasks as failed.
-// IMPORTANT: queued tasks are intentionally preserved — index.ts re-offers them to
-// workers via onWorkerOnline, so a hub restart doesn't lose queued work.
+// Startup cleanup: mark orphaned running/routed tasks as failed.
+// Unexpired pending_approval tasks (with persisted approval_expires_at > now)
+// and queued tasks are preserved across hub restarts (V5).
 export function failStaleTasks(): number {
-  const result = db.prepare(
+  const running = db.prepare(
     `UPDATE tasks SET status = 'failed', error = 'Hub restarted', updated_at = datetime('now')
-     WHERE status IN ('running', 'routed', 'pending_approval')`
+     WHERE status IN ('running', 'routed')`
   ).run();
-  return result.changes;
+  const expiredApprovals = db.prepare(
+    `UPDATE tasks SET status = 'failed', error = 'Hub restarted', updated_at = datetime('now')
+     WHERE status = 'pending_approval'
+       AND (approval_expires_at IS NULL OR datetime(approval_expires_at) <= datetime('now'))`
+  ).run();
+  return running.changes + expiredApprovals.changes;
 }
 
 export function clearAllSessions(): void {
@@ -637,9 +843,10 @@ export function getRunningTasksByNodeId(nodeId: string): TaskRow[] {
   return db.prepare(`SELECT * FROM tasks WHERE node_id = ? AND status = 'running'`).all(nodeId) as TaskRow[];
 }
 
-// Revoke a node — delete it and all its agents
+// Revoke a node — delete it, its agents, pins, and active sessions
 export function revokeNode(nodeId: string): boolean {
   deleteAgentsByNodeId(nodeId);
+  db.prepare(`DELETE FROM agent_pins WHERE node_id = ?`).run(nodeId);
   deleteSessionByNodeId(nodeId);
   const result = db.prepare(`DELETE FROM nodes WHERE node_id = ?`).run(nodeId);
   return result.changes > 0;
@@ -651,22 +858,32 @@ export function purgeTasksByChatId(chatId: number): number {
   return result.changes;
 }
 
-// Purge all tasks regardless of chat
+// Purge all tasks regardless of chat and compact SQLite pages (SEC-16)
 export function purgeAllTasks(): number {
   const result = db.prepare(`DELETE FROM tasks`).run();
+  try { db.exec(`VACUUM`); } catch { /* best effort */ }
   return result.changes;
 }
 
-// Approval config
+// Approval config — hub-wide policy stored at chat_id = 0 so Telegram /approve
+// and CLI approve govern MCP, A2A, CLI, and Telegram consistently (V3).
 export type ApprovalMode = 'off' | 'mcp' | 'always';
 
 export function getApprovalMode(chatId: number): ApprovalMode {
-  const row = db.prepare(`SELECT mode FROM approval_config WHERE chat_id = ?`).get(chatId) as { mode: string } | undefined;
-  return (row?.mode as ApprovalMode) ?? 'off';
+  const globalRow = db.prepare(`SELECT mode FROM approval_config WHERE chat_id = 0`).get() as { mode: string } | undefined;
+  if (globalRow?.mode) return globalRow.mode as ApprovalMode;
+  if (chatId !== 0) {
+    const legacyRow = db.prepare(`SELECT mode FROM approval_config WHERE chat_id = ?`).get(chatId) as { mode: string } | undefined;
+    if (legacyRow?.mode) return legacyRow.mode as ApprovalMode;
+  }
+  return 'off';
 }
 
 export function setApprovalMode(chatId: number, mode: ApprovalMode): void {
-  db.prepare(`INSERT OR REPLACE INTO approval_config (chat_id, mode) VALUES (?, ?)`).run(chatId, mode);
+  db.prepare(`INSERT OR REPLACE INTO approval_config (chat_id, mode) VALUES (0, ?)`).run(mode);
+  if (chatId !== 0) {
+    db.prepare(`INSERT OR REPLACE INTO approval_config (chat_id, mode) VALUES (?, ?)`).run(chatId, mode);
+  }
 }
 
 // Agent trust (skips per-task approval). Scoped to (name, node): trusting

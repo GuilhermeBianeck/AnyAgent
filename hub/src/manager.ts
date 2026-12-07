@@ -9,14 +9,16 @@ import {
   getAllNodes, getNodeById, getAgentByName, getAgentByNameAndNode, getAllAgents,
   nodeDisplayAlias,
   insertPairCode, insertTask, updateTaskStatus, getTask,
-  getQueuedTasksByNodeId, getRecentTasksByChatId,
-  purgeTasksByChatId, revokeNode as dbRevokeNode,
+  getQueuedTasksByNodeId, getRecentTasksByChatId, getRecentTasks as dbGetAllRecentTasks,
+  getRunningTasksByNodeId, getPendingApprovalTasks, expireStaleApprovals,
+  purgeTasksByChatId, purgeAllTasks, revokeNode as dbRevokeNode,
   getApprovalMode as dbGetApprovalMode, setApprovalMode as dbSetApprovalMode,
   isAgentTrusted as dbIsAgentTrusted, setAgentTrusted as dbSetAgentTrusted,
 } from './db.js';
 import {
   isNodeOnline,
   sendSpawn,
+  disconnectNode,
   approvePair as gwApprovePair,
   rejectPair as gwRejectPair,
   setActiveSession,
@@ -31,9 +33,20 @@ import {
 } from './gateway.js';
 import { isTerminalStatus } from './types.js';
 import { buildSpawnContext } from './context.js';
-import type { AgentRow, RoutingMethod, TaskRow } from './types.js';
+import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
 const MAX_QUEUE_DEPTH = parseInt(process.env.MAX_QUEUE_DEPTH ?? '3', 10);
+const APPROVAL_TIMEOUT_MS = (parseInt(process.env.APPROVAL_TIMEOUT_MINUTES ?? '15', 10) || 15) * 60 * 1000;
+
+const ROUTING_STOPWORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'your', 'our', 'can',
+  'you', 'please', 'help', 'use', 'want', 'need', 'just', 'make', 'all', 'are', 'was',
+  'were', 'will', 'would', 'could', 'should', 'have', 'has', 'had', 'not', 'but', 'out',
+]);
+
+function tokenize(text: string): string[] {
+  return text.toLowerCase().split(/[^a-z0-9_-]+/).filter(w => w.length >= 2 && !ROUTING_STOPWORDS.has(w));
+}
 
 // --- Result types (UI-agnostic, frontends render these) ---
 
@@ -84,18 +97,29 @@ export function findAgentByCapability(intent: string, allow?: (agent: AgentRow) 
   if (onlineAgents.length === 0) return { type: 'none', method: 'matched' };
   if (onlineAgents.length === 1) return { type: 'single', agent: onlineAgents[0], method: 'single' };
 
-  const intentWords = intent.toLowerCase().split(/\s+/);
+  const intentTokens = tokenize(intent);
   const scored: Array<{ agent: AgentRow; score: number }> = [];
 
   for (const agent of onlineAgents) {
     const capabilities: string[] = JSON.parse(agent.capabilities || '[]');
+    const descTokens = new Set(tokenize(agent.description || ''));
+    const nameLower = agent.name.toLowerCase();
     let score = 0;
-    for (const cap of capabilities) {
-      const capLower = cap.toLowerCase();
-      for (const word of intentWords) {
-        if (word.length >= 3 && (word.includes(capLower) || capLower.includes(word))) {
-          score++;
+
+    for (const word of intentTokens) {
+      if (word === nameLower) score += 5;
+      for (const cap of capabilities) {
+        const capLower = cap.toLowerCase();
+        // Exact token match or meaningful prefix (>=4 chars) — eliminates false
+        // substring hits like "for" matching "refactoring" (UX-11).
+        if (word === capLower) {
+          score += 3;
+        } else if (word.length >= 4 && capLower.length >= 4 && (capLower.startsWith(word) || word.startsWith(capLower))) {
+          score += 2;
         }
+      }
+      if (word.length >= 4 && descTokens.has(word)) {
+        score += 1;
       }
     }
     scored.push({ agent, score });
@@ -144,16 +168,21 @@ export function resolveShortFormAgent(name: string): AgentRow | undefined {
 
 // --- Task lifecycle ---
 
+export interface StartTaskOptions {
+  tokenLabel?: string | null;
+  allowContext?: boolean;
+  interactive?: boolean;
+  source?: TaskSource;
+}
+
 export function startAgentForTask(
   agent: AgentRow,
   taskId: string,
   intent: string,
   chatId: number,
-  routingMethod: RoutingMethod
+  routingMethod: RoutingMethod,
+  opts?: StartTaskOptions,
 ): TaskStartResult {
-  // Resolve the alias once up front so every outcome path carries it through
-  // to the UI without re-querying the DB. Falls back to a short node_id slice
-  // if the node row was somehow deleted mid-flight.
   const node = getNodeById(agent.node_id);
   const nodeAlias = node ? nodeDisplayAlias(node) : agent.node_id.replace(/^node_/, '').slice(0, 8);
   const result: TaskStartResult = { outcome: 'failed', taskId, agentName: agent.name, nodeAlias };
@@ -164,23 +193,35 @@ export function startAgentForTask(
     return result;
   }
 
-  // Approval gate
+  // Approval gate (V3, V4, V5):
+  // - Global hub-wide approval mode (set from either CLI or Telegram).
+  // - Mode 'mcp' gates ALL MCP and A2A calls (both routed and explicit per-agent tools).
+  // - Mode 'always' gates every task across all surfaces.
   const currentTask = getTask(taskId);
+  const source = opts?.source ?? currentTask?.source ?? 'cli';
+  const tokenLabel = opts?.tokenLabel !== undefined ? opts.tokenLabel : (currentTask?.token_label ?? null);
   const wasAlreadyApproved = currentTask?.status === 'submitted' && currentTask?.routing_method !== null;
   const approvalMode = dbGetApprovalMode(chatId);
+  const isRemoteApi = source === 'mcp' || source === 'a2a';
   const needsApproval =
     !wasAlreadyApproved &&
-    ((approvalMode === 'always') ||
-     (approvalMode === 'mcp' && routingMethod !== 'explicit' && routingMethod !== 'default'));
+    (approvalMode === 'always' || (approvalMode === 'mcp' && isRemoteApi));
+
   if (needsApproval && !dbIsAgentTrusted(agent.name, agent.node_id)) {
-    updateTaskStatus(taskId, 'pending_approval', { agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
-    // Auto-deny after 5 minutes
-    setTimeout(() => {
+    const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS).toISOString();
+    updateTaskStatus(taskId, 'pending_approval', {
+      agent_name: agent.name,
+      node_id: agent.node_id,
+      routing_method: routingMethod,
+      approval_expires_at: expiresAt,
+    });
+    const timer = setTimeout(() => {
       const t = getTask(taskId);
       if (t && t.status === 'pending_approval') {
         updateTaskStatus(taskId, 'failed', { error: 'Approval timed out' });
       }
-    }, 5 * 60 * 1000);
+    }, APPROVAL_TIMEOUT_MS);
+    timer.unref();
     result.outcome = 'pending_approval';
     return result;
   }
@@ -203,8 +244,16 @@ export function startAgentForTask(
   // Spawn
   const agentArgs: string[] = JSON.parse(agent.args_json);
   const isContextAware = agent.context_aware !== 0;
-  const spawnContext = isContextAware ? buildSpawnContext(chatId, intent) : intent;
-  const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext);
+  // Interactive sessions (`call`/`switch`) don't inject a one-shot task prompt.
+  const spawnContext = opts?.interactive
+    ? undefined
+    : isContextAware
+      ? buildSpawnContext(chatId, intent, { tokenLabel, allowContext: opts?.allowContext })
+      : intent;
+  const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
+    agentName: agent.name,
+    interactive: opts?.interactive,
+  });
   if (!ok) {
     updateTaskStatus(taskId, 'failed', { error: 'Failed to spawn', agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
     result.outcome = 'failed';
@@ -233,6 +282,10 @@ export function resolveTaskAgent(task: Pick<TaskRow, 'agent_name' | 'node_id'>):
 // --- Queue processing ---
 
 export function processNextQueued(nodeId: string): QueueProcessResult {
+  // Single-slot concurrency guard: never double-spawn onto an already-busy worker.
+  if (getActiveSession(nodeId)) return { outcome: 'empty' };
+  if (!isNodeOnline(nodeId)) return { outcome: 'empty' };
+
   while (true) {
     const queued = getQueuedTasksByNodeId(nodeId);
     if (queued.length === 0) return { outcome: 'empty' };
@@ -246,8 +299,13 @@ export function processNextQueued(nodeId: string): QueueProcessResult {
 
     const agentArgs: string[] = JSON.parse(agent.args_json);
     const isContextAware = agent.context_aware !== 0;
-    const spawnIntent = isContextAware ? buildSpawnContext(next.chat_id, next.intent) : next.intent;
-    const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, next.task_id, spawnIntent);
+    const allowContext = !next.token_label || next.token_label === 'admin';
+    const spawnIntent = isContextAware
+      ? buildSpawnContext(next.chat_id, next.intent, { tokenLabel: next.token_label, allowContext })
+      : next.intent;
+    const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, next.task_id, spawnIntent, {
+      agentName: agent.name,
+    });
     if (!ok) {
       updateTaskStatus(next.task_id, 'failed', { error: 'Failed to spawn from queue' });
       continue;
@@ -257,6 +315,24 @@ export function processNextQueued(nodeId: string): QueueProcessResult {
     updateTaskStatus(next.task_id, 'running');
     return { outcome: 'started', taskId: next.task_id, agentName: agent.name, chatId: next.chat_id ?? undefined };
   }
+}
+
+/**
+ * Stop an active session cleanly: cancel any running task on `nodeId` AND kill
+ * the remote process so `stop`/`call`/`switch` never orphan worker processes (V7).
+ */
+export function stopActiveSession(nodeId: string, by: string = 'operator'): { killed: boolean } {
+  const running = getRunningTasksByNodeId(nodeId);
+  let killed = false;
+  for (const t of running) {
+    const res = cancelTask(t.task_id, by);
+    if (res.killed) killed = true;
+  }
+  if (!killed) {
+    killed = killForCancel(nodeId);
+    if (!killed) clearActiveSession(nodeId);
+  }
+  return { killed };
 }
 
 /** Poll until a task reaches a terminal state, or null on timeout. */
@@ -342,6 +418,8 @@ export function rejectWorkerPairing(connId: string): void {
 // --- Worker management ---
 
 export function revokeWorker(nodeId: string): boolean {
+  // Synchronously disconnect the live WebSocket BEFORE/WITH deleting DB rows (V8 / SEC-02).
+  disconnectNode(nodeId, 'Node revoked');
   return dbRevokeNode(nodeId);
 }
 
@@ -396,7 +474,11 @@ export function getRecentTasks(chatId: number, limit: number = 10): TaskRow[] {
   return getRecentTasksByChatId(chatId, limit);
 }
 
-export { getTask, purgeTasksByChatId };
+export function getAllRecentTasks(limit: number = 10): TaskRow[] {
+  return dbGetAllRecentTasks(limit);
+}
+
+export { getTask, purgeTasksByChatId, purgeAllTasks, getPendingApprovalTasks, expireStaleApprovals };
 
 // --- Approval config ---
 
@@ -412,4 +494,4 @@ export { dbIsAgentTrusted as isAgentTrusted };
 
 // --- Agent definition review (AR-3) ---
 
-export { listPendingReviews, getPendingReview, approvePendingAgent, reviewMode, type PendingReview } from './declare.js';
+export { listPendingReviews, getPendingReview, approvePendingAgent, rejectPendingAgent, reviewMode, type PendingReview } from './declare.js';

@@ -27,7 +27,11 @@ import {
 import { scopeAllows, scopeAllowsAnyNode, taskOutOfScope, type TokenScope } from './tokens.js';
 import { recordMcpCall } from './audit.js';
 import { getBuildInfo } from './build-info.js';
+import { notifyApprovalPending } from './mcp.js';
+import { stripTerminalControl } from './output.js';
 import type { AgentRow, TaskRow } from './types.js';
+
+const KNOWN_A2A_METHODS = new Set(['SendMessage', 'GetTask', 'CancelTask']);
 
 export const A2A_PROTOCOL_VERSION = '1.0';
 export const AGENT_CARD_PATH = '/.well-known/agent-card.json';
@@ -131,7 +135,7 @@ export function toA2aTask(task: TaskRow): Record<string, unknown> {
   }
   const out: Record<string, unknown> = { id: task.task_id, contextId, status };
   if (task.result_summary) {
-    out.artifacts = [{ artifactId: `${task.task_id}-result`, name: 'result', parts: [{ text: task.result_summary }] }];
+    out.artifacts = [{ artifactId: `${task.task_id}-result`, name: 'result', parts: [{ text: stripTerminalControl(task.result_summary) }] }];
   }
   out.metadata = { agent: task.agent_name ?? undefined, node: aliasFor(task.node_id) || undefined, anyagentStatus: task.status };
   return out;
@@ -162,16 +166,23 @@ function textOf(message: Record<string, unknown>): string {
 
 function pickAgent(scope: TokenScope, skillId: string, intent: string): { agent: AgentRow; method: 'matched' | 'explicit' } {
   if (skillId === 'route') {
-    const r = findAgentByCapability(intent, a => scopeAllows(scope, a.name, aliasFor(a.node_id)));
+    const r = findAgentByCapability(intent, a => scopeAllows(scope, a.name, aliasFor(a.node_id), a.node_id));
     const agent = r.agent ?? r.agents?.[0];
     if (!agent) throw new RpcError(ERR.UNSUPPORTED_OPERATION, 'No online agent available to this token');
     return { agent, method: 'matched' };
   }
   const [name, alias] = skillId.split('@');
   if (alias) {
+    // Check token scope BEFORE querying DB so out-of-scope callers cannot
+    // enumerate hidden agents/aliases via distinct error codes (SEC-18).
+    if (!scopeAllows(scope, name, alias)) {
+      throw new RpcError(ERR.UNSUPPORTED_OPERATION, `Token "${scope.token}" may not use ${skillId}`, 'denied');
+    }
     const agent = getAgentByNameAndAlias(name, alias);
     if (!agent) throw new RpcError(ERR.INVALID_PARAMS, `Unknown skill "${skillId}"`);
-    if (!scopeAllows(scope, name, alias)) throw new RpcError(ERR.UNSUPPORTED_OPERATION, `Token "${scope.token}" may not use ${skillId}`, 'denied');
+    if (!scopeAllows(scope, name, alias, agent.node_id)) {
+      throw new RpcError(ERR.UNSUPPORTED_OPERATION, `Token "${scope.token}" may not use ${skillId}`, 'denied');
+    }
     return { agent, method: 'explicit' };
   }
   if (!scopeAllowsAnyNode(scope, name)) throw new RpcError(ERR.UNSUPPORTED_OPERATION, `Token "${scope.token}" may not use ${name} on any machine`, 'denied');
@@ -198,8 +209,16 @@ async function sendMessage(scope: TokenScope, params: Record<string, unknown>): 
 
   const { agent, method } = pickAgent(scope, skillRaw, intent);
   const taskId = createTaskId();
-  insertTask(taskId, 'a2a', intent, 0);
-  startAgentForTask(agent, taskId, intent, 0, method);
+  insertTask(taskId, 'a2a', intent, 0, 0, scope.token);
+  const started = startAgentForTask(agent, taskId, intent, 0, method, {
+    tokenLabel: scope.token,
+    allowContext: scope.allowContext === true,
+    source: 'a2a',
+  });
+  if (started.outcome === 'pending_approval') {
+    const pendingTask = getTask(taskId);
+    if (pendingTask) notifyApprovalPending(pendingTask);
+  }
 
   const returnImmediately = asObject(params.configuration).returnImmediately === true;
   if (!returnImmediately) await waitForTerminal(taskId, waitMs());
@@ -251,8 +270,9 @@ export async function handleA2aRpc(scope: TokenScope, body: unknown): Promise<Rp
     outcome = { isError: true, denied: e.auditOutcome === 'denied' ? e.message : undefined };
     return { jsonrpc: '2.0', id, error: { code: e.code, message: e.message } };
   } finally {
+    const safeMethod = KNOWN_A2A_METHODS.has(method) ? method : 'unknown';
     recordMcpCall({
-      tool: `a2a.${method || 'invalid'}`,
+      tool: `a2a.${safeMethod}`,
       token: scope.token,
       args: { intent: method === 'SendMessage' ? textOf(asObject(params.message)) : undefined, task_id: params.id },
       result: {

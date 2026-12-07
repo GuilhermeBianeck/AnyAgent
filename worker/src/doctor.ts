@@ -11,11 +11,56 @@
  * Exits 0 on clean, 1 on any failure — usable from systemd ExecStartPre.
  */
 
-import { existsSync } from 'fs';
-import { join } from 'path';
+import { existsSync, accessSync, constants, statSync } from 'fs';
+import { dirname, isAbsolute, join, delimiter } from 'path';
+import { createRequire } from 'module';
 import { spawnSync } from 'child_process';
 import { lookup } from 'dns';
 import { promisify } from 'util';
+
+const SAFE_BINARY_RE = /^[A-Za-z0-9._/@:+\\-]+$/;
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pure-Node PATH lookup (SEC-20): no shell, no `which` flag injection, and no
+ * execution of untrusted agent binaries with `--version`.
+ */
+export function resolveExecutableOnPath(binary: string): string | null {
+  if (!binary || binary.startsWith('-') || !SAFE_BINARY_RE.test(binary)) {
+    return null;
+  }
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+
+  if (isAbsolute(binary) || binary.includes('/') || binary.includes('\\')) {
+    for (const ext of exts) {
+      const candidate = binary + ext;
+      if (isExecutableFile(candidate)) return candidate;
+    }
+    return null;
+  }
+
+  const dirs = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, binary + ext);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
 
 const lookupAsync = promisify(lookup);
 
@@ -90,18 +135,11 @@ export async function runDoctor(): Promise<number> {
       declaredAgents = [];
     }
     for (const agent of declaredAgents) {
-      // `command -v` via shell would be simpler but not portable to Windows.
-      // spawnSync with `which`/`where` keeps us deterministic.
-      const whichBin = process.platform === 'win32' ? 'where' : 'which';
-      const r = spawnSync(whichBin, [agent.binary], { encoding: 'utf-8' });
-      if (r.status === 0 && r.stdout.trim()) {
-        const path = r.stdout.trim().split('\n')[0];
-        // Optional --version probe, 2s cap
-        const v = spawnSync(agent.binary, ['--version'], { encoding: 'utf-8', timeout: 2000 });
-        const version = (v.stdout || v.stderr).split('\n')[0].slice(0, 60).trim();
-        ok(`${agent.name} → ${agent.binary}`, `${path}${version ? ` — ${version}` : ''}`);
+      const resolved = resolveExecutableOnPath(agent.binary);
+      if (resolved) {
+        ok(`${agent.name} → ${agent.binary}`, resolved);
       } else {
-        fail(`${agent.name} → ${agent.binary}`, 'NOT on PATH; install it before the hub asks to spawn');
+        fail(`${agent.name} → ${agent.binary}`, 'NOT executable on PATH (or invalid binary name)');
         failed++;
       }
     }
@@ -145,7 +183,26 @@ export async function runDoctor(): Promise<number> {
     }
   }
 
-  // 5. WS_SECRET consistency hint
+  // 5. node-pty spawn-helper executable check on Unix (RT-01)
+  if (process.platform !== 'win32') {
+    try {
+      const req = createRequire(import.meta.url);
+      const pkgPath = req.resolve('node-pty/package.json');
+      const helperPath = join(dirname(pkgPath), 'prebuilds', `${process.platform}-${process.arch}`, 'spawn-helper');
+      if (existsSync(helperPath)) {
+        if (isExecutableFile(helperPath)) {
+          ok('node-pty spawn-helper executable', helperPath);
+        } else {
+          fail('node-pty spawn-helper missing +x bit', `run: chmod +x "${helperPath}"`);
+          failed++;
+        }
+      }
+    } catch {
+      // Skip if node-pty layout differs
+    }
+  }
+
+  // 6. WS_SECRET consistency hint
   if (process.env.WS_SECRET) {
     ok('WS_SECRET set', 'make sure it matches the hub');
   } else {

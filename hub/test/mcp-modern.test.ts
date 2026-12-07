@@ -68,7 +68,7 @@ test('tools keep their annotations and scoping on the modern path', async () => 
 
   const reader = await connect(createToken('modern-reader', { readonly: true }).token);
   assert.deepEqual((await reader.listTools()).tools.map(t => t.name).sort(),
-    ['anyagent_context', 'anyagent_list_agents', 'anyagent_task_status']);
+    ['anyagent_list_agents', 'anyagent_task_status']);
 });
 
 test('a blocking agent call returns structured content and streams progress', async () => {

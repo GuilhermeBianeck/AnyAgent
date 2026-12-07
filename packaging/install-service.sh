@@ -29,7 +29,7 @@ WORKDIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 NODE_BIN="$(command -v node || true)"
 
 if [ -z "$NODE_BIN" ]; then
-  echo -e "${YELLOW}Node.js not on PATH. Install Node 20+ and re-run.${NC}" >&2
+  echo -e "${YELLOW}Node.js not on PATH. Install Node 22+ and re-run.${NC}" >&2
   exit 1
 fi
 
@@ -110,15 +110,22 @@ elif [ "$OS" = "Darwin" ]; then
     -e "s|@NODE@|$NODE_BIN|g" \
     "$PLIST_SRC" > "$PLIST_DST"
 
-  # Unload first (ignore failure — it may not be loaded yet)
-  launchctl unload "$PLIST_DST" 2>/dev/null || true
-  launchctl load "$PLIST_DST"
+  # Use modern launchctl bootout/bootstrap when available, falling back to unload/load (UX-05)
+  GUI_DOMAIN="gui/$(id -u)"
+  if launchctl bootstrap "$GUI_DOMAIN" "$PLIST_DST" 2>/dev/null; then
+    :
+  else
+    launchctl bootout "$GUI_DOMAIN/com.anyagent.$COMPONENT" 2>/dev/null || launchctl unload "$PLIST_DST" 2>/dev/null || true
+    if ! launchctl bootstrap "$GUI_DOMAIN" "$PLIST_DST" 2>/dev/null; then
+      launchctl load "$PLIST_DST"
+    fi
+  fi
 
   echo -e "${GREEN}✓${NC} com.anyagent.$COMPONENT loaded"
   echo ""
   echo -e "  Status:  ${CYAN}launchctl list | grep anyagent${NC}"
   echo -e "  Logs:    ${CYAN}tail -f $WORKDIR/$COMPONENT/logs/$COMPONENT.out.log${NC}"
-  echo -e "  Stop:    ${CYAN}launchctl unload $PLIST_DST${NC}"
+  echo -e "  Stop:    ${CYAN}launchctl bootout $GUI_DOMAIN/com.anyagent.$COMPONENT${NC}"
 
 else
   echo -e "${YELLOW}Unsupported OS: $OS. Only Linux (systemd) and macOS (launchd) are supported.${NC}"

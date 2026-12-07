@@ -1,22 +1,21 @@
 import { Bot, Context } from 'grammy';
 import {
   createTaskId, findAgentByCapability, startAgentForTask,
-  processNextQueued, handleApprovalDecision, generatePairCode,
+  handleApprovalDecision, generatePairCode,
   approveWorkerPairing, rejectWorkerPairing, revokeWorker,
-  getWorkerList, getAgentList, getRecentTasks, getTask,
-  getActiveSessionByChatId, clearActiveSession, sendTtyInput,
+  getWorkerList, getAgentList, getAllRecentTasks, getTask,
+  getActiveSessionByChatId, clearActiveSession, stopActiveSession, sendTtyInput,
   setDefaultAgent, getDefaultAgent, clearDefaultAgent,
-  getApprovalMode, setApprovalMode, purgeTasksByChatId,
+  getApprovalMode, setApprovalMode, purgeAllTasks,
   getActiveSession, resolveTaskAgent,
-  listPendingReviews, approvePendingAgent, type PendingReview,
+  listPendingReviews, approvePendingAgent, rejectPendingAgent, type PendingReview,
   cancelTask,
 } from './manager.js';
 import { onEvent } from './events.js';
-import { randomBytes } from 'crypto';
 import {
-  getAgentByName, getAgentByNameAndAlias, insertTask, updateTaskStatus, getRunningTasksByNodeId,
-  insertPairCode, getRecentTasksByChatId, getAllNodes, getAllAgents,
-  setAgentTrusted,
+  getAgentByName, getAgentByNameAndAlias, getNodeById, nodeDisplayAlias,
+  insertTask, updateTaskStatus, getRunningTasksByNodeId,
+  getAllNodes, getAllAgents, setAgentTrusted,
 } from './db.js';
 import {
   isNodeOnline,
@@ -28,9 +27,9 @@ import {
   onPairingRequest,
 } from './gateway.js';
 import { escapeHtml } from './format.js';
-import { stripAnsi } from './output.js';
+import { cleanTerminalOutput } from './output.js';
 import { getContext, setContext, appendContext, clearContext } from './context.js';
-import type { OutputParams, TaskStatus } from './types.js';
+import type { OutputParams, TaskRow, TaskStatus } from './types.js';
 
 function guardUser(ctx: Context, allowedUserId: number): boolean {
   if (ctx.from?.id !== allowedUserId) {
@@ -71,6 +70,29 @@ async function sendHtmlDirect(bot: Bot, chatId: number, html: string, extra: Rec
   }
 }
 
+export async function sendApprovalPrompt(bot: Bot, chatId: number, task: TaskRow): Promise<void> {
+  const node = task.node_id ? getNodeById(task.node_id) : undefined;
+  const alias = node ? nodeDisplayAlias(node) : (task.node_id?.slice(0, 12) ?? 'unknown');
+  const target = task.agent_name ? `${task.agent_name}@${alias}` : alias;
+  const intentPreview = task.intent.length > 500 ? task.intent.slice(0, 500) + '...' : task.intent;
+  await sendHtmlDirect(
+    bot,
+    chatId,
+    `📋 <b>Task approval required</b> (${escapeHtml(task.source)})\n<b>Target:</b> <code>${escapeHtml(target)}</code>\n<b>Task:</b> <code>${escapeHtml(task.task_id)}</code>\n\n<i>${escapeHtml(intentPreview)}</i>`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [
+            { text: '✅ Approve', callback_data: `taskapprove:${task.task_id}` },
+            { text: '❌ Deny', callback_data: `taskdeny:${task.task_id}` },
+          ],
+          [{ text: '🔓 Always Allow Agent', callback_data: `tasktrust:${task.task_id}` }],
+        ],
+      },
+    },
+  );
+}
+
 // --- Helper to render TaskStartResult from manager to Telegram ---
 async function renderTaskStart(bot: Bot, chatId: number, result: ReturnType<typeof startAgentForTask>, taskId: string): Promise<void> {
   // Show "agent@alias" so the operator sees which machine their task landed
@@ -87,17 +109,7 @@ async function renderTaskStart(bot: Bot, chatId: number, result: ReturnType<type
       break;
     case 'pending_approval': {
       const task = getTask(taskId);
-      const intentPreview = (task?.intent ?? '').length > 80 ? (task?.intent ?? '').slice(0, 80) + '...' : (task?.intent ?? '');
-      await sendHtmlDirect(bot, chatId,
-        `📋 <b>Task approval required</b>\n<i>${escapeHtml(intentPreview)}</i>\n→ <code>${escapeHtml(target)}</code>`, {
-          reply_markup: {
-            inline_keyboard: [
-              [{ text: '✅ Approve', callback_data: `taskapprove:${taskId}` }],
-              [{ text: '🔓 Always Allow Agent', callback_data: `tasttrust:${taskId}` }],
-              [{ text: '❌ Deny', callback_data: `taskdeny:${taskId}` }],
-            ],
-          },
-        });
+      if (task) await sendApprovalPrompt(bot, chatId, task);
       break;
     }
     case 'offline':
@@ -161,10 +173,15 @@ export interface BotConfig {
 
 export function createBot(token: string, allowedUserId: number, config?: BotConfig): Bot {
   const bot = new Bot(token);
+  // Prevent unhandled grammY middleware exceptions from crashing or leaking tokens (V11).
+  bot.catch((err) => {
+    console.error('[bot] Middleware error:', err.error instanceof Error ? err.error.message : String(err.error));
+  });
 
-  // --- TTY output buffering (legacy, edit-in-place) ---
+  // --- TTY output buffering (rolling append so prior output is never wiped, UX-09) ---
   interface OutputBuffer {
-    text: string;
+    pending: string;
+    rendered: string;
     messageId?: number;
   }
   const outputBuffers = new Map<number, OutputBuffer>();
@@ -174,24 +191,25 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     if (flushTimer) return;
     flushTimer = setInterval(async () => {
       for (const [chatId, buf] of outputBuffers) {
-        if (!buf.text) continue;
-        const raw = buf.text;
-        buf.text = '';
-        const cleaned = stripAnsi(raw);
-        if (!cleaned.trim()) continue;
+        if (!buf.pending) continue;
+        const delta = buf.pending;
+        buf.pending = '';
+        const combined = cleanTerminalOutput(buf.rendered + delta, 16_000);
+        if (!combined) continue;
 
-        const escaped = escapeHtml(cleaned);
-        const html = `<pre>${escaped}</pre>`;
-
-        if (buf.messageId && html.length <= 4000) {
+        const escaped = escapeHtml(combined);
+        if (buf.messageId && escaped.length <= 3900) {
+          buf.rendered = combined;
           try {
-            await bot.api.editMessageText(chatId, buf.messageId, html, { parse_mode: 'HTML' });
+            await bot.api.editMessageText(chatId, buf.messageId, `<pre>${escaped}</pre>`, { parse_mode: 'HTML' });
             continue;
-          } catch {
+          } catch (err) {
+            if (String(err).includes('message is not modified')) continue;
             buf.messageId = undefined;
           }
         }
 
+        // Overflow or first chunk: send new message(s) and keep tail in rendered window.
         const chunks = splitMessage(escaped, 3900);
         for (const chunk of chunks) {
           try {
@@ -201,16 +219,19 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
             console.error('[bot] Failed to send TTY output:', err);
           }
         }
+        buf.rendered = combined.length > 3500 ? combined.slice(-3500) : combined;
       }
     }, 1000);
+    flushTimer.unref();
   }
 
   function appendOutput(chatId: number, data: string): void {
+    if (chatId <= 0) return;
     const buf = outputBuffers.get(chatId);
     if (buf) {
-      buf.text += data;
+      buf.pending += data;
     } else {
-      outputBuffers.set(chatId, { text: data });
+      outputBuffers.set(chatId, { pending: data, rendered: '' });
     }
     startFlushing();
     bot.api.sendChatAction(chatId, 'typing').catch(() => {});
@@ -288,9 +309,8 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     }
   });
 
-  // --- Session end → process queue + update status ---
-  onSessionEnd((nodeId, _exitCode) => {
-    { const _qr = processNextQueued(nodeId); if (_qr.outcome === "started" && _qr.chatId) sendHtmlDirect(bot, _qr.chatId, `▶️ Queued task started on <code>${escapeHtml(_qr.agentName ?? "")}</code>.`); }
+  // --- Session end → refresh pinned status (queue dispatch is owned by index.ts) ---
+  onSessionEnd(() => {
     updatePinnedStatus();
   });
 
@@ -305,7 +325,7 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     const onlineWorkers = workers.filter(w => w.online);
     const defaultAgent = getDefaultAgent(pinnedChatId);
     const session = getActiveSessionByChatId(pinnedChatId);
-    const recentTasks = getRecentTasksByChatId(pinnedChatId, 3);
+    const recentTasks = getAllRecentTasks(3);
     const mcpPort = process.env.MCP_PORT;
 
     // Pre-tally agents per node so each worker line can show how many agents
@@ -346,14 +366,16 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
 
     try {
       await bot.api.editMessageText(pinnedChatId, pinnedMessageId, text, { parse_mode: 'HTML' });
-    } catch {
-      // Message may have been deleted
+    } catch (err) {
+      // Telegram returns "message is not modified" when status hasn't changed —
+      // ignore it instead of nulling pinnedMessageId after 30s (UX-09).
+      if (String(err).includes('message is not modified')) return;
       pinnedMessageId = null;
     }
   }
 
   // Update pinned status every 30 seconds
-  setInterval(updatePinnedStatus, 30_000);
+  setInterval(updatePinnedStatus, 30_000).unref();
 
   // --- /start ---
   bot.command('start', async (ctx) => {
@@ -398,25 +420,22 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
   // --- /pair ---
   bot.command('pair', async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    const code = randomBytes(16).toString('hex').toUpperCase();
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000);
-    insertPairCode(code, expiresAt, '');
+    const { code } = generatePairCode();
 
-    // Build ready-to-paste commands
+    // Never transmit WS_SECRET in plaintext over Telegram chat history (V12).
     const wsPort = config?.wsPort ?? 8080;
-    const wsSecret = config?.wsSecret;
+    const hasSecret = Boolean(config?.wsSecret);
     const hubHost = 'YOUR_HUB_IP';
     const hubUrl = `ws://${hubHost}:${wsPort}`;
-    const secretArg = wsSecret ? ` --secret ${escapeHtml(wsSecret)}` : '';
-    const secretEnv = wsSecret ? ` -e WS_SECRET=${escapeHtml(wsSecret)}` : '';
+    const secretNote = hasSecret
+      ? `\n<i>Set <code>WS_SECRET</code> from your hub's <code>.env</code> in the worker environment (never sent via Telegram).</i>\n`
+      : '';
 
     let msg = `🔑 Pairing code generated. Expires in 10 minutes.\n\n`;
     msg += `<b>Run on your worker machine:</b>\n\n`;
-    msg += `<b>If already cloned:</b>\n`;
-    msg += `<code>cd AnyAgent/worker && node dist/index.js --hub ${escapeHtml(hubUrl)} --pair ${escapeHtml(code)}${secretArg}</code>\n\n`;
-    msg += `<b>Docker:</b>\n`;
-    msg += `<code>docker run -e HUB_URL=${escapeHtml(hubUrl)} -e PAIR_CODE=${escapeHtml(code)}${secretEnv} anyagent/worker</code>\n\n`;
-    msg += `Replace <code>${escapeHtml(hubHost)}</code> with your hub machine's IP.\n`;
+    msg += `<code>cd AnyAgent/worker &amp;&amp; PAIR_CODE=${escapeHtml(code)} HUB_URL=${escapeHtml(hubUrl)} npm start</code>\n`;
+    msg += secretNote;
+    msg += `\nReplace <code>${escapeHtml(hubHost)}</code> with your hub machine's IP.\n`;
     msg += `Then tap ✅ Approve when prompted.`;
 
     await sendHtml(ctx, msg);
@@ -531,10 +550,10 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     await sendHtml(ctx, `<b>Agents:</b> (tap to start)\n\n${textParts.join('\n')}`, { reply_markup: { inline_keyboard: buttons } });
   });
 
-  // --- /tasks (P1-1 but useful now) ---
+  // --- /tasks (shows tasks across Telegram, MCP, A2A, and CLI) ---
   bot.command('tasks', async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    const tasks = getRecentTasksByChatId(ctx.chat!.id, 10);
+    const tasks = getAllRecentTasks(10);
     if (tasks.length === 0) {
       await ctx.reply('No tasks yet.');
       return;
@@ -544,7 +563,7 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       const emoji = statusEmoji(t.status as TaskStatus);
       const intent = t.intent.length > 50 ? t.intent.slice(0, 50) + '...' : t.intent;
       const agent = t.agent_name ? ` → ${escapeHtml(t.agent_name)}` : '';
-      const src = t.source === 'mcp' ? ' (MCP)' : '';
+      const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'a2a' ? ' (A2A)' : t.source === 'cli' ? ' (CLI)' : '';
       text += `${emoji} <code>${escapeHtml(t.task_id.slice(0, 12))}</code>${agent}${src}\n   ${escapeHtml(intent)}\n`;
       if (t.result_summary) {
         const summary = t.result_summary.length > 60 ? t.result_summary.slice(0, 60) + '...' : t.result_summary;
@@ -574,8 +593,8 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       return;
     }
 
-    // /history — show last 20 tasks with inline buttons for detail view
-    const tasks = getRecentTasksByChatId(ctx.chat!.id, 20);
+    // /history — show last 20 tasks across all surfaces with inline buttons for detail view
+    const tasks = getAllRecentTasks(20);
     if (tasks.length === 0) {
       await ctx.reply('No task history yet.');
       return;
@@ -586,7 +605,7 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       const emoji = statusEmoji(t.status as TaskStatus);
       const intent = t.intent.length > 40 ? t.intent.slice(0, 40) + '...' : t.intent;
       const agent = t.agent_name ? ` → ${escapeHtml(t.agent_name)}` : '';
-      const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'cli' ? ' (CLI)' : '';
+      const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'a2a' ? ' (A2A)' : t.source === 'cli' ? ' (CLI)' : '';
       const result = t.result_summary
         ? `\n   → ${escapeHtml(t.result_summary.length > 50 ? t.result_summary.slice(0, 50) + '...' : t.result_summary)}`
         : '';
@@ -599,14 +618,14 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
   // --- /switch ---
   bot.command('switch', async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    const agents = getAllAgents().filter((a) => isNodeOnline(a.node_id));
+    const agents = getAgentList().filter((a) => a.online);
     if (agents.length === 0) {
       await ctx.reply('No online agents available.');
       return;
     }
     const buttons = agents.map((a) => {
       const desc = a.description ? ` - ${a.description}` : '';
-      return [{ text: `🟢 ${a.name}${desc}`, callback_data: `switch:${a.name}` }];
+      return [{ text: `🟢 ${a.name}@${a.nodeAlias}${desc}`, callback_data: `switch:${a.name}@${a.nodeAlias}` }];
     });
     await sendHtml(ctx, '<b>Switch to:</b>', { reply_markup: { inline_keyboard: buttons } });
   });
@@ -673,26 +692,31 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       await ctx.reply('Usage: /call <name> — or /call <name>@<alias> to target a specific machine');
       return;
     }
-    // `/call claude@spot` → target that machine's claude. `/call claude` →
-    // hub picks with resolveShortFormAgent rules (via getAgentByName).
+    // Explicit `@alias` never silently falls back to another machine (SEC-18).
     const spec = args[0];
     const atIdx = spec.lastIndexOf('@');
     const agentName = atIdx >= 0 ? spec.slice(0, atIdx) : spec;
     const alias = atIdx >= 0 ? spec.slice(atIdx + 1) : '';
     const agent = alias
-      ? (getAgentByNameAndAlias(agentName, alias) ?? getAgentByName(agentName))
+      ? getAgentByNameAndAlias(agentName, alias)
       : getAgentByName(agentName);
     if (!agent) {
       await sendHtml(ctx, `❌ Agent <code>${escapeHtml(spec)}</code> not found. Try /agents to see available ones.`);
       return;
     }
-    // Stop existing session
+    // Stop existing session (kills running process on worker, V7)
     const existing = getActiveSessionByChatId(ctx.chat!.id);
-    if (existing) clearActiveSession(existing.nodeId);
+    if (existing) stopActiveSession(existing.nodeId, 'operator');
 
     const taskId = createTaskId();
     insertTask(taskId, 'telegram', `/call ${spec}`, ctx.chat!.id);
-    { const r = startAgentForTask(agent, taskId, `/call ${spec}`, ctx.chat!.id, 'explicit'); await renderTaskStart(bot, ctx.chat!.id, r, taskId); }
+    {
+      const r = startAgentForTask(agent, taskId, `/call ${spec}`, ctx.chat!.id, 'explicit', {
+        interactive: true,
+        source: 'telegram',
+      });
+      await renderTaskStart(bot, ctx.chat!.id, r, taskId);
+    }
     updatePinnedStatus();
   });
 
@@ -704,18 +728,17 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       await ctx.reply('No active session to stop.');
       return;
     }
-    clearActiveSession(session.nodeId);
+    const { killed } = stopActiveSession(session.nodeId, 'operator');
+    outputBuffers.delete(ctx.chat!.id);
     const label = session.agentName ? `Agent <code>${escapeHtml(session.agentName)}</code>` : `Session on <code>${escapeHtml(session.nodeId)}</code>`;
-    await sendHtml(ctx, `🛑 ${label} session ended.`);
-    // Process queued tasks
-    { const _qr = processNextQueued(session.nodeId); if (_qr.outcome === "started" && _qr.chatId) sendHtmlDirect(bot, _qr.chatId, `▶️ Queued task started on <code>${escapeHtml(_qr.agentName ?? "")}</code>.`); }
+    await sendHtml(ctx, `🛑 ${label} session ended${killed ? ' (process stopped)' : ''}.`);
     updatePinnedStatus();
   });
 
   // --- /purge ---
   bot.command('purge', async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    await sendHtml(ctx, '⚠️ This will permanently delete all your task history. Continue?', {
+    await sendHtml(ctx, '⚠️ This will permanently delete all task history across Telegram, MCP, A2A, and CLI. Continue?', {
       reply_markup: {
         inline_keyboard: [
           [{ text: '🗑️ Purge all tasks', callback_data: 'purge:confirm' }],
@@ -736,11 +759,11 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     }
     if (action === 'confirm') {
       const chatId = ctx.chat!.id;
-      const count = purgeTasksByChatId(chatId);
+      const count = purgeAllTasks();
       clearDefaultAgent(chatId);
       const session = getActiveSessionByChatId(chatId);
-      if (session) clearActiveSession(session.nodeId);
-      await ctx.editMessageText(`🗑️ Purged ${count} task(s). Default agent and active session cleared.`);
+      if (session) stopActiveSession(session.nodeId, 'operator');
+      await ctx.editMessageText(`🗑️ Purged ${count} task(s) across all surfaces. Default agent and active session cleared.`);
       await ctx.answerCallbackQuery({ text: `${count} tasks purged.` });
       updatePinnedStatus();
     }
@@ -780,15 +803,28 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       return;
     }
     for (const r of pending) {
+      const h = r.definitionHash.slice(0, 16);
       await sendHtml(ctx, `🛡 <b>Awaiting review</b> (hidden from MCP and routing)\n${reviewHtml(r)}`, {
-        reply_markup: { inline_keyboard: [[{ text: `✅ Approve ${r.name}@${r.nodeAlias}`, callback_data: `agentok:${r.id}` }]] },
+        reply_markup: {
+          inline_keyboard: [[
+            { text: `✅ Approve ${r.name}@${r.nodeAlias}`, callback_data: `agentok:${r.id}:${h}` },
+            { text: '❌ Reject', callback_data: `agentno:${r.id}:${h}` },
+          ]],
+        },
       });
     }
   });
 
-  bot.callbackQuery(/^agentok:(\d+)$/, async (ctx) => {
+  bot.callbackQuery(/^agentok:(\d+)(?::([0-9a-f]+))?$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    const approved = approvePendingAgent(parseInt(ctx.match[1], 10));
+    const id = parseInt(ctx.match[1], 10);
+    const hashPrefix = ctx.match[2];
+    const current = listPendingReviews().find(p => p.id === id);
+    if (!current || (hashPrefix && !current.definitionHash.startsWith(hashPrefix))) {
+      await ctx.answerCallbackQuery({ text: 'Definition changed or already handled — run /review.' });
+      return;
+    }
+    const approved = approvePendingAgent(id, current.definitionHash);
     if (!approved) {
       await ctx.answerCallbackQuery({ text: 'Already handled, or changed again — run /review.' });
       return;
@@ -797,13 +833,37 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     await ctx.editMessageText(`✅ Approved <b>${escapeHtml(approved.name)}@${escapeHtml(approved.nodeAlias)}</b>. Visible to MCP and routing again.`, { parse_mode: 'HTML' });
   });
 
+  bot.callbackQuery(/^agentno:(\d+)(?::([0-9a-f]+))?$/, async (ctx) => {
+    if (!guardUser(ctx, allowedUserId)) return;
+    const id = parseInt(ctx.match[1], 10);
+    const hashPrefix = ctx.match[2];
+    const current = listPendingReviews().find(p => p.id === id);
+    if (!current || (hashPrefix && !current.definitionHash.startsWith(hashPrefix))) {
+      await ctx.answerCallbackQuery({ text: 'Already handled or changed — run /review.' });
+      return;
+    }
+    const rejected = rejectPendingAgent(id, current.definitionHash);
+    if (!rejected) {
+      await ctx.answerCallbackQuery({ text: 'Already handled — run /review.' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Rejected.' });
+    await ctx.editMessageText(`❌ Rejected <b>${escapeHtml(rejected.name)}@${escapeHtml(rejected.nodeAlias)}</b>. Prior pin kept intact.`, { parse_mode: 'HTML' });
+  });
+
   onEvent((evt) => {
     if (evt.type !== 'agent.quarantined') return;
     const r = listPendingReviews().find(p => p.nodeId === evt.node_id && p.name === evt.name);
     if (!r) return;
+    const h = r.definitionHash.slice(0, 16);
     bot.api.sendMessage(allowedUserId, `🛡 <b>Agent quarantined</b> — its definition changed since you last approved it. Hidden until reviewed.\n${reviewHtml(r)}`, {
       parse_mode: 'HTML',
-      reply_markup: { inline_keyboard: [[{ text: `✅ Approve ${r.name}@${r.nodeAlias}`, callback_data: `agentok:${r.id}` }]] },
+      reply_markup: {
+        inline_keyboard: [[
+          { text: `✅ Approve ${r.name}@${r.nodeAlias}`, callback_data: `agentok:${r.id}:${h}` },
+          { text: '❌ Reject', callback_data: `agentno:${r.id}:${h}` },
+        ]],
+      },
     }).catch(() => {});
   });
 
@@ -830,44 +890,50 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
   bot.callbackQuery(/^taskapprove:(.+)$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
     const taskId = ctx.match[1];
-    const task = getTask(taskId);
-    if (!task || task.status !== 'pending_approval') {
+    const decision = handleApprovalDecision(taskId, 'approve');
+    if (!decision.ok || !decision.task) {
       await ctx.answerCallbackQuery({ text: 'Task not found or already handled.' });
       return;
     }
+    const task = decision.task;
     await ctx.answerCallbackQuery({ text: 'Approved!' });
     await ctx.editMessageText(`✅ Approved: <i>${escapeHtml(task.intent.slice(0, 60))}</i>`, { parse_mode: 'HTML' });
-    // Now actually spawn the agent — on the machine that was approved.
-    const agent = resolveTaskAgent(task);
-    if (!agent) {
+    if (!decision.agent) {
       updateTaskStatus(taskId, 'failed', { error: 'Agent no longer exists' });
       return;
     }
-    updateTaskStatus(taskId, 'submitted'); // reset to submitted so startAgentForTask can proceed
-    { const _r = startAgentForTask(agent, taskId, task.intent, ctx.chat!.id, 'explicit'); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
+    const targetChatId = task.chat_id ?? ctx.chat!.id;
+    const _r = startAgentForTask(decision.agent, taskId, task.intent, targetChatId, 'explicit', {
+      tokenLabel: task.token_label,
+      allowContext: !task.token_label || task.token_label === 'admin',
+      source: task.source,
+    });
+    if (targetChatId > 0) await renderTaskStart(bot, targetChatId, _r, taskId);
     updatePinnedStatus();
   });
 
-  bot.callbackQuery(/^tasttrust:(.+)$/, async (ctx) => {
+  bot.callbackQuery(/^tas[kt]trust:(.+)$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
     const taskId = ctx.match[1];
-    const task = getTask(taskId);
-    if (!task || task.status !== 'pending_approval') {
+    const decision = handleApprovalDecision(taskId, 'trust');
+    if (!decision.ok || !decision.task) {
       await ctx.answerCallbackQuery({ text: 'Task not found or already handled.' });
       return;
     }
-    // Trust this machine's agent for future tasks (not same-named agents elsewhere)
-    if (task.agent_name && task.node_id) setAgentTrusted(task.agent_name, task.node_id, true);
+    const task = decision.task;
     await ctx.answerCallbackQuery({ text: `Agent ${task.agent_name} trusted!` });
     await ctx.editMessageText(`🔓 Trusted <code>${escapeHtml(task.agent_name ?? '')}</code>. Approved: <i>${escapeHtml(task.intent.slice(0, 60))}</i>`, { parse_mode: 'HTML' });
-    // Spawn
-    const agent = resolveTaskAgent(task);
-    if (!agent) {
+    if (!decision.agent) {
       updateTaskStatus(taskId, 'failed', { error: 'Agent no longer exists' });
       return;
     }
-    updateTaskStatus(taskId, 'submitted');
-    { const _r = startAgentForTask(agent, taskId, task.intent, ctx.chat!.id, 'explicit'); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
+    const targetChatId = task.chat_id ?? ctx.chat!.id;
+    const _r = startAgentForTask(decision.agent, taskId, task.intent, targetChatId, 'explicit', {
+      tokenLabel: task.token_label,
+      allowContext: !task.token_label || task.token_label === 'admin',
+      source: task.source,
+    });
+    if (targetChatId > 0) await renderTaskStart(bot, targetChatId, _r, taskId);
     updatePinnedStatus();
   });
 
@@ -963,46 +1029,60 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
   bot.callbackQuery(/^call:(.+)$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
     const token = ctx.match[1];
-    // Accept both `call:<name>` (pre-v2.1 buttons, short form) and
-    // `call:<name>@<alias>` (explicit — unambiguous when multiple nodes
-    // have an agent with the same name).
     const atIdx = token.lastIndexOf('@');
     const agentName = atIdx >= 0 ? token.slice(0, atIdx) : token;
     const alias = atIdx >= 0 ? token.slice(atIdx + 1) : '';
     const agent = alias
-      ? (getAgentByNameAndAlias(agentName, alias) ?? getAgentByName(agentName))
+      ? getAgentByNameAndAlias(agentName, alias)
       : getAgentByName(agentName);
     if (!agent) {
       await ctx.answerCallbackQuery({ text: 'Agent not found.' });
       return;
     }
     const existing = getActiveSessionByChatId(ctx.chat!.id);
-    if (existing) clearActiveSession(existing.nodeId);
+    if (existing) stopActiveSession(existing.nodeId, 'operator');
 
     const label = alias ? `${agentName}@${alias}` : agentName;
     await ctx.answerCallbackQuery({ text: `Starting ${label}...` });
     const taskId = createTaskId();
     insertTask(taskId, 'telegram', `call:${label}`, ctx.chat!.id);
-    { const _r = startAgentForTask(agent, taskId, `call:${label}`, ctx.chat!.id, 'explicit'); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
+    {
+      const _r = startAgentForTask(agent, taskId, `call:${label}`, ctx.chat!.id, 'explicit', {
+        interactive: true,
+        source: 'telegram',
+      });
+      await renderTaskStart(bot, ctx.chat!.id, _r, taskId);
+    }
     updatePinnedStatus();
   });
 
   // --- Callback: switch agent ---
   bot.callbackQuery(/^switch:(.+)$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
-    const agentName = ctx.match[1];
-    const agent = getAgentByName(agentName);
+    const spec = ctx.match[1];
+    const atIdx = spec.lastIndexOf('@');
+    const agentName = atIdx >= 0 ? spec.slice(0, atIdx) : spec;
+    const alias = atIdx >= 0 ? spec.slice(atIdx + 1) : '';
+    const agent = alias
+      ? getAgentByNameAndAlias(agentName, alias)
+      : getAgentByName(agentName);
     if (!agent) {
       await ctx.answerCallbackQuery({ text: 'Agent not found.' });
       return;
     }
     const existing = getActiveSessionByChatId(ctx.chat!.id);
-    if (existing) clearActiveSession(existing.nodeId);
+    if (existing) stopActiveSession(existing.nodeId, 'operator');
 
-    await ctx.answerCallbackQuery({ text: `Switching to ${agentName}...` });
+    await ctx.answerCallbackQuery({ text: `Switching to ${spec}...` });
     const taskId = createTaskId();
-    insertTask(taskId, 'telegram', `switch:${agentName}`, ctx.chat!.id);
-    { const _r = startAgentForTask(agent, taskId, `switch:${agentName}`, ctx.chat!.id, 'user_selected'); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
+    insertTask(taskId, 'telegram', `switch:${spec}`, ctx.chat!.id);
+    {
+      const _r = startAgentForTask(agent, taskId, `switch:${spec}`, ctx.chat!.id, 'user_selected', {
+        interactive: true,
+        source: 'telegram',
+      });
+      await renderTaskStart(bot, ctx.chat!.id, _r, taskId);
+    }
     updatePinnedStatus();
   });
 
@@ -1063,7 +1143,7 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       return;
     }
 
-    const agent = getAgentByName(original.agent_name);
+    const agent = resolveTaskAgent(original);
     if (!agent) {
       await ctx.answerCallbackQuery({ text: 'Agent no longer exists.' });
       return;
@@ -1107,18 +1187,21 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
   bot.callbackQuery(/^route:([^:]+):(.+)$/, async (ctx) => {
     if (!guardUser(ctx, allowedUserId)) return;
     const taskId = ctx.match[1];
-    const agentName = ctx.match[2];
-    const agent = getAgentByName(agentName);
+    const spec = ctx.match[2];
+    const atIdx = spec.lastIndexOf('@');
+    const agentName = atIdx >= 0 ? spec.slice(0, atIdx) : spec;
+    const alias = atIdx >= 0 ? spec.slice(atIdx + 1) : '';
+    const agent = alias ? getAgentByNameAndAlias(agentName, alias) : getAgentByName(agentName);
     const task = getTask(taskId);
     if (!agent || !task) {
       await ctx.answerCallbackQuery({ text: 'Agent or task not found.' });
       return;
     }
 
-    await ctx.answerCallbackQuery({ text: `Routing to ${agentName}...` });
-    await ctx.editMessageText(`Routing to <code>${escapeHtml(agentName)}</code>...`, { parse_mode: 'HTML' });
+    await ctx.answerCallbackQuery({ text: `Routing to ${spec}...` });
+    await ctx.editMessageText(`Routing to <code>${escapeHtml(spec)}</code>...`, { parse_mode: 'HTML' });
 
-    { const _r = startAgentForTask(agent, taskId, task.intent, ctx.chat!.id, 'user_selected'); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
+    { const _r = startAgentForTask(agent, taskId, task.intent, ctx.chat!.id, 'user_selected', { source: 'telegram' }); await renderTaskStart(bot, ctx.chat!.id, _r, taskId); }
     updatePinnedStatus();
   });
 
@@ -1140,6 +1223,13 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
     if (!guardUser(ctx, allowedUserId)) return;
     const chatId = ctx.chat!.id;
     const text = ctx.message.text;
+
+    // Never spawn agents or inject into PTY on unknown slash commands (V17).
+    if (text.trimStart().startsWith('/')) {
+      const cmd = text.trimStart().split(/\s+/)[0];
+      await sendHtml(ctx, `❓ Unknown command <code>${escapeHtml(cmd)}</code>. Send /start to see available commands.`);
+      return;
+    }
 
     // If there's an active session, route input there
     const session = getActiveSessionByChatId(chatId);
@@ -1186,12 +1276,14 @@ export function createBot(token: string, allowedUserId: number, config?: BotConf
       return;
     }
 
-    // Ambiguous — ask user to pick
+    // Ambiguous — ask user to pick (encode name@alias so collisions stay distinct)
     updateTaskStatus(taskId, 'routed', { routing_method: 'user_selected' });
     const buttons = (result.agents ?? []).map(a => {
+      const node = getNodeById(a.node_id);
+      const alias = node ? nodeDisplayAlias(node) : a.node_id.slice(0, 8);
       const caps: string[] = JSON.parse(a.capabilities || '[]');
       const capsStr = caps.length > 0 ? ` [${caps.join(', ')}]` : '';
-      return [{ text: `${a.name}${capsStr}`, callback_data: `route:${taskId}:${a.name}` }];
+      return [{ text: `${a.name}@${alias}${capsStr}`, callback_data: `route:${taskId}:${a.name}@${alias}` }];
     });
     await sendHtml(ctx, 'Multiple agents available. Which should handle this?', {
       reply_markup: { inline_keyboard: buttons },

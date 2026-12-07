@@ -43,23 +43,14 @@ echo -e "${BOLD}AnyAgent installer${NC}  (target: ${TRIPLE})"
 # --- 2. pick install directory ------------------------------------------------
 if [ -n "${ANYAGENT_BIN_DIR:-}" ]; then
   BIN_DIR="$ANYAGENT_BIN_DIR"
-elif [ -w "/usr/local/bin" ]; then
-  BIN_DIR="/usr/local/bin"
 elif [ -d "$HOME/.local/bin" ] || mkdir -p "$HOME/.local/bin" 2>/dev/null; then
   BIN_DIR="$HOME/.local/bin"
+elif [ -w "/usr/local/bin" ]; then
+  BIN_DIR="/usr/local/bin"
 else
   die "No writable install directory. Set ANYAGENT_BIN_DIR=/path/you/can/write."
 fi
 echo -e "  install dir: ${CYAN}${BIN_DIR}${NC}"
-
-# Path hint — the user might need to add BIN_DIR to $PATH
-case ":$PATH:" in
-  *":$BIN_DIR:"*) ;;
-  *)
-    echo -e "  ${YELLOW}note:${NC} $BIN_DIR is not on your \$PATH. Add this to your shell rc:"
-    echo -e "         ${DIM}export PATH=\"$BIN_DIR:\$PATH\"${NC}"
-    ;;
-esac
 
 # --- 3. resolve latest version via GitHub API (if "latest") ------------------
 if [ "$VERSION" = "latest" ]; then
@@ -89,33 +80,44 @@ echo -e "  downloading ${DIM}${DL_URL}${NC}"
 curl -fsSL --progress-bar "$DL_URL" -o "$TMP_DIR/$BIN_NAME" || die "Download failed."
 
 echo -en "  verifying checksum... "
-if curl -fsSL "$SUM_URL" -o "$TMP_DIR/$BIN_NAME.sha256" 2>/dev/null; then
-  EXPECTED="$(cut -d' ' -f1 "$TMP_DIR/$BIN_NAME.sha256")"
-  if command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "$TMP_DIR/$BIN_NAME" | cut -d' ' -f1)"
-  elif command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "$TMP_DIR/$BIN_NAME" | cut -d' ' -f1)"
-  else
-    echo -e "${YELLOW}skipped${NC} (no shasum/sha256sum)"; ACTUAL="$EXPECTED"
-  fi
-  if [ "$ACTUAL" != "$EXPECTED" ]; then
-    die "SHA256 mismatch! expected $EXPECTED, got $ACTUAL"
-  fi
-  echo -e "${GREEN}ok${NC}"
-else
-  echo -e "${YELLOW}no .sha256 published — skipping integrity check${NC}"
+if ! curl -fsSL "$SUM_URL" -o "$TMP_DIR/$BIN_NAME.sha256" 2>/dev/null; then
+  die "Failed to download SHA256 checksum ($SUM_URL). Refusing to install unverified binary."
 fi
+EXPECTED="$(awk '{print $1}' "$TMP_DIR/$BIN_NAME.sha256" | head -1)"
+if ! [[ "$EXPECTED" =~ ^[a-fA-F0-9]{64}$ ]]; then
+  die "Malformed SHA256 checksum file ($SUM_URL). Refusing to install."
+fi
+if command -v shasum >/dev/null 2>&1; then
+  ACTUAL="$(shasum -a 256 "$TMP_DIR/$BIN_NAME" | awk '{print $1}')"
+elif command -v sha256sum >/dev/null 2>&1; then
+  ACTUAL="$(sha256sum "$TMP_DIR/$BIN_NAME" | awk '{print $1}')"
+else
+  die "Neither shasum nor sha256sum found; cannot verify download integrity."
+fi
+if [ "$(printf '%s' "$ACTUAL" | tr 'A-Z' 'a-z')" != "$(printf '%s' "$EXPECTED" | tr 'A-Z' 'a-z')" ]; then
+  die "SHA256 mismatch! expected $EXPECTED, got $ACTUAL"
+fi
+echo -e "${GREEN}ok${NC}"
 
 # --- 5. install ---------------------------------------------------------------
+mkdir -p "$BIN_DIR"
 DEST="$BIN_DIR/anyagent"
 chmod +x "$TMP_DIR/$BIN_NAME"
 mv "$TMP_DIR/$BIN_NAME" "$DEST"
 
 echo ""
 echo -e "${BOLD}${GREEN}Installed:${NC} $DEST"
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *)
+    echo ""
+    echo -e "  ${YELLOW}note:${NC} $BIN_DIR is not on your \$PATH. Add this to your shell rc:"
+    echo -e "         ${DIM}export PATH=\"$BIN_DIR:\$PATH\"${NC}"
+    ;;
+esac
 echo ""
 "$DEST" --version || true
 echo ""
 echo -e "Next step:"
-echo -e "  ${CYAN}anyagent quickstart${NC}       # hub + wire MCP config"
+echo -e "  ${CYAN}anyagent quickstart${NC}       # hub + local worker + wire MCP config"
 echo -e "  ${CYAN}anyagent --help${NC}"

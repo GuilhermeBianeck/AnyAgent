@@ -17,7 +17,7 @@ COPY package*.json ./
 RUN npm ci --omit=dev && chown -R app:app /app
 COPY --from=builder --chown=app:app /app/dist ./dist
 
-RUN mkdir -p /app/data /app/logs && chown app:app /app/data /app/logs
+RUN mkdir -p /app/data /app/logs && chmod 0700 /app/data /app/logs && chown app:app /app/data /app/logs
 VOLUME /app/data
 
 USER app

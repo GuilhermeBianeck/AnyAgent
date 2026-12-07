@@ -65,6 +65,7 @@ export interface AuthResponseParams {
   nodeId: string;
   challenge: string;
   signature: string;
+  activeTaskIds?: string[];
 }
 
 export interface AuthResult {
@@ -76,8 +77,10 @@ export interface AuthResult {
 export interface SpawnParams {
   binary: string;
   args?: string[];
+  agentName?: string; // v2: declared agent name for worker-local resolution
   taskId?: string; // v2: task identifier for structured output
   context?: string; // v2: injected context from prior tasks
+  interactive?: boolean; // true for TTY-attached sessions (do not send EOF)
 }
 
 export interface SpawnResult {
@@ -121,6 +124,7 @@ export interface ResizeParams {
 
 export interface ExitParams {
   code: number;
+  taskId?: string;
 }
 
 // Protocol version constant

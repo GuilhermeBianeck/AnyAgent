@@ -20,6 +20,7 @@
 
 'use strict';
 
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -45,30 +46,121 @@ function seaModule() {
 /** Cache: module name → loaded native module (only loaded once per process). */
 const cache = new Map();
 
-// Extract a SEA asset to a cached tmp path. Returns the absolute path.
-// Reuses existing file if size matches (fast path on repeated runs).
+function sha256(buf) {
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function isOwnedPrivateDir(dirPath) {
+  try {
+    const st = fs.lstatSync(dirPath);
+    if (st.isSymbolicLink() || !st.isDirectory()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if (process.platform !== 'win32' && (st.mode & 0o022) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isOwnedPrivateFile(filePath) {
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return false;
+    if (typeof process.getuid === 'function' && st.uid !== process.getuid()) return false;
+    if (process.platform !== 'win32' && (st.mode & 0o022) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Pick a per-user private 0700 directory for extracted native binaries (SEC-04).
+ * Never reuses a shared world-writable path under /tmp without ownership + mode verification.
+ */
+function resolveCacheDir() {
+  const suffix = `pty-${process.versions.node}`;
+  const candidates = [];
+  if (process.platform !== 'win32' && process.env.XDG_RUNTIME_DIR) {
+    candidates.push(path.join(process.env.XDG_RUNTIME_DIR, 'anyagent', suffix));
+  }
+  const home = os.homedir();
+  if (home) {
+    candidates.push(path.join(home, '.cache', 'anyagent', suffix));
+  }
+
+  for (const dir of candidates) {
+    try {
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(dir, 0o700); } catch { /* ignore on non-POSIX */ }
+      if (isOwnedPrivateDir(dir)) return dir;
+    } catch {
+      // Try next candidate
+    }
+  }
+
+  // Last-resort unique per-process private directory (never a predictable /tmp name).
+  const fallback = fs.mkdtempSync(path.join(os.tmpdir(), 'anyagent-pty-'));
+  try { fs.chmodSync(fallback, 0o700); } catch { /* ignore on non-POSIX */ }
+  return fallback;
+}
+
+/**
+ * Write `incoming` Buffer into `cacheDir/fileName` only if missing or if its
+ * SHA-256 digest / ownership / mode fail verification. Uses atomic temp-file
+ * write + chmod + rename so dlopen never observes a partial or tampered file.
+ */
+function extractBufferToCache(cacheDir, fileName, incoming, fileMode) {
+  if (!isOwnedPrivateDir(cacheDir)) {
+    throw new Error(`[node-pty-shim] Refusing to use unsafe cache directory: ${cacheDir}`);
+  }
+  const dst = path.join(cacheDir, fileName);
+  const expectedHash = sha256(incoming);
+
+  let validExisting = false;
+  if (isOwnedPrivateFile(dst)) {
+    try {
+      const existing = fs.readFileSync(dst);
+      if (existing.length === incoming.length && sha256(existing) === expectedHash) {
+        validExisting = true;
+      }
+    } catch {
+      validExisting = false;
+    }
+  }
+
+  if (!validExisting) {
+    // Reject symlinks at destination before replacing.
+    try {
+      const st = fs.lstatSync(dst);
+      if (st.isSymbolicLink()) {
+        throw new Error(`[node-pty-shim] Refusing to overwrite symlink at ${dst}`);
+      }
+    } catch (err) {
+      if (err && err.code !== 'ENOENT') throw err;
+    }
+    const tmpName = `.${fileName}.tmp.${process.pid}.${crypto.randomBytes(6).toString('hex')}`;
+    const tmpPath = path.join(cacheDir, tmpName);
+    fs.writeFileSync(tmpPath, incoming, { mode: fileMode, flag: 'wx' });
+    try { fs.chmodSync(tmpPath, fileMode); } catch { /* best effort on non-POSIX */ }
+    fs.renameSync(tmpPath, dst);
+  }
+
+  // Always enforce mode even on cache hit.
+  try { fs.chmodSync(dst, fileMode); } catch { /* best effort */ }
+  return dst;
+}
+
+// Extract a SEA asset to a cached per-user path with SHA-256 verification.
 function extractAsset(cacheDir, key, fileName, fileMode) {
   const sea = seaModule();
-  const dst = path.join(cacheDir, fileName);
   let assetBuf;
   try {
     assetBuf = sea.getAsset(key);
   } catch (err) {
     throw new Error(`[node-pty-shim] SEA asset '${key}' not embedded. Rebuild the binary. ` + (err && err.message));
   }
-  const incoming = Buffer.from(assetBuf);
-  let needsWrite = true;
-  try {
-    const stat = fs.statSync(dst);
-    if (stat.size === incoming.length) needsWrite = false;
-  } catch { /* missing → write */ }
-  if (needsWrite) {
-    fs.writeFileSync(dst, incoming, { mode: fileMode });
-  }
-  // Always re-chmod on every run — a previous write with the wrong mode would
-  // otherwise persist.
-  try { fs.chmodSync(dst, fileMode); } catch { /* best effort */ }
-  return dst;
+  return extractBufferToCache(cacheDir, fileName, Buffer.from(assetBuf), fileMode);
 }
 
 function loadFromSea(name) {
@@ -78,10 +170,8 @@ function loadFromSea(name) {
   // node-pty needs both:
   //   - pty.node          (the native addon, loaded via dlopen)
   //   - spawn-helper      (an executable the addon launches to prepare the TTY)
-  // Both live in the same directory at runtime; the build script embeds them
-  // as SEA assets with these keys.
-  const cacheDir = path.join(os.tmpdir(), `anyagent-pty-${process.versions.node}`);
-  try { fs.mkdirSync(cacheDir, { recursive: true, mode: 0o700 }); } catch { /* best effort */ }
+  // Both live in the same private per-user directory at runtime.
+  const cacheDir = resolveCacheDir();
 
   const nodePath = extractAsset(cacheDir, `${name}.node`, `${name}.node`, 0o600);
 
@@ -137,4 +227,13 @@ function loadNativeModule(name) {
   return result;
 }
 
-module.exports = { loadNativeModule, assign };
+module.exports = {
+  loadNativeModule,
+  assign,
+  _testHooks: {
+    resolveCacheDir,
+    extractBufferToCache,
+    isOwnedPrivateDir,
+    isOwnedPrivateFile,
+  },
+};

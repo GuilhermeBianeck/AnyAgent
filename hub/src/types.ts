@@ -39,6 +39,8 @@ export interface AuthResponseParams {
   nodeId: string;
   challenge: string;
   signature: string; // hex-encoded signature
+  /** Task IDs still running on this worker at reconnect time (empty if fresh/restarted). */
+  activeTaskIds?: string[];
 }
 
 export interface AuthResult {
@@ -49,8 +51,12 @@ export interface AuthResult {
 export interface SpawnParams {
   binary: string;
   args?: string[];
+  /** Declared agent name so workers resolve (binary, args) locally rather than trusting hub-supplied args. */
+  agentName?: string;
   taskId?: string;
   context?: string;
+  /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
+  interactive?: boolean;
 }
 
 export interface SpawnResult {
@@ -66,6 +72,7 @@ export interface ResizeParams {
 
 export interface ExitParams {
   code: number;
+  taskId?: string;
 }
 
 // Structured output (v2, worker → hub)
@@ -136,6 +143,8 @@ export interface TaskRow {
   result_summary: string | null;
   error: string | null;
   retry_count: number;
+  token_label?: string | null;
+  approval_expires_at?: string | null;
   created_at: string;
   updated_at: string;
 }

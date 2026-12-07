@@ -18,10 +18,9 @@ RestartSec=5
 TimeoutStopSec=30
 # File-descriptor headroom for many worker WebSockets
 LimitNOFILE=65536
-# Harden — the hub only needs to read/write its own data dir and bind its ports
+# Harden — protect OS paths without locking out checkouts living under /home/@USER@ (UX-05)
 NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
+ProtectSystem=full
 ReadWritePaths=@WORKDIR@/hub/data @WORKDIR@/hub/logs
 PrivateTmp=true
 # Logs go to the service journal; `journalctl -u anyagent-hub -f` to tail

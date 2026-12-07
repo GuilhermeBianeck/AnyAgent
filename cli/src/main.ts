@@ -102,7 +102,7 @@ USAGE
 COMMANDS
   hub                  Start the hub server (ws on :8080, MCP on :3000)
   worker               Start the worker (connects to a hub)
-  quickstart           Start hub + wire MCP client config (hub-side only)
+  quickstart           Start hub + local worker + wire MCP client config
   pair                 Print a fresh pair code and exit
   wire-mcp             Inject the anyagent entry into ~/.claude.json (or --config <file>)
   doctor               Check a worker .env for common problems
@@ -115,11 +115,11 @@ ENVIRONMENT
   Every env var documented in the README is honored.
 
 EXAMPLES
-  anyagent quickstart                        # hub + wire Claude Code
+  anyagent quickstart                        # hub + local worker + wire MCP client
   anyagent hub                               # start a paired hub
-  anyagent worker --hub ws://HUB:8080 --pair CODE
+  anyagent worker --hub ws://HUB:8080 --secret SECRET --pair CODE
   anyagent pair                              # generate a code to hand a worker
-  anyagent wire-mcp --url http://HUB:3000 --token \$MCP_TOKEN
+  ANYAGENT_MCP_TOKEN=\$MCP_TOKEN anyagent wire-mcp --url http://HUB:3000
 `);
 }
 

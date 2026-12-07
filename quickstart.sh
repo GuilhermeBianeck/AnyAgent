@@ -17,6 +17,7 @@ set -euo pipefail
 #   ./quickstart.sh --no-wire           Don't touch MCP client configs
 #   ./quickstart.sh --config PATH       Write the MCP entry to this file
 #   ./quickstart.sh --binary BIN        Force this binary instead of auto-detect
+#   ./quickstart.sh --allow-shell       Allow bash fallback if no AI CLI is found
 #   ./quickstart.sh --stop              Stop the quickstart hub + worker
 
 BOLD='\033[1m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED='\033[0;31m'; DIM='\033[2m'; NC='\033[0m'
@@ -24,14 +25,15 @@ BOLD='\033[1m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED=
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
-HUB_PID_FILE="/tmp/anyagent-quickstart-hub.pid"
-WORKER_PID_FILE="/tmp/anyagent-quickstart-worker.pid"
+HUB_PID_FILE="$SCRIPT_DIR/hub/data/quickstart-hub.pid"
+WORKER_PID_FILE="$SCRIPT_DIR/worker/logs/quickstart-worker.pid"
 HUB_LOG="$SCRIPT_DIR/hub/logs/quickstart-hub.log"
 WORKER_LOG="$SCRIPT_DIR/worker/logs/quickstart-worker.log"
 
 WIRE_MCP=1
 FORCED_BINARY=""
 MCP_CONFIG_PATH=""
+ALLOW_SHELL=0
 DO_STOP=0
 
 for ((i=1; i<=$#; i++)); do
@@ -40,6 +42,7 @@ for ((i=1; i<=$#; i++)); do
     --no-wire)     WIRE_MCP=0 ;;
     --binary)      i=$((i+1)); FORCED_BINARY="${!i}" ;;
     --config)      i=$((i+1)); MCP_CONFIG_PATH="${!i}" ;;
+    --allow-shell) ALLOW_SHELL=1 ;;
     --stop)        DO_STOP=1 ;;
     --help|-h)
       grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'
@@ -47,6 +50,12 @@ for ((i=1; i<=$#; i++)); do
       ;;
   esac
 done
+
+read_env_val() {
+  local file="$1" key="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
 
 # --- Stop-mode: kill prior quickstart processes and exit ---------------------
 if [ "$DO_STOP" = "1" ]; then
@@ -101,16 +110,18 @@ if [ -n "$FORCED_BINARY" ]; then
     die "Forced binary '$AGENT_BINARY' not on PATH." "binary-not-on-path"
   fi
 else
-  # First match wins. Order matters: prefer the coding-focused CLIs.
+  # Never auto-expose raw shell (bash) unless --allow-shell or --binary bash is passed (SEC-07).
   AGENT_BINARY=""
-  for bin in claude codex aider ollama gemini bash; do
+  CANDIDATE_BINS=(claude codex aider ollama gemini)
+  [ "$ALLOW_SHELL" = "1" ] && CANDIDATE_BINS+=(bash)
+  for bin in "${CANDIDATE_BINS[@]}"; do
     if command -v "$bin" >/dev/null 2>&1; then AGENT_BINARY="$bin"; break; fi
   done
 fi
 
 if [ -z "$AGENT_BINARY" ]; then
   echo -e "${YELLOW}No AI CLI detected on PATH.${NC}"
-  echo "  Install one and re-run, or pass --binary <name>:"
+  echo "  Install one and re-run, or pass --binary <name> (or --allow-shell for bash):"
   echo "    claude:  https://docs.claude.com/docs/claude-code/install"
   echo "    ollama:  brew install ollama    # macOS"
   echo "    aider:   pip install aider-chat"
@@ -118,11 +129,20 @@ if [ -z "$AGENT_BINARY" ]; then
 fi
 AGENT_PATH="$(command -v "$AGENT_BINARY")"
 AGENT_CAPS="$(declare_preset "$AGENT_BINARY")"
+OLLAMA_MODEL=""
+if [ "$AGENT_BINARY" = "ollama" ]; then
+  OLLAMA_MODEL="$(ollama list 2>/dev/null | awk 'NR>1 && NF>0 {print $1; exit}' || true)"
+  if [ -z "$OLLAMA_MODEL" ]; then
+    die "ollama is installed, but no models are downloaded yet. Run 'ollama pull llama3.2' first." "ollama-no-models"
+  fi
+fi
 echo -e "${GREEN}✓${NC} Found ${BOLD}${AGENT_BINARY}${NC} at ${DIM}${AGENT_PATH}${NC}"
 
-# --- 3. Generate secrets -----------------------------------------------------
-WS_SECRET=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
-MCP_TOKEN=$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')
+# --- 3. Reuse or generate secrets (non-destructive on re-run, V19) ----------
+EXISTING_WS_SECRET="$(read_env_val hub/.env WS_SECRET)"
+EXISTING_MCP_TOKEN="$(read_env_val hub/.env MCP_TOKEN)"
+WS_SECRET="${EXISTING_WS_SECRET:-$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')}"
+MCP_TOKEN="${EXISTING_MCP_TOKEN:-$(openssl rand -hex 24 2>/dev/null || head -c 48 /dev/urandom | xxd -p | tr -d '\n')}"
 
 # --- 4. Build --------------------------------------------------------------
 echo -e "${DIM}Building hub + sdk + worker...${NC}"
@@ -135,18 +155,22 @@ find worker/node_modules/node-pty/prebuilds -type f -name 'spawn-helper' -exec c
 echo -e "${GREEN}✓${NC} Built"
 
 # --- 5. Write hub/.env ------------------------------------------------------
-mkdir -p hub/logs worker/logs
-{
-  echo "ALLOWED_USER_ID=0"
-  echo "WS_PORT=8080"
-  echo "WS_SECRET=$WS_SECRET"
-  echo "MCP_PORT=3000"
-  echo "MCP_TOKEN=$MCP_TOKEN"
-  # The one line that lets the worker pair without human approval,
-  # and only for 127.0.0.1 connections.
-  echo "AUTO_APPROVE_LOOPBACK=1"
-} > hub/.env
-chmod 600 hub/.env
+(
+  umask 077
+  mkdir -p hub/data hub/logs worker/logs
+  chmod 700 hub/data hub/logs worker/logs
+  {
+    echo "ALLOWED_USER_ID=0"
+    echo "WS_PORT=8080"
+    echo "WS_SECRET=$WS_SECRET"
+    echo "MCP_PORT=3000"
+    echo "MCP_TOKEN=$MCP_TOKEN"
+    # The one line that lets the worker pair without human approval,
+    # and only for 127.0.0.1 connections.
+    echo "AUTO_APPROVE_LOOPBACK=1"
+  } > hub/.env
+  chmod 600 hub/.env
+)
 
 # --- 6. Start hub (background) ---------------------------------------------
 if [ -f "$HUB_PID_FILE" ] && kill -0 "$(cat "$HUB_PID_FILE" 2>/dev/null)" 2>/dev/null; then
@@ -180,18 +204,60 @@ if ! [[ "$PAIR_CODE" =~ ^[A-F0-9]{32}$ ]]; then
 fi
 echo -e "${GREEN}✓${NC} Generated pair code"
 
-# --- 8. Write worker/.env ---------------------------------------------------
-AGENTS_JSON="[{\"name\":\"${AGENT_BINARY}\",\"binary\":\"${AGENT_BINARY}\",\"args\":[],\"description\":\"${AGENT_BINARY} on $(hostname)\",\"capabilities\":[\"${AGENT_CAPS//,/\",\"}\"]}]"
+# --- 8. Write worker/.env (preserve existing credentials on re-run, V19) ----
+AGENTS_JSON="$(node -e '
+const bin = process.argv[1];
+const caps = process.argv[2].split(",").filter(Boolean);
+const host = process.argv[3];
+const ollamaModel = process.argv[4];
+const presetArgs = {
+  claude: ["-p"],
+  codex: ["exec", "--skip-git-repo-check", "-"],
+  gemini: ["-p"],
+  aider: ["--yes", "--no-pretty"],
+};
+let agent;
+if (bin === "ollama" && ollamaModel) {
+  const safe = ollamaModel.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "model";
+  agent = {
+    name: `ollama-${safe}`,
+    binary: "ollama",
+    args: ["run", ollamaModel],
+    description: `ollama ${ollamaModel} on ${host}`,
+    capabilities: [...caps, ollamaModel.split(":")[0]].filter(Boolean),
+  };
+} else {
+  agent = {
+    name: bin,
+    binary: bin,
+    args: presetArgs[bin] ?? [],
+    description: `${bin} on ${host}`,
+    capabilities: caps,
+  };
+}
+process.stdout.write(JSON.stringify([agent]));
+' "$AGENT_BINARY" "$AGENT_CAPS" "$(hostname)" "$OLLAMA_MODEL")"
 
-{
-  echo "HUB_URL=ws://127.0.0.1:8080"
-  echo "PAIR_CODE=$PAIR_CODE"
-  echo "WS_SECRET=$WS_SECRET"
-  echo "WORKER_NAME=$(hostname)"
-  echo "WORKER_DESCRIPTION=Quickstart local worker"
-  echo "WORKER_AGENTS=$AGENTS_JSON"
-} > worker/.env
-chmod 600 worker/.env
+EXISTING_NODE_ID="$(read_env_val worker/.env NODE_ID)"
+EXISTING_PRIV_KEY="$(read_env_val worker/.env PRIVATE_KEY_HEX)"
+
+(
+  umask 077
+  {
+    printf 'HUB_URL=%s\n' "ws://127.0.0.1:8080"
+    if [ -n "$EXISTING_NODE_ID" ] && [ -n "$EXISTING_PRIV_KEY" ]; then
+      printf 'NODE_ID=%s\n' "$EXISTING_NODE_ID"
+      printf 'PRIVATE_KEY_HEX=%s\n' "$EXISTING_PRIV_KEY"
+    else
+      printf 'PAIR_CODE=%s\n' "$PAIR_CODE"
+    fi
+    printf 'WS_SECRET=%s\n' "$WS_SECRET"
+    printf 'WORKER_NAME=%s\n' "$(hostname)"
+    printf 'WORKER_DESCRIPTION=%s\n' "Quickstart local worker"
+    printf 'WORKER_AGENTS=%s\n' "$AGENTS_JSON"
+  } > worker/.env
+  chmod 600 worker/.env
+)
 
 # --- 9. Start worker (background) -------------------------------------------
 echo -e "${DIM}Starting worker + pairing...${NC}"
@@ -214,18 +280,26 @@ if [ -z "${WORKER_READY:-}" ]; then
 fi
 echo -e "${GREEN}✓${NC} Worker paired and online"
 
-# --- 10. Wire MCP client config ---------------------------------------------
+# --- 10. Wire MCP client config (pass token via env, not argv — SEC-16) ------
 if [ "$WIRE_MCP" = "1" ]; then
   MCP_URL="http://127.0.0.1:3000"
+  WIRE_RC=0
   if [ -n "$MCP_CONFIG_PATH" ]; then
-    node hub/dist/tools/wire-mcp.js --url "$MCP_URL" --token "$MCP_TOKEN" --config "$MCP_CONFIG_PATH"
+    ANYAGENT_MCP_TOKEN="$MCP_TOKEN" node hub/dist/tools/wire-mcp.js --url "$MCP_URL" --config "$MCP_CONFIG_PATH" || WIRE_RC=$?
   else
-    node hub/dist/tools/wire-mcp.js --url "$MCP_URL" --token "$MCP_TOKEN"
+    ANYAGENT_MCP_TOKEN="$MCP_TOKEN" node hub/dist/tools/wire-mcp.js --url "$MCP_URL" || WIRE_RC=$?
+  fi
+  if [ "$WIRE_RC" -eq 2 ]; then
+    echo ""
+    echo -e "${YELLOW}No global Claude Code / Cursor config detected — copy this snippet into your MCP client:${NC}"
+    ANYAGENT_MCP_TOKEN="$MCP_TOKEN" node hub/dist/tools/wire-mcp.js --url "$MCP_URL" --print
+  elif [ "$WIRE_RC" -ne 0 ]; then
+    echo -e "${YELLOW}⚠${NC}  wire-mcp exited with code $WIRE_RC (continuing)."
   fi
 else
   echo ""
   echo -e "${DIM}Skipped MCP client config (--no-wire). Snippet:${NC}"
-  node hub/dist/tools/wire-mcp.js --url "http://127.0.0.1:3000" --token "$MCP_TOKEN" --print
+  ANYAGENT_MCP_TOKEN="$MCP_TOKEN" node hub/dist/tools/wire-mcp.js --url "http://127.0.0.1:3000" --print
 fi
 
 # --- 11. Done ---------------------------------------------------------------

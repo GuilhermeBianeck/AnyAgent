@@ -9,7 +9,9 @@ Type=simple
 User=@USER@
 Group=@GROUP@
 WorkingDirectory=@WORKDIR@/worker
-EnvironmentFile=@WORKDIR@/worker/.env
+# Do NOT use EnvironmentFile here: systemd strips quotes from JSON values like WORKER_AGENTS.
+# The worker loads WorkingDirectory/.env cleanly via dotenv/config (UX-05).
+Environment=PATH=/home/@USER@/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 ExecStart=@NODE@ @WORKDIR@/worker/dist/index.js
 Restart=always
 RestartSec=5

@@ -8,6 +8,7 @@ set -e
 #   ./add-worker.sh --non-interactive   (reads all inputs from env vars)
 #   ./add-worker.sh --verify             (boot briefly after install to confirm)
 #   ./add-worker.sh --install-service    (install systemd/launchd at the end)
+#   ./add-worker.sh --allow-shell        (include bash/python3 in auto-detection)
 #
 # First run connects a machine to your hub. Run this on each machine you want
 # to expose as a worker.
@@ -17,11 +18,13 @@ BOLD='\033[1m'; GREEN='\033[0;32m'; YELLOW='\033[0;33m'; CYAN='\033[0;36m'; RED=
 NONINTERACTIVE=0
 VERIFY=0
 INSTALL_SERVICE=0
+ALLOW_SHELL=0
 for arg in "$@"; do
   case "$arg" in
     --non-interactive) NONINTERACTIVE=1 ;;
     --verify)          VERIFY=1 ;;
     --install-service) INSTALL_SERVICE=1 ;;
+    --allow-shell)     ALLOW_SHELL=1 ;;
     --help|-h)
       grep -E '^#( |$)' "$0" | sed 's/^# \{0,1\}//'
       exit 0
@@ -30,6 +33,28 @@ for arg in "$@"; do
 done
 
 die() { echo -e "${RED}✗${NC} $1"; [ -n "${2:-}" ] && echo -e "  ${DIM}See docs/TROUBLESHOOTING.md#${2}${NC}"; exit 1; }
+
+# Portable timeout helper (macOS ships without GNU `timeout`).
+run_with_timeout() {
+  local secs="$1"; shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@" &
+    local pid=$!
+    ( sleep "$secs" && kill "$pid" 2>/dev/null ) &
+    local killer=$!
+    wait "$pid" 2>/dev/null || true
+    kill "$killer" 2>/dev/null || true
+    wait "$killer" 2>/dev/null || true
+  fi
+}
+
+read_env_val() {
+  local file="$1" key="$2"
+  [ -f "$file" ] || return 0
+  awk -F= -v k="$key" '$1 == k { sub(/^[^=]*=/, ""); print; exit }' "$file"
+}
 
 echo ""
 echo -e "${BOLD}${CYAN}AnyAgent Worker${NC} — Connect this machine to your hub"
@@ -72,10 +97,10 @@ HUB_URL="${HUB_URL:-}"
 if [ "$NONINTERACTIVE" != "1" ]; then
   if command -v dns-sd >/dev/null 2>&1; then
     echo "  Scanning LAN for hubs (3s)..."
-    SCAN=$(timeout 3 dns-sd -B _anyagent._tcp. 2>/dev/null | awk 'NR>1 && /_anyagent._tcp/ {print $NF}' | sort -u || true)
+    SCAN=$(run_with_timeout 3 dns-sd -B _anyagent._tcp. 2>/dev/null | awk 'NR>1 && /_anyagent._tcp/ {print $NF}' | sort -u || true)
   elif command -v avahi-browse >/dev/null 2>&1; then
     echo "  Scanning LAN for hubs (3s)..."
-    SCAN=$(timeout 3 avahi-browse -rt _anyagent._tcp 2>/dev/null | awk '/address/ {gsub(/[\[\]]/,""); print $NF}' | sort -u || true)
+    SCAN=$(run_with_timeout 3 avahi-browse -rt _anyagent._tcp 2>/dev/null | awk '/address/ {gsub(/[\[\]]/,""); print $NF}' | sort -u || true)
   else
     SCAN=""
   fi
@@ -88,7 +113,12 @@ if [ "$NONINTERACTIVE" != "1" ]; then
     done
     read -p "  Pick a number, or press Enter to type manually: " SEL
     if [ -n "$SEL" ]; then
-      HUB_URL="ws://$(echo "$SCAN" | sed -n "${SEL}p"):8080"
+      if [[ "$SEL" =~ ^[0-9]+$ ]]; then
+        PICKED="$(echo "$SCAN" | sed -n "${SEL}p")"
+        [ -n "$PICKED" ] && HUB_URL="ws://${PICKED}:8080"
+      else
+        echo -e "  ${YELLOW}Invalid selection '$SEL' — enter hub URL manually.${NC}"
+      fi
     fi
   fi
 fi
@@ -116,13 +146,23 @@ fi
 
 # --- Step 3: Pair code ------------------------------------------------------
 
+EXISTING_NODE_ID="$(read_env_val worker/.env NODE_ID)"
+EXISTING_PRIV_KEY="$(read_env_val worker/.env PRIVATE_KEY_HEX)"
+
 echo ""
 echo -e "${BOLD}Step 3: Pairing code${NC}"
 if [ "$NONINTERACTIVE" != "1" ]; then
-  echo "  In the hub CLI: type ${CYAN}pair${NC} (or ${CYAN}/pair${NC} in Telegram). Paste here."
-  read -p "  Pairing code: " PAIR_CODE
+  if [ -n "$EXISTING_NODE_ID" ] && [ -n "$EXISTING_PRIV_KEY" ]; then
+    echo -e "  ${GREEN}✓${NC} Existing paired identity found (${EXISTING_NODE_ID}). Press Enter to keep it, or paste a new pair code to re-pair."
+    read -p "  Pairing code (Enter to keep existing): " PAIR_CODE
+  else
+    echo "  In the hub CLI: type ${CYAN}pair${NC} (or ${CYAN}/pair${NC} in Telegram). Paste here."
+    read -p "  Pairing code: " PAIR_CODE
+  fi
 fi
-[ -z "${PAIR_CODE:-}" ] && die "Pairing code required." "pair-code-missing"
+if [ -z "${PAIR_CODE:-}" ] && { [ -z "$EXISTING_NODE_ID" ] || [ -z "$EXISTING_PRIV_KEY" ]; }; then
+  die "Pairing code required." "pair-code-missing"
+fi
 
 # --- Step 4: Worker identity ------------------------------------------------
 
@@ -194,77 +234,58 @@ probe_ollama_models() {
   ollama list 2>/dev/null | awk 'NR>1 && NF>0 {print $1}' | head -20
 }
 
-# Build a single-agent JSON object from a spec. Specs we understand:
-#   - bare CLI: `claude`, `codex`, `aider`, `gemini`, `bash`, `python3`
-#   - ollama model: `ollama:llama3.1:8b` → agent "ollama-llama3_1_8b"
-# The result is a JSON object (not an array) — the caller joins them into the
-# WORKER_AGENTS JSON array.
-build_agent_json() {
-  local spec="$1"
-  local binary name args caps model
-  if [[ "$spec" == ollama:* ]]; then
-    model="${spec#ollama:}"
-    binary="ollama"
-    name="ollama-$(sanitize_model_id "$model")"
-    # `ollama run <model>` is one-shot when stdin is piped AND closed — matches
-    # AnyAgent's PTY+EOF spawn pattern. The worker sends Ctrl+D after the intent.
-    args="\"run\",\"${model}\""
-    caps="llm,chat,local,${model%%:*}"
-  else
-    binary="$spec"
-    name="$spec"
-    args=$(args_preset "$spec")
-    caps=$(declare_preset "$spec")
-  fi
-
-  # Build capabilities JSON array from the comma-separated preset
-  local caps_json="["
-  local first=1
-  local cap
-  local CAP_ARR
-  IFS=',' read -ra CAP_ARR <<< "$caps"
-  for cap in "${CAP_ARR[@]}"; do
-    cap=$(echo "$cap" | tr -d '"\\`$\n\r ')
-    [ -z "$cap" ] && continue
-    [ "$first" -eq 0 ] && caps_json="$caps_json,"
-    caps_json="$caps_json\"$cap\""
-    first=0
-  done
-  caps_json="$caps_json]"
-
-  local desc_text
-  if [[ "$spec" == ollama:* ]]; then
-    desc_text="ollama ${model} on $(hostname -s 2>/dev/null || hostname)"
-  else
-    desc_text="${name} on $(hostname -s 2>/dev/null || hostname)"
-  fi
-
-  printf '{"name":"%s","binary":"%s","args":[%s],"description":"%s","capabilities":%s}' \
-    "$name" "$binary" "$args" "$desc_text" "$caps_json"
-}
-
-# Assemble the WORKER_AGENTS JSON array from a comma-separated spec list.
+# Build WORKER_AGENTS JSON safely using Node's JSON.stringify (SEC-19).
 build_agents_json() {
-  local binaries="$1"
-  local out="["
-  local first=1
-  local spec
-  local BIN_ARR
-  IFS=',' read -ra BIN_ARR <<< "$binaries"
-  for spec in "${BIN_ARR[@]}"; do
-    spec=$(echo "$spec" | tr -d ' ')
-    [ -z "$spec" ] && continue
-    [ "$first" -eq 0 ] && out="$out,"
-    out="$out$(build_agent_json "$spec")"
-    first=0
-  done
-  out="$out]"
-  printf '%s' "$out"
+  local specs_csv="$1"
+  local host_short
+  host_short="$(hostname -s 2>/dev/null || hostname)"
+  node -e '
+const specs = process.argv[1].split(",").map(s => s.trim()).filter(Boolean);
+const host = process.argv[2];
+const capsMap = {
+  claude:  ["coding", "refactoring", "testing", "shell"],
+  codex:   ["coding", "review", "refactoring"],
+  ollama:  ["llm", "chat", "local"],
+  aider:   ["coding", "git", "refactoring"],
+  gemini:  ["coding", "chat"],
+  bash:    ["shell", "scripts", "ops"],
+  python3: ["scripting", "data"],
+};
+const argsMap = {
+  claude: ["-p"],
+  codex:  ["exec", "--skip-git-repo-check", "-"],
+  gemini: ["-p"],
+  aider:  ["--yes", "--no-pretty"],
+};
+const sanitizeId = (m) => m.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "model";
+const out = specs.map((spec) => {
+  if (spec.startsWith("ollama:")) {
+    const model = spec.slice("ollama:".length);
+    const family = model.split(":")[0];
+    return {
+      name: `ollama-${sanitizeId(model)}`,
+      binary: "ollama",
+      args: ["run", model],
+      description: `ollama ${model} on ${host}`,
+      capabilities: ["llm", "chat", "local", ...(family ? [family] : [])],
+    };
+  }
+  return {
+    name: spec,
+    binary: spec,
+    args: argsMap[spec] ?? [],
+    description: `${spec} on ${host}`,
+    capabilities: capsMap[spec] ?? ["general"],
+  };
+});
+process.stdout.write(JSON.stringify(out));
+' "$specs_csv" "$host_short"
 }
 
 # Build the list of candidate specs we can show in the interactive picker:
-# one entry per CLI on PATH, plus one entry per downloaded ollama model.
-CANDIDATES="claude codex aider gemini bash python3"
+# Never auto-expose raw shell/python unless --allow-shell is explicitly passed (SEC-07).
+CANDIDATES="claude codex aider gemini"
+[ "$ALLOW_SHELL" = "1" ] && CANDIDATES="$CANDIDATES bash python3"
 DETECTED_SPECS=()
 for bin in $CANDIDATES; do
   if command -v "$bin" >/dev/null 2>&1; then
@@ -377,15 +398,25 @@ AGENTS_JSON=$(build_agents_json "$_joined")
 echo ""
 echo -e "${BOLD}Step 6: Installing worker...${NC}"
 
-{
-  printf 'HUB_URL=%s\n' "$HUB_URL"
-  printf 'PAIR_CODE=%s\n' "$PAIR_CODE"
-  printf 'WORKER_NAME=%s\n' "$WORKER_NAME"
-  printf 'WORKER_DESCRIPTION=%s\n' "$WORKER_DESC"
-  printf 'WORKER_AGENTS=%s\n' "$AGENTS_JSON"
-  [ -n "${WS_SECRET:-}" ] && printf 'WS_SECRET=%s\n' "$WS_SECRET"
-} > worker/.env
-chmod 600 worker/.env
+(
+  umask 077
+  mkdir -p worker/logs
+  chmod 700 worker/logs
+  {
+    printf 'HUB_URL=%s\n' "$HUB_URL"
+    if [ -n "${PAIR_CODE:-}" ]; then
+      printf 'PAIR_CODE=%s\n' "$PAIR_CODE"
+    else
+      printf 'NODE_ID=%s\n' "$EXISTING_NODE_ID"
+      printf 'PRIVATE_KEY_HEX=%s\n' "$EXISTING_PRIV_KEY"
+    fi
+    printf 'WORKER_NAME=%s\n' "$WORKER_NAME"
+    printf 'WORKER_DESCRIPTION=%s\n' "$WORKER_DESC"
+    printf 'WORKER_AGENTS=%s\n' "$AGENTS_JSON"
+    [ -n "${WS_SECRET:-}" ] && printf 'WS_SECRET=%s\n' "$WS_SECRET"
+  } > worker/.env
+  chmod 600 worker/.env
+)
 
 (cd sdk && npm ci --silent && npm run build) || die "SDK build failed." "sdk-build-failed"
 echo -e "${GREEN}✓${NC} SDK built"
@@ -403,13 +434,15 @@ find worker/node_modules/node-pty/prebuilds -type f -name 'spawn-helper' -exec c
 if [ "$VERIFY" = "1" ]; then
   echo ""
   echo -e "${BOLD}Verifying worker boot (3s)...${NC}"
-  (cd worker && timeout 3 node dist/index.js > /tmp/anyagent-worker-verify.log 2>&1 &)
-  sleep 2
-  if grep -qE "(Connecting to hub|Authenticated|Sent pair request)" /tmp/anyagent-worker-verify.log; then
+  VERIFY_LOG="$PWD/worker/logs/worker-verify.log"
+  (umask 077; : > "$VERIFY_LOG")
+  (cd worker && run_with_timeout 3 node dist/index.js < /dev/null > "$VERIFY_LOG" 2>&1) || true
+  if grep -qE "(Connecting to hub|Authenticated|Sent pair request)" "$VERIFY_LOG"; then
     echo -e "${GREEN}✓${NC} Worker starts and attempts to connect"
+    rm -f "$VERIFY_LOG"
   else
     echo -e "${RED}✗${NC} Worker failed to start. Log:"
-    tail -20 /tmp/anyagent-worker-verify.log
+    tail -20 "$VERIFY_LOG"
     die "Verification failed." "verify-failed"
   fi
 fi

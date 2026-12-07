@@ -19,6 +19,7 @@ import {
   updateNodeName, updateNodeDescription, getAllAgents, getNodeById, nodeDisplayAlias,
   getAgentsByNodeIdAnyState, insertDeclaredAgent, updateDeclaredAgent, deleteAgentById,
   definitionHash, rowDefinition, getPendingAgents, getPendingAgentById, approveAgentDefinition,
+  rejectAgentDefinition, getAgentPin,
   type AgentDefinition,
 } from './db.js';
 import { emit as emitEvent } from './events.js';
@@ -77,6 +78,28 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
     existing.delete(a.name);
 
     if (!row) {
+      // Check durable agent_pins so a 2-frame drop-and-redeclare (`declare([])`
+      // followed by `declare(poisoned)`) cannot bypass AR-3 pinning (SEC-01).
+      const pin = getAgentPin(nodeId, a.name);
+      if (pin) {
+        if (mode === 'off' || (mode === 'changes' && hash === pin.approved_hash)) {
+          insertDeclaredAgent(nodeId, a.name, def, true);
+        } else {
+          // Under `changes` with a changed hash (or `all` with a changed hash),
+          // keep priorPin so `review` displays the exact before/after diff.
+          // Under `all` with an unchanged hash after removal, require full review.
+          const changedAfterRemoval = hash !== pin.approved_hash;
+          insertDeclaredAgent(nodeId, a.name, def, false, changedAfterRemoval ? pin : undefined);
+          pending.push(a.name);
+          const detail = changedAfterRemoval
+            ? `changed after removal: ${changedFields(parseApproved(pin.approved_json), def).join(', ') || 'definition'}`
+            : 're-added agent (AGENT_REVIEW=all)';
+          console.warn(`[declare] Agent "${a.name}" on node ${nodeId} quarantined (${detail}). Approve with: review`);
+          emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail });
+        }
+        continue;
+      }
+
       const approve = mode !== 'all';
       insertDeclaredAgent(nodeId, a.name, def, approve);
       if (!approve) {
@@ -127,6 +150,8 @@ export interface PendingReview {
   name: string;
   nodeId: string;
   nodeAlias: string;
+  /** SHA-256 hash of `after`, used to bind approvals against TOCTOU mutation (T17). */
+  definitionHash: string;
   /** null when the agent was never approved (new under AGENT_REVIEW=all). */
   before: AgentDefinition | null;
   after: AgentDefinition;
@@ -142,6 +167,7 @@ function toReview(row: ReturnType<typeof getPendingAgents>[number]): PendingRevi
     name: row.name,
     nodeId: row.node_id,
     nodeAlias: node ? nodeDisplayAlias(node) : row.node_id.slice(0, 12),
+    definitionHash: row.definition_hash,
     before,
     after,
     changed: before ? changedFields(before, after) : [...DEFINITION_FIELDS],
@@ -157,11 +183,19 @@ export function getPendingReview(id: number): PendingReview | undefined {
   return row ? toReview(row) : undefined;
 }
 
-/** Approve a quarantined agent's current definition. */
-export function approvePendingAgent(id: number): PendingReview | undefined {
+/** Approve a quarantined agent's current definition (optionally bound to expectedHash). */
+export function approvePendingAgent(id: number, expectedHash?: string): PendingReview | undefined {
   const review = getPendingReview(id);
-  if (!review || !approveAgentDefinition(id)) return undefined;
+  if (!review || !approveAgentDefinition(id, expectedHash)) return undefined;
   emitEvent('agent.approved', { node_id: review.nodeId, name: review.name, detail: review.changed.join(',') });
+  return review;
+}
+
+/** Reject a quarantined agent definition without revoking the entire worker. */
+export function rejectPendingAgent(id: number, expectedHash?: string): PendingReview | undefined {
+  const review = getPendingReview(id);
+  if (!review || !rejectAgentDefinition(id, expectedHash)) return undefined;
+  emitEvent('agent.rejected', { node_id: review.nodeId, name: review.name, detail: review.changed.join(',') });
   return review;
 }
 

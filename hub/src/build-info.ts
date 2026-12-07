@@ -6,7 +6,8 @@
  */
 
 import { readFileSync } from 'fs';
-import { join } from 'path';
+import { dirname, join, resolve } from 'path';
+import { fileURLToPath } from 'url';
 import { hubRoot } from './paths.js';
 
 interface BuildInfo {
@@ -22,20 +23,31 @@ declare const __ANYAGENT_VERSION__: string | undefined;
 
 let cached: BuildInfo | null = null;
 
+function readVersionFrom(pkgPath: string): string | undefined {
+  try {
+    const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8')) as { version?: string };
+    return typeof pkg.version === 'string' && pkg.version.length > 0 ? pkg.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function getBuildInfo(): BuildInfo {
   if (cached) return cached;
   let version = '0.0.0';
   if (typeof __ANYAGENT_VERSION__ === 'string' && __ANYAGENT_VERSION__.length > 0) {
     version = __ANYAGENT_VERSION__;
   } else {
+    // Prefer package.json next to this compiled module so ANYAGENT_HUB_DIR
+    // overrides (data dir) never mask the hub package version (RT-11).
+    let fromModule: string | undefined;
     try {
-      // In the `npm start` layout, package.json sits alongside hub/
-      const pkgPath = join(hubRoot(), 'package.json');
-      const pkg = JSON.parse(readFileSync(pkgPath, 'utf-8')) as { version?: string };
-      if (pkg.version) version = pkg.version;
+      const here = dirname(fileURLToPath(import.meta.url));
+      fromModule = readVersionFrom(resolve(here, '..', 'package.json'));
     } catch {
-      // Best effort — keep 0.0.0 placeholder
+      // CJS bundle fallback
     }
+    version = fromModule ?? readVersionFrom(join(hubRoot(), 'package.json')) ?? '0.0.0';
   }
   cached = {
     version,

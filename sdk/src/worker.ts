@@ -1,6 +1,6 @@
 import { WebSocket } from 'ws';
 import { generateKeyPairSync, sign as cryptoSign } from 'crypto';
-import { writeFileSync, readFileSync, existsSync } from 'fs';
+import { writeFileSync, readFileSync, existsSync, chmodSync } from 'fs';
 import { join } from 'path';
 import type {
   JsonRpcRequest,
@@ -45,9 +45,11 @@ export interface WorkerClient {
   /** Send raw binary data (legacy TTY mode) */
   sendRawOutput: (data: Buffer) => void;
   /** Notify hub that the spawned process exited */
-  sendExit: (code: number) => void;
+  sendExit: (code: number, taskId?: string) => void;
   /** Notify hub of spawn success/failure */
   sendSpawnResult: (success: boolean, pid?: number, error?: string) => void;
+  /** Gracefully close the connection and stop automatic reconnection */
+  close: () => void;
   /** Current task ID (set after spawn, null when idle) */
   currentTaskId: string | null;
 }
@@ -105,11 +107,15 @@ function saveCredentials(nodeId: string, privateKeyHex: string): void {
     content += `\nPRIVATE_KEY_HEX=${privateKeyHex}`;
   }
   writeFileSync(envPath, content.replace(/^\n+/, '') + '\n', { mode: 0o600 });
+  try { chmodSync(envPath, 0o600); } catch { /* best effort on non-POSIX */ }
   console.log('[sdk] Credentials saved to .env (permissions: owner-only)');
 }
 
 export function createWorker(hubUrl: string, config: WorkerConfig, events: WorkerEvents = {}): WorkerClient {
   let pendingPrivateKeyHex: string | null = null;
+  let currentWs: WebSocket | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let closed = false;
 
   const client: WorkerClient = {
     currentTaskId: null,
@@ -138,22 +144,47 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
         currentWs.send(data, { binary: true });
       }
     },
-    sendExit(code: number) {
+    sendExit(code: number, taskId?: string) {
+      const effectiveTaskId = taskId ?? client.currentTaskId ?? undefined;
       if (currentWs) {
-        sendJson(currentWs, makeRpc('exit', { code }));
+        sendJson(currentWs, makeRpc('exit', effectiveTaskId ? { code, taskId: effectiveTaskId } : { code }));
       }
-      client.currentTaskId = null;
+      if (!taskId || client.currentTaskId === taskId) {
+        client.currentTaskId = null;
+      }
     },
     sendSpawnResult(success: boolean, pid?: number, error?: string) {
       if (currentWs) {
         sendJson(currentWs, makeRpc('spawn_result', { success, pid, error }));
       }
     },
+    close() {
+      if (closed) return;
+      closed = true;
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      client.currentTaskId = null;
+      events.onKill?.();
+      const ws = currentWs;
+      currentWs = null;
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.CONNECTING) {
+            ws.terminate();
+          } else if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CLOSING) {
+            ws.close(1000, 'worker shutdown');
+          }
+        } catch {
+          // ignore close race
+        }
+      }
+    },
   };
 
-  let currentWs: WebSocket | null = null;
-
   function connect(): void {
+    if (closed) return;
     const headers: Record<string, string> = {};
     const wsSecret = process.env.WS_SECRET;
     if (wsSecret) {
@@ -163,6 +194,10 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
     currentWs = ws;
 
     ws.on('open', () => {
+      if (closed) {
+        ws.close(1000, 'worker shutdown');
+        return;
+      }
       console.log(`[sdk] Connected to hub at ${hubUrl}`);
       const nodeId = process.env.NODE_ID;
       const privateKeyHex = process.env.PRIVATE_KEY_HEX;
@@ -275,7 +310,8 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
             const challengeBuf = Buffer.from(params.challenge, 'hex');
             const privateKeyObj = { key: privateKeyBuf, format: 'der' as const, type: 'pkcs8' as const };
             const signature = cryptoSign(null, challengeBuf, privateKeyObj).toString('hex');
-            sendJson(ws, makeRpc('auth_response', { nodeId, challenge: params.challenge, signature }, 3));
+            const activeTaskIds = client.currentTaskId ? [client.currentTaskId] : [];
+            sendJson(ws, makeRpc('auth_response', { nodeId, challenge: params.challenge, signature, activeTaskIds }, 3));
           } catch (err) {
             console.error('[sdk] Failed to sign challenge:', err instanceof Error ? err.message : 'unknown error');
             ws.close();
@@ -310,14 +346,28 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
     });
 
     ws.on('close', (code: number, reason: Buffer) => {
+      if (currentWs !== ws && !closed) {
+        // Stale socket event after a newer connection replaced it
+        return;
+      }
       currentWs = null;
       client.currentTaskId = null;
       events.onKill?.();
+
+      if (closed) {
+        return;
+      }
 
       if (code === 4401) {
         console.error('[sdk] Connection rejected: WS_SECRET mismatch. Check WS_SECRET env var on this worker.');
         console.error('[sdk] NOT retrying (fix WS_SECRET and restart).');
         return; // Do not retry — wrong secret will fail forever
+      }
+
+      if (code === 4403) {
+        console.error('[sdk] Connection rejected: worker revoked or forbidden by hub.');
+        console.error('[sdk] NOT retrying. Re-pair if this machine should be re-authorized.');
+        return;
       }
 
       // Don't retry if pairing was rejected (code consumed, no point retrying)
@@ -332,7 +382,10 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
         const reasonStr = reason.toString() || 'unknown';
         console.log(`[sdk] Disconnected (code=${code}, reason=${reasonStr}). Reconnecting in 5s...`);
       }
-      setTimeout(connect, RECONNECT_DELAY_MS);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        if (!closed) connect();
+      }, RECONNECT_DELAY_MS);
     });
 
     ws.on('error', (err) => {

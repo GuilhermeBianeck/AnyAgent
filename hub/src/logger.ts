@@ -15,8 +15,13 @@ import { logsDir } from './paths.js';
 const LOGS_DIR = logsDir();
 const LOG_PATH = join(LOGS_DIR, 'hub.log');
 
-const MAX_LOG_BYTES = parseInt(process.env.LOG_MAX_BYTES ?? '', 10) || 10 * 1024 * 1024; // 10MB
-const MAX_LOG_FILES = parseInt(process.env.LOG_MAX_FILES ?? '', 10) || 5;
+// Read dynamically so .env values loaded by `dotenv/config` take effect (SEC-15).
+function maxLogBytes(): number {
+  return parseInt(process.env.LOG_MAX_BYTES ?? '', 10) || 10 * 1024 * 1024;
+}
+function maxLogFiles(): number {
+  return parseInt(process.env.LOG_MAX_FILES ?? '', 10) || 5;
+}
 
 let initialized = false;
 
@@ -24,17 +29,18 @@ function rotateIfNeeded(): void {
   try {
     if (!existsSync(LOG_PATH)) return;
     const st = statSync(LOG_PATH);
-    if (st.size < MAX_LOG_BYTES) return;
+    if (st.size < maxLogBytes()) return;
 
-    // Shift: hub.log.(N-1) -> hub.log.N, delete oldest
-    const oldest = `${LOG_PATH}.${MAX_LOG_FILES}`;
+    const files = maxLogFiles();
+    const oldest = `${LOG_PATH}.${files}`;
     if (existsSync(oldest)) unlinkSync(oldest);
-    for (let i = MAX_LOG_FILES - 1; i >= 1; i--) {
+    for (let i = files - 1; i >= 1; i--) {
       const from = `${LOG_PATH}.${i}`;
       const to = `${LOG_PATH}.${i + 1}`;
       if (existsSync(from)) renameSync(from, to);
     }
     renameSync(LOG_PATH, `${LOG_PATH}.1`);
+    try { chmodSync(`${LOG_PATH}.1`, 0o600); } catch { /* best effort */ }
   } catch {
     // If rotation fails, keep writing — better than crashing the hub
   }
@@ -50,11 +56,12 @@ function rotateIfNeeded(): void {
 // ---------------------------------------------------------------------------
 
 const SECRET_PATTERNS: RegExp[] = [
-  /aat_[A-Za-z0-9_-]{20,}/g,            // scoped MCP tokens (tokens.ts)
-  /\bbot\d{5,}:[A-Za-z0-9_-]{20,}/g,    // Telegram bot token inside API URLs
-  /\b\d{5,}:[A-Za-z0-9_-]{30,}\b/g,     // Telegram bot token on its own
+  /aat_[A-Za-z0-9_-]{20,}/g,                 // scoped MCP tokens (tokens.ts)
+  /\bbot\d{5,}:[A-Za-z0-9_-]{20,}/g,         // Telegram bot token inside API URLs
+  /\b\d{5,}:[A-Za-z0-9_-]{30,}\b/g,          // Telegram bot token on its own
+  /\bBearer\s+[A-Za-z0-9._~+/=-]{16,}/gi,    // Authorization Bearer headers (SEC-16)
 ];
-const SECRET_ENV_VARS = ['MCP_TOKEN', 'WS_SECRET', 'BOT_TOKEN'];
+const SECRET_ENV_VARS = ['MCP_TOKEN', 'WS_SECRET', 'BOT_TOKEN', 'PRIVATE_KEY_HEX'];
 
 export function redactSecrets(text: string): string {
   let out = text;
@@ -110,9 +117,14 @@ export function initLogger(): void {
   const origError = console.error.bind(console);
   terminalOnly = origLog;
 
-  console.log = (...args: unknown[]): void => { origLog(...args); writeLine('info', args); };
-  console.warn = (...args: unknown[]): void => { origWarn(...args); writeLine('warn', args); };
-  console.error = (...args: unknown[]): void => { origError(...args); writeLine('error', args); };
+  const redactArgs = (args: unknown[]): unknown[] =>
+    args.map(a => (typeof a === 'string' ? redactSecrets(a) : a));
+
+  // Redact configured secrets from stdout/stderr as well as hub.log (SEC-16).
+  // One-time secrets intended for the operator go through printSecret().
+  console.log = (...args: unknown[]): void => { origLog(...redactArgs(args)); writeLine('info', args); };
+  console.warn = (...args: unknown[]): void => { origWarn(...redactArgs(args)); writeLine('warn', args); };
+  console.error = (...args: unknown[]): void => { origError(...redactArgs(args)); writeLine('error', args); };
 
   // Capture unhandled crashes
   process.on('uncaughtException', (err: Error) => {

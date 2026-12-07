@@ -4,12 +4,12 @@ import 'dotenv/config';
 // Order matters: dotenv loads .env, then logger + netlog read env flags.
 initLogger();
 initNetlog();
-import { createBot } from './bot.js';
-import { createGateway, onWorkerOnline } from './gateway.js';
-import { createMcpServer, onMcpTask } from './mcp.js';
+import { createBot, sendApprovalPrompt } from './bot.js';
+import { createGateway, onWorkerOnline, onSessionEnd } from './gateway.js';
+import { createMcpServer, onMcpTask, onApprovalPending } from './mcp.js';
 import { hasScopedTokens } from './tokens.js';
 import { startCli } from './cli.js';
-import { failStaleTasks, clearAllSessions, cleanOldTasks } from './db.js';
+import { failStaleTasks, clearAllSessions, cleanOldTasks, expireStaleApprovals } from './db.js';
 import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
 import { processNextQueued } from './manager.js';
@@ -64,18 +64,48 @@ onWorkerOnline((nodeId) => {
   }
 });
 
+// Single canonical queue dispatcher (prevents duplicate spawns when both
+// CLI and Telegram are active — fixes 01 §4.1 double-dispatch bug).
+onSessionEnd((nodeId) => {
+  const qr = processNextQueued(nodeId);
+  if (qr.outcome === 'started') {
+    console.log(`[hub] Queued task started: ${qr.agentName} (${qr.taskId})`);
+    if (bot && qr.chatId && qr.chatId > 0) {
+      bot.api.sendMessage(
+        qr.chatId,
+        `▶️ Queued task started on <code>${escapeHtml(qr.agentName ?? '')}</code>.`,
+        { parse_mode: 'HTML' },
+      ).catch(() => {});
+    }
+  }
+});
+
+// Periodically expire persisted pending_approval rows (V5).
+setInterval(() => { expireStaleApprovals(); }, 30_000).unref();
+
 // MCP server — enabled by MCP_TOKEN (admin) and/or scoped tokens from `token create`
 if (MCP_TOKEN || hasScopedTokens()) {
   createMcpServer(MCP_PORT, MCP_TOKEN);
 
   if (bot) {
-    onMcpTask((task) => {
-      bot.api.sendMessage(
-        allowedUserId,
-        `MCP: <i>${escapeHtml(task.intent.length > 80 ? task.intent.slice(0, 80) + '...' : task.intent)}</i> → <code>${escapeHtml(task.agent_name ?? 'unknown')}</code>`,
-        { parse_mode: 'HTML' }
-      ).catch(() => {});
+    // Always deliver interactive Approve/Deny cards when an MCP or A2A task
+    // enters pending_approval (V5).
+    onApprovalPending((task) => {
+      sendApprovalPrompt(bot, allowedUserId, task).catch(() => {});
     });
+
+    // Respect PRIVACY.md:25 ("MCP traffic stays entirely local — no Telegram
+    // involvement") unless the operator explicitly opts in with NOTIFY_MCP_TO_TELEGRAM=1 (SEC-16).
+    if (process.env.NOTIFY_MCP_TO_TELEGRAM === '1') {
+      onMcpTask((task) => {
+        if (task.status === 'pending_approval') return;
+        bot.api.sendMessage(
+          allowedUserId,
+          `MCP: <i>${escapeHtml(task.intent.length > 80 ? task.intent.slice(0, 80) + '...' : task.intent)}</i> → <code>${escapeHtml(task.agent_name ?? 'unknown')}</code>`,
+          { parse_mode: 'HTML' }
+        ).catch(() => {});
+      });
+    }
   }
 
   console.log(`[hub] MCP server on port ${MCP_PORT}${MCP_TOKEN ? '' : ' (scoped tokens only; MCP_TOKEN unset)'}`);

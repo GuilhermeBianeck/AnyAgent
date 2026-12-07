@@ -36,7 +36,13 @@ test('token labels and agent entries are validated', () => {
 
 test('only the hash is stored; the plaintext resolves to its scope', () => {
   assert.match(laptopOnly, /^aat_[A-Za-z0-9_-]{43}$/);
-  assert.deepEqual(resolveBearer(`Bearer ${laptopOnly}`), { token: 'cursor-laptop', agents: ['claude@laptop'], readonly: false });
+  assert.deepEqual(resolveBearer(`Bearer ${laptopOnly}`), {
+    token: 'cursor-laptop',
+    agents: ['claude@laptop'],
+    readonly: false,
+    allowContext: false,
+    nodeBindings: { laptop: 'node_a' },
+  });
   assert.equal(resolveBearer(`Bearer ${laptopOnly}x`), null);
   assert.equal(resolveBearer(laptopOnly), null, 'Bearer prefix required');
   assert.deepEqual(resolveBearer('Bearer admin-secret', 'admin-secret')?.token, 'admin');
@@ -51,22 +57,24 @@ test('admin token sees every tool', async () => {
   ]);
 });
 
-test('a name@alias token gets only that explicit tool — no short form the hub could re-route', async () => {
+test('a name@alias token gets only that explicit tool — no short form or operator context by default', async () => {
   assert.deepEqual(await toolNames(laptopOnly), [
-    'anyagent_claude_laptop', 'anyagent_context', 'anyagent_list_agents', 'anyagent_route',
+    'anyagent_claude_laptop', 'anyagent_list_agents', 'anyagent_route',
     'anyagent_task_cancel', 'anyagent_task_status',
   ]);
 });
 
 test('a bare-name token gets the short form and every machine for that name', async () => {
   assert.deepEqual(await toolNames(claudeAny), [
-    'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop', 'anyagent_context',
+    'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop',
     'anyagent_list_agents', 'anyagent_route', 'anyagent_task_cancel', 'anyagent_task_status',
   ]);
 });
 
-test('a read-only token cannot run anything', async () => {
-  assert.deepEqual(await toolNames(reader), ['anyagent_context', 'anyagent_list_agents', 'anyagent_task_status']);
+test('a read-only token cannot run anything and sees anyagent_context only with allowContext', async () => {
+  assert.deepEqual(await toolNames(reader), ['anyagent_list_agents', 'anyagent_task_status']);
+  const withCtx = createToken('reader-ctx', { readonly: true, allowContext: true }).token;
+  assert.deepEqual(await toolNames(withCtx), ['anyagent_context', 'anyagent_list_agents', 'anyagent_task_status']);
 });
 
 test('list_agents is filtered to the token scope', async () => {

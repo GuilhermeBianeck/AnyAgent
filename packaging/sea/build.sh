@@ -130,8 +130,12 @@ fi
 
 # --- 6. postject the blob ----------------------------------------------------
 echo -e "${DIM}injecting blob via postject...${NC}"
-# postject is a peer dep; invoke via npx so we don't require it as a cli/
-# dependency (the built binary doesn't need it).
+# Use lockfile-pinned local postject from cli/node_modules (SEC-11).
+POSTJECT_BIN="$REPO_ROOT/cli/node_modules/.bin/postject"
+if [ ! -x "$POSTJECT_BIN" ]; then
+  echo "Pinned postject binary not found at $POSTJECT_BIN. Run 'cd cli && npm ci'." >&2
+  exit 1
+fi
 POSTJECT_ARGS=(
   "$OUT_BIN"
   NODE_SEA_BLOB
@@ -141,7 +145,7 @@ POSTJECT_ARGS=(
 if [ "$OS" = "darwin" ]; then
   POSTJECT_ARGS+=(--macho-segment-name NODE_SEA)
 fi
-npx --yes postject "${POSTJECT_ARGS[@]}"
+"$POSTJECT_BIN" "${POSTJECT_ARGS[@]}"
 
 # --- 7. re-sign on macOS -----------------------------------------------------
 if [ "$OS" = "darwin" ]; then

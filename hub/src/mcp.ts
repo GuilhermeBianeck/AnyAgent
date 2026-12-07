@@ -19,6 +19,7 @@ import type { TaskRow, OutputParams } from './types.js';
 import { isTerminalStatus } from './types.js';
 import { insertTask } from './db.js';
 import { onStructuredOutput } from './gateway.js';
+import { stripTerminalControl } from './output.js';
 
 type ToolExtra = ServerContext;
 type ProgressFn = (message: string) => void;
@@ -184,9 +185,20 @@ function textResult(text: string, structured?: Record<string, unknown>, isError?
 
 type McpTaskCallback = (task: TaskRow) => void;
 let onMcpTaskCallback: McpTaskCallback | null = null;
+const approvalPendingCallbacks: McpTaskCallback[] = [];
 
 export function onMcpTask(callback: McpTaskCallback): void {
   onMcpTaskCallback = callback;
+}
+
+export function onApprovalPending(callback: McpTaskCallback): void {
+  approvalPendingCallbacks.push(callback);
+}
+
+export function notifyApprovalPending(task: TaskRow): void {
+  for (const cb of approvalPendingCallbacks) {
+    try { cb(task); } catch { /* isolate */ }
+  }
 }
 
 const waitForTask = waitForTerminal;
@@ -221,21 +233,28 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
     return textResult(hint, undefined, true);
   }
   // Defence in depth: tools outside the token's scope are not even listed,
-  // but re-check against the machine the call actually resolved to.
-  if (!scopeAllows(scope, agent.name, aliasOf(agent))) {
+  // but re-check against the machine (including immutable node_id) the call resolved to.
+  if (!scopeAllows(scope, agent.name, aliasOf(agent), agent.node_id)) {
     return deniedResult(`Token "${scope.token}" may not call ${agent.name}@${aliasOf(agent)}.`, `out of scope: ${agent.name}@${aliasOf(agent)}`);
   }
 
   const taskId = createTaskId();
-  insertTask(taskId, 'mcp', intent, 0); // chatId=0 for MCP tasks
+  insertTask(taskId, 'mcp', intent, 0, 0, scope.token); // chatId=0, isolated by token_label
 
-  // Use manager.startAgentForTask — includes approval gate + context injection
-  const result = startAgentForTask(agent, taskId, intent, 0, routingMethod);
+  // Use manager.startAgentForTask — includes global approval gate + isolated context injection
+  const result = startAgentForTask(agent, taskId, intent, 0, routingMethod, {
+    tokenLabel: scope.token,
+    allowContext: scope.allowContext === true,
+    source: 'mcp',
+  });
 
   // Notify via callback
   if (result.outcome !== 'offline' && result.outcome !== 'queue_full') {
     const task = getTask(taskId);
-    if (task && onMcpTaskCallback) onMcpTaskCallback(task);
+    if (task) {
+      if (result.outcome === 'pending_approval') notifyApprovalPending(task);
+      if (onMcpTaskCallback) onMcpTaskCallback(task);
+    }
   }
 
   const current = (): TaskOutput => {
@@ -278,12 +297,14 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
     if (completed) {
       const out = taskToOutput(completed);
       if (completed.status === 'complete') {
-        return textResult(completed.result_summary ?? `Task completed${ranOn}.`, out);
+        const cleanRes = completed.result_summary ? stripTerminalControl(completed.result_summary) : undefined;
+        if (cleanRes !== undefined) out.result = cleanRes;
+        return textResult(cleanRes || `Task completed${ranOn}.`, out);
       }
       if (completed.status === 'cancelled') {
         return textResult(`Task cancelled${ranOn}.`, out, true);
       }
-      return textResult(`Task failed${ranOn}: ${completed.error ?? 'unknown'}`, out, true);
+      return textResult(`Task failed${ranOn}: ${stripTerminalControl(completed.error ?? 'unknown')}`, out, true);
     }
     return textResult(`Task ${taskId}${ranOn} still running after ${timeoutMs}ms. Use anyagent_task_status to check.`, current());
   }
@@ -389,7 +410,7 @@ function registerStaticTools(reg: ToolRegistry): void {
       }),
     },
     reg.handlerNoArgs('anyagent_list_agents', async () => {
-      const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias));
+      const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
       const structured = {
         agents: agents.map(a => ({
           name: a.name,
@@ -457,7 +478,7 @@ function registerStaticTools(reg: ToolRegistry): void {
     },
     reg.handler('anyagent_route', async ({ intent, timeout_ms }: { intent: string; timeout_ms?: number }, extra) => {
       // Only agents this token may call are candidates.
-      const routing = findAgentByCapability(intent, a => scopeAllows(scope, a.name, aliasOf(a)));
+      const routing = findAgentByCapability(intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
       if (routing.type === 'none') {
         return textResult('No online agents available.', undefined, true);
       }
@@ -527,27 +548,31 @@ function registerStaticTools(reg: ToolRegistry): void {
     );
   }
 
-  reg.claim('anyagent_context');
-  server.registerTool(
-    'anyagent_context',
-    {
-      title: 'Operator context',
-      description: 'Read the operator\'s persistent context (environment info, preferences, notes).',
-      annotations: READ_ONLY,
-      outputSchema: z.object({ context: z.string() }),
-    },
-    reg.handlerNoArgs('anyagent_context', async () => {
-      const ctx = getContext();
-      return textResult(ctx || 'No operator context set.', { context: ctx ?? '' });
-    })
-  );
+  // Gate operator context behind explicit allowContext scope (SEC-08).
+  // Admin token (MCP_TOKEN) has allowContext=true; scoped tokens must opt in with --allow-context.
+  if (scope.allowContext) {
+    reg.claim('anyagent_context');
+    server.registerTool(
+      'anyagent_context',
+      {
+        title: 'Operator context',
+        description: 'Read the operator\'s persistent context (environment info, preferences, notes).',
+        annotations: READ_ONLY,
+        outputSchema: z.object({ context: z.string() }),
+      },
+      reg.handlerNoArgs('anyagent_context', async () => {
+        const ctx = getContext();
+        return textResult(ctx || 'No operator context set.', { context: ctx ?? '' });
+      })
+    );
+  }
 }
 
 function registerDynamicAgentTools(reg: ToolRegistry): void {
   const server = reg.server;
   const scope = reg.ctx;
   if (scope.readonly) return; // read-only tokens cannot run agents
-  const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias));
+  const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
 
   // ---- Short-form tools (one per distinct agent NAME, regardless of node) ----
   // Register `anyagent_<name>` once per distinct name. The handler uses the
@@ -598,12 +623,13 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
     const toolName = explicitToolName(a.name, a.nodeAlias);
     if (!reg.claim(toolName)) continue;
     const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-    const nodeName = a.nodeName && a.nodeName !== a.nodeAlias ? ` (${a.nodeName})` : '';
+    // Omit mutable worker-declared nodeName from MCP tool descriptions so a
+    // compromised worker cannot inject unpinned text without triggering review (SEC-06).
     server.registerTool(
       toolName,
       {
         title: `${a.name} on ${a.nodeAlias}`,
-        description: `${a.description || a.name} on ${a.nodeAlias}${nodeName}${caps}`,
+        description: `${a.description || a.name} on ${a.nodeAlias}${caps}`,
         annotations: RUNS_AGENT,
         inputSchema: {
           intent: z.string().describe('What you want this agent to do'),
@@ -651,9 +677,32 @@ export function mcpServerRunning(): boolean {
  * scoped tokens from the `token` CLI command are also accepted. With no admin
  * token, only scoped tokens can authenticate.
  */
+const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
+
+function isOriginAllowed(origin: string | undefined): boolean {
+  if (!origin) return true;
+  const allowed = (process.env.MCP_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  return allowed.includes(origin);
+}
+
+function resolveA2aBaseUrl(req: IncomingMessage, boundPort: number): string {
+  const configured = process.env.A2A_PUBLIC_URL?.trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  // Never reflect arbitrary attacker Host headers into the Agent Card (SEC-10).
+  const host = req.headers.host?.trim();
+  if (host && LOOPBACK_HOST_RE.test(host)) {
+    return `http://${host}`;
+  }
+  return `http://127.0.0.1:${boundPort}`;
+}
+
 export function createMcpServer(mcpPort: number, adminToken?: string): Server {
   const MAX_BODY_SIZE = 1_048_576;
   running = true;
+  let actualPort = mcpPort;
 
   // One handler for the process. It speaks MCP 2026-07-28 (stateless core,
   // server/discover, per-request _meta) and, via `legacy: 'stateless'`, keeps
@@ -666,6 +715,13 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
   const nodeHandler = toNodeHandler(mcpHandler, { maxRequestBodySize: MAX_BODY_SIZE });
 
   const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    // Reject unexpected browser Origins to prevent cross-origin / DNS-rebinding reads (SEC-17).
+    if (!isOriginAllowed(req.headers.origin)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Origin not allowed' }));
+      return;
+    }
+
     // ---- Unauthenticated liveness / readiness / metrics endpoints ----
     // Deliberately before the Bearer gate so orchestrators can probe without
     // needing the MCP token.
@@ -701,11 +757,11 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
     }
 
     // A2A discovery (AR-8, opt-in). Agent Cards are fetched without auth by
-    // design; the RPC endpoint they point to requires a token.
+    // design; never reflect unvalidated Host headers and prevent shared caching (SEC-10).
     const path = url.split('?')[0];
     if (a2aEnabled() && method === 'GET' && path === AGENT_CARD_PATH) {
-      const base = (process.env.A2A_PUBLIC_URL ?? `http://${req.headers.host ?? `localhost:${mcpPort}`}`).replace(/\/+$/, '');
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'max-age=60' });
+      const base = resolveA2aBaseUrl(req, actualPort);
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
       res.end(JSON.stringify(buildAgentCard(base)));
       return;
     }
@@ -734,19 +790,28 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
     let body: string | undefined;
     if (req.method === 'POST') {
       body = await new Promise<string>((resolve, reject) => {
-        let data = '';
+        const chunks: Buffer[] = [];
         let size = 0;
+        let overflow = false;
         req.on('data', (chunk: Buffer) => {
+          if (overflow) return;
           size += chunk.length;
-          if (size > MAX_BODY_SIZE) { req.destroy(); reject(new Error('Body too large')); return; }
-          data += chunk;
+          if (size > MAX_BODY_SIZE) {
+            overflow = true;
+            reject(new Error('Body too large'));
+            req.resume();
+            return;
+          }
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
         });
-        req.on('end', () => resolve(data));
+        req.on('end', () => { if (!overflow) resolve(Buffer.concat(chunks).toString('utf-8')); });
         req.on('error', reject);
       }).catch(() => undefined);
       if (body === undefined) {
-        res.writeHead(413, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ error: 'Request body too large' }));
+        if (!res.headersSent && !res.destroyed) {
+          res.writeHead(413, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Request body too large' }));
+        }
         return;
       }
     }
@@ -783,10 +848,13 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
     await nodeHandler(req, res, parsed);
   });
 
-  httpServer.listen(mcpPort, () => {
+  // Bind loopback by default so local hubs are never accidentally exposed to LAN (SEC-17).
+  // Operators serving remote MCP clients set MCP_HOST=0.0.0.0 (or a Tailscale IP).
+  const bindHost = process.env.MCP_HOST?.trim() || '127.0.0.1';
+  httpServer.listen(mcpPort, bindHost, () => {
     const addr = httpServer.address();
-    const port = typeof addr === 'object' && addr ? addr.port : mcpPort;
-    console.log(`[mcp] MCP server listening on port ${port}`);
+    actualPort = typeof addr === 'object' && addr ? addr.port : mcpPort;
+    console.log(`[mcp] MCP server listening on ${bindHost}:${actualPort}`);
   });
   return httpServer;
 }

@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
-  <img src="https://img.shields.io/badge/node-%3E%3D18-brightgreen" alt="Node.js" />
+  <img src="https://img.shields.io/badge/node-%3E%3D22.5-brightgreen" alt="Node.js" />
   <img src="https://img.shields.io/badge/MCP-compatible-purple" alt="MCP" />
   <img src="https://img.shields.io/badge/self--hosted-privacy--first-orange" alt="Self-hosted" />
 </p>
@@ -65,7 +65,7 @@ anyagent quickstart
 
 Installs a ~110MB single-file binary at `~/.local/bin/anyagent`. The binary bundles Node 22, the hub, the worker, **and** the native `pty.node` + `spawn-helper` — nothing else to install. `anyagent quickstart`:
 
-1. Detects a local AI CLI (`claude`, `codex`, `aider`, `ollama`, `gemini`, or `bash`)
+1. Detects a local AI CLI (`claude`, `codex`, `aider`, `ollama`, or `gemini`; pass `--allow-shell` or `--binary bash` to opt in to raw shell)
 2. Writes `./anyagent-hub/.env` and `./anyagent-worker/.env` with generated secrets
 3. Starts the hub + a local worker as child processes (auto-paired over loopback)
 4. Injects the `anyagent` entry into `~/.claude.json` (backs up first)
@@ -133,10 +133,9 @@ Pass `--install-service` to either script to install a systemd/launchd unit at t
 Then wire up your MCP client:
 
 ```bash
-# From the hub checkout, inject into ~/.claude.json (backup saved automatically):
-node hub/dist/tools/wire-mcp.js \
-  --url http://HUB_IP:3000 \
-  --token "$(grep MCP_TOKEN hub/.env | cut -d= -f2)"
+# From the hub checkout, inject into ~/.claude.json (backup saved automatically, token passed via env):
+ANYAGENT_MCP_TOKEN="$(grep '^MCP_TOKEN=' hub/.env | cut -d= -f2)" \
+  node hub/dist/tools/wire-mcp.js --url http://HUB_IP:3000
 ```
 
 Or add manually to Claude Code / Cursor's `.mcp.json`:
@@ -145,6 +144,7 @@ Or add manually to Claude Code / Cursor's `.mcp.json`:
 {
   "mcpServers": {
     "anyagent": {
+      "type": "http",
       "url": "http://HUB_IP:3000",
       "headers": { "Authorization": "Bearer YOUR_MCP_TOKEN" }
     }
@@ -230,12 +230,12 @@ anyagent> route fix the authentication bug
 | `approve [off\|mcp\|always]` | Approval mode |
 | `context [set\|add\|clear]` | Operator context |
 | `revoke <node_id>` | Revoke worker |
-| `review [approve <#\|name@alias>]` | Agents quarantined after their definition changed; approve one |
-| `purge` | Clear task history |
+| `review [approve\|reject <#\|name@alias>]` | Inspect quarantined agent diffs and approve or reject them |
+| `purge` | Clear all task history and `VACUUM` SQLite |
 | `events [watch]` | Recent worker/task events, or tail live |
 | `net` | Recent outbound connections (requires `AUDIT_NETWORK=1`) |
 | `audit [n]` | Recent MCP tool calls: token, tool, `agent@node`, outcome (full log in `hub/logs/audit.log`) |
-| `token create <label> [--agents a,b@alias] [--readonly]` | Scoped MCP token (shown once). `token list`, `token revoke <label>` |
+| `token create <label> [--agents a,b@alias] [--readonly] [--allow-context]` | Scoped MCP token (shown once). `token list`, `token revoke <label>` |
 | `status` | Current status |
 
 Any unrecognized text is forwarded as input to the active agent session.
@@ -260,13 +260,16 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `ALLOWED_USER_ID` | — | Your Telegram user ID (numeric). Required only when `BOT_TOKEN` is set. |
 | `WS_PORT` | `8080` | WebSocket port for workers |
 | `WS_SECRET` | — | Shared secret for worker auth (recommended) |
+| `MCP_HOST` | `127.0.0.1` | Bind address for the MCP/A2A HTTP server. Defaults to loopback-only; set `0.0.0.0` for LAN/Tailscale/Docker. |
 | `MCP_PORT` | `3000` | MCP HTTP server port |
 | `MCP_TOKEN` | — | Full-access ("admin") MCP bearer token. The MCP server starts if this is set or any scoped token exists. |
 | `SESSION_TIMEOUT_MS` | `1800000` | Inactivity timeout (30 min) |
 | `MAX_QUEUE_DEPTH` | `3` | Max queued tasks per worker |
-| `AUTO_APPROVE_LOOPBACK` | — | Set `=1` to auto-approve pair requests from `127.0.0.1`/`::1`. Used by `quickstart.sh`; ignored for non-loopback connections. |
+| `APPROVAL_TIMEOUT_MINUTES` | `15` | How long `pending_approval` tasks wait before expiring (persisted in SQLite across restarts) |
+| `NOTIFY_MCP_TO_TELEGRAM` | `0` | Set `=1` to mirror passive MCP task completions to Telegram (off by default for privacy) |
+| `AUTO_APPROVE_LOOPBACK` | — | Set `=1` to auto-approve pair requests from `127.0.0.1`/`::1` (ignored when proxy headers are present). Used by `quickstart.sh`. |
 | `A2A_ENABLED` | — | Set `=1` to publish an A2A v1.0 Agent Card at `/.well-known/agent-card.json` and accept A2A JSON-RPC at `/a2a` on `MCP_PORT`. |
-| `A2A_PUBLIC_URL` | `http://<Host header>` | Base URL advertised in the Agent Card (set this behind a reverse proxy). |
+| `A2A_PUBLIC_URL` | `http://127.0.0.1:<MCP_PORT>` | Base URL advertised in the Agent Card (set this behind a reverse proxy or LAN host; non-loopback `Host` headers are not reflected). |
 | `A2A_WAIT_MS` | `60000` | How long `SendMessage` waits for the agent before returning a working task (max 120000). |
 | `AGENT_REVIEW` | `changes` | Agent definition pinning. `changes`: an agent whose binary, args, description or capabilities change is hidden until you approve it with `review`. `all`: new agents need review too. `off`: accept changes automatically. |
 
@@ -310,7 +313,8 @@ Agent descriptions become MCP tool descriptions that every connected client feed
 | `PAIR_CODE` | — | One-time pairing code (first run only) |
 | `WS_SECRET` | — | Must match hub if set |
 | `WORKER_NAME` | hostname | Display name |
-| `WORKER_AGENTS` | *required* | JSON array of agent declarations |
+| `WORKER_AGENTS` | *required* | JSON array of agent declarations (worker refuses malformed JSON and only spawns locally declared `(binary, args)`) |
+| `WORKER_ENV_ALLOWLIST` | — | Optional comma-separated extra env vars forwarded to child processes (host secrets are stripped by default) |
 
 Worker also accepts CLI flags: `--hub`, `--pair`, `--secret`, `--name`, `--agents`, `--help`.
 
@@ -354,19 +358,19 @@ Worker also accepts CLI flags: `--hub`, `--pair`, `--secret`, `--name`, `--agent
 
 ## Security
 
-- Ed25519 challenge-response authentication
-- Timing-safe token comparison (MCP + WebSocket)
-- Binary allowlist — only declared agents can spawn
-- Environment sanitization — child processes don't see private keys
-- `.env` files written with 0600 permissions
-- Agent namespacing per worker — no cross-worker hijacking
-- Output ownership verification — workers can't spoof other workers' results
-- Task approval gate — optional human confirmation before execution
-- Session takeover prevention — new auth terminates prior connection
-- 1MB max payload (WebSocket + MCP HTTP)
-- Non-root Docker containers
-- Node revocation via `revoke` command
-- 30-day auto-cleanup of task history
+- Ed25519 challenge-response authentication + browser `Origin` CSWSH rejection
+- SHA-256 constant-time token comparison (MCP + WebSocket)
+- Worker-local `(binary, args)` authority — workers never run arbitrary hub-supplied args
+- Environment allowlist — child processes do not inherit AnyAgent keys or host credentials (`AWS_*`, `SSH_AUTH_SOCK`, `GH_TOKEN`, etc.)
+- Durable `agent_pins` hash-pinning + hash-bound `review approve`/`reject` (survives empty re-declares)
+- Frozen `nodes.alias` + immutable token `nodeBindings` + per-token context isolation (`--allow-context` opt-in)
+- `.env`, SQLite DB, and rotated logs enforced `0600` (`0700` data/log dirs)
+- Output ownership + `running`-state verification — workers can't spoof other workers' or unapproved tasks' results
+- Hub-wide task approval gate (`approve mcp`/`always`) with persisted 15-minute TTL
+- Synchronous WebSocket teardown on `revoke` (`4403`) + session takeover protection (`4409`)
+- 1MB max payload (WebSocket + MCP HTTP) + loopback-only MCP bind by default (`MCP_HOST=127.0.0.1`)
+- Non-root Docker containers (compiler/build tools excluded from worker runtime image)
+- 30-day auto-cleanup + full `purge` (`DELETE` + `VACUUM` + SQLite `secure_delete=ON`)
 
 See [PRIVACY.md](docs/PRIVACY.md) for the full trust model.
 

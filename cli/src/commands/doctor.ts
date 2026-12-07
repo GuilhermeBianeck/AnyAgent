@@ -1,18 +1,52 @@
 /**
  * `anyagent doctor` — validate a worker's config without needing to start it.
  *
- * Mirrors the worker-side `--doctor` but runs in the unified binary. Useful on
- * the HUB machine if you want to pre-flight a worker config file before copying
- * it over.
+ * Mirrors the worker-side `--doctor` using pure-Node PATH lookup (no flag
+ * injection or execution of untrusted agent binaries, SEC-20).
  */
 
-import { existsSync, readFileSync } from 'fs';
+import { existsSync, readFileSync, statSync, accessSync, constants } from 'fs';
 import { spawnSync } from 'child_process';
 import { lookup } from 'dns';
 import { promisify } from 'util';
-import { resolve } from 'path';
+import { resolve, isAbsolute, join, delimiter } from 'path';
 
 const lookupAsync = promisify(lookup);
+const SAFE_BINARY_RE = /^[A-Za-z0-9._/@:+\\-]+$/;
+
+function isExecutableFile(filePath: string): boolean {
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return false;
+    if (process.platform === 'win32') return true;
+    accessSync(filePath, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveExecutableOnPath(binary: string): string | null {
+  if (!binary || binary.startsWith('-') || !SAFE_BINARY_RE.test(binary)) {
+    return null;
+  }
+  const exts = process.platform === 'win32'
+    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
+    : [''];
+  if (isAbsolute(binary) || binary.includes('/') || binary.includes('\\')) {
+    for (const ext of exts) {
+      if (isExecutableFile(binary + ext)) return binary + ext;
+    }
+    return null;
+  }
+  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean)) {
+    for (const ext of exts) {
+      const candidate = join(dir, binary + ext);
+      if (isExecutableFile(candidate)) return candidate;
+    }
+  }
+  return null;
+}
 
 export async function runDoctor(argv: string[]): Promise<number> {
   const envPath = resolve(argv[0] ?? 'worker/.env');
@@ -55,20 +89,41 @@ export async function runDoctor(argv: string[]): Promise<number> {
     fail('HUB_URL is malformed', hubUrl);
   }
 
-  // 3. WORKER_AGENTS parses + each binary is on PATH
+  // 3. WORKER_AGENTS parses + each binary is executable on PATH
   if (!env.WORKER_AGENTS) {
     fail('WORKER_AGENTS not set');
   } else {
     try {
-      const agents = JSON.parse(env.WORKER_AGENTS) as Array<{ name: string; binary: string }>;
+      const agents = JSON.parse(env.WORKER_AGENTS) as Array<{ name: string; binary: string; args?: string[] }>;
       ok('WORKER_AGENTS parses', `${agents.length} agent(s)`);
       for (const a of agents) {
-        const which = process.platform === 'win32' ? 'where' : 'which';
-        const r = spawnSync(which, [a.binary], { encoding: 'utf-8' });
-        if (r.status === 0 && r.stdout.trim()) {
-          ok(`${a.name} → ${a.binary}`, r.stdout.trim().split('\n')[0]);
+        const found = resolveExecutableOnPath(a.binary);
+        if (found) {
+          ok(`${a.name} → ${a.binary}`, found);
         } else {
-          fail(`${a.name} → ${a.binary}`, 'NOT on PATH');
+          fail(`${a.name} → ${a.binary}`, 'NOT executable on PATH (or invalid binary name)');
+        }
+      }
+
+      const ollamaModels = agents
+        .filter(a => a.binary === 'ollama')
+        .map(a => (a.args && a.args.length > 1 ? a.args[1] : undefined))
+        .filter((m): m is string => !!m);
+      if (ollamaModels.length > 0) {
+        const probe = spawnSync('ollama', ['list'], { encoding: 'utf-8', timeout: 3000 });
+        if (probe.status === 0) {
+          const available = probe.stdout
+            .split('\n')
+            .slice(1)
+            .map(line => line.trim().split(/\s+/)[0])
+            .filter(Boolean);
+          ok('ollama server reachable', `${available.length} model(s) installed`);
+          for (const model of ollamaModels) {
+            if (available.includes(model)) ok('  ollama model ready', model);
+            else warn('  ollama model not downloaded', `run: ollama pull ${model}`);
+          }
+        } else {
+          fail('ollama server unreachable', 'is `ollama serve` running?');
         }
       }
     } catch {

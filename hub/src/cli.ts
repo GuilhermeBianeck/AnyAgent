@@ -6,19 +6,19 @@
 import { createInterface, Interface } from 'readline';
 import {
   createTaskId, findAgentByCapability, startAgentForTask,
-  processNextQueued, handleApprovalDecision, generatePairCode,
+  handleApprovalDecision, generatePairCode,
   approveWorkerPairing, rejectWorkerPairing, revokeWorker,
-  getWorkerList, getAgentList, getRecentTasks, getTask,
-  getActiveSessionByChatId, clearActiveSession, sendTtyInput,
+  getWorkerList, getAgentList, getAllRecentTasks, getTask, getPendingApprovalTasks,
+  getActiveSessionByChatId, clearActiveSession, stopActiveSession, sendTtyInput,
   setDefaultAgent, getDefaultAgent, clearDefaultAgent,
-  getApprovalMode, setApprovalMode, purgeTasksByChatId,
-  listPendingReviews, approvePendingAgent, reviewMode, type PendingReview,
+  getApprovalMode, setApprovalMode, purgeAllTasks, resolveTaskAgent,
+  listPendingReviews, approvePendingAgent, rejectPendingAgent, reviewMode, type PendingReview,
   cancelTask,
 } from './manager.js';
-import { getAgentByName, getAgentByNameAndAlias, insertTask, updateTaskStatus } from './db.js';
+import { getAgentByName, getAgentByNameAndAlias, getAgentByNameAndNode, insertTask, updateTaskStatus } from './db.js';
 import { getContext, setContext, appendContext, clearContext } from './context.js';
-import { onTtyOutput, onStructuredOutput, onSessionEnd, onPairingRequest, onWorkerOnline } from './gateway.js';
-import { stripAnsi } from './output.js';
+import { onTtyOutput, onStructuredOutput, onPairingRequest, onWorkerOnline } from './gateway.js';
+import { stripTerminalControl } from './output.js';
 import type { OutputParams, TaskStatus } from './types.js';
 import { getBuildInfo, formatUptime, uptimeSeconds } from './build-info.js';
 import { recentEventsList, onEvent, eventsLogPath } from './events.js';
@@ -37,8 +37,9 @@ const CYAN = '\x1b[36m';
 const DIM = '\x1b[2m';
 const RESET = '\x1b[0m';
 
-// CLI uses chatId=0 for all operations (single-user terminal)
-const CLI_CHAT_ID = 0;
+// Dedicated CLI chatId (-1) distinct from MCP/A2A (chatId=0) so running MCP
+// calls never hijack CLI stdin or spray raw PTY bytes across the REPL (V6).
+const CLI_CHAT_ID = -1;
 
 function statusIcon(online: boolean): string {
   return online ? `${GREEN}●${RESET}` : `${RED}●${RESET}`;
@@ -75,52 +76,54 @@ export function startCli(): void {
   // mid-typing — only update the prompt template so the next redraw uses it.
   onWorkerOnline(() => refreshPrompt());
 
+  // Track active `events watch` unsubscribe so Ctrl+C stops watching cleanly (V2).
+  let stopEventWatch: (() => void) | null = null;
+
   // --- Event handlers ---
 
-  onTtyOutput((_nodeId, data) => {
+  onTtyOutput((nodeId, data) => {
     const session = getActiveSessionByChatId(CLI_CHAT_ID);
-    if (session) {
-      process.stdout.write(stripAnsi(data.toString('utf-8')));
+    // Filter strictly by active CLI nodeId (V6 / SEC-12) and strip control/bidi (SEC-09).
+    if (session && session.nodeId === nodeId) {
+      process.stdout.write(stripTerminalControl(data.toString('utf-8')));
     }
   });
 
-  onStructuredOutput((_nodeId, params: OutputParams) => {
+  onStructuredOutput((nodeId, params: OutputParams) => {
+    const session = getActiveSessionByChatId(CLI_CHAT_ID);
+    if (!session || session.nodeId !== nodeId) return;
     const { type, payload } = params;
     switch (type) {
       case 'status': {
         const p = payload as { text?: string };
-        console.log(`${DIM}${p.text ?? ''}${RESET}`);
+        printSecret(`${DIM}${stripTerminalControl(p.text ?? '')}${RESET}`);
         break;
       }
       case 'progress': {
         const p = payload as { current?: number; total?: number; label?: string };
         const pct = p.total ? Math.round(((p.current ?? 0) / p.total) * 100) : 0;
-        process.stdout.write(`\r${CYAN}${p.current}/${p.total} (${pct}%)${p.label ? ' — ' + p.label : ''}${RESET}  `);
+        const label = p.label ? ' — ' + stripTerminalControl(p.label) : '';
+        process.stdout.write(`\r${CYAN}${p.current}/${p.total} (${pct}%)${label}${RESET}  `);
         break;
       }
       case 'result': {
         const p = payload as { text?: string };
-        console.log(`\n${p.text ?? ''}`);
+        // Print directly to terminal via printSecret so confidential agent
+        // outputs are not mirrored verbatim into hub.log (V11).
+        printSecret(`\n${stripTerminalControl(p.text ?? '')}`);
         break;
       }
       case 'error': {
         const p = payload as { message?: string };
-        console.log(`\n${RED}Error: ${p.message ?? 'unknown'}${RESET}`);
+        printSecret(`\n${RED}Error: ${stripTerminalControl(p.message ?? 'unknown')}${RESET}`);
         break;
       }
     }
   });
 
-  onSessionEnd((nodeId, _exitCode) => {
-    const qr = processNextQueued(nodeId);
-    if (qr.outcome === 'started') {
-      console.log(`${GREEN}▶${RESET} Queued task started: ${qr.agentName}`);
-    }
-  });
-
   onPairingRequest((connId, workerName, workerDesc) => {
-    const label = workerName || connId.slice(0, 8);
-    const desc = workerDesc ? ` — ${workerDesc}` : '';
+    const label = stripTerminalControl(workerName || connId.slice(0, 8));
+    const desc = workerDesc ? ` — ${stripTerminalControl(workerDesc)}` : '';
     console.log(`\n${YELLOW}${BOLD}Pairing request:${RESET} ${label}${desc}`);
     rl.question(`  Approve? (y/n): `, (answer) => {
       if (answer.toLowerCase() === 'y') {
@@ -141,15 +144,15 @@ export function startCli(): void {
   // A worker changed an agent's definition → it is hidden until reviewed (AR-3).
   onEvent((evt) => {
     if (evt.type !== 'agent.quarantined') return;
-    console.log(`\n${YELLOW}${BOLD}Agent quarantined:${RESET} ${evt.name} on ${evt.node_id} (${evt.detail ?? 'changed'}). It is hidden until you run ${BOLD}review${RESET}.`);
+    console.log(`\n${YELLOW}${BOLD}Agent quarantined:${RESET} ${stripTerminalControl(evt.name ?? '')} on ${evt.node_id} (${stripTerminalControl(evt.detail ?? 'changed')}). It is hidden until you run ${BOLD}review${RESET}.`);
     rl.prompt(true);
   });
 
   function printReview(r: PendingReview, index: number): void {
     const what = r.before ? `changed: ${r.changed.join(', ')}` : 'new agent';
-    console.log(`  ${BOLD}#${index}${RESET} ${r.name}@${r.nodeAlias} ${DIM}(${what})${RESET}`);
+    console.log(`  ${BOLD}#${index}${RESET} ${stripTerminalControl(r.name)}@${stripTerminalControl(r.nodeAlias)} ${DIM}(${what}; hash ${r.definitionHash.slice(0, 12)})${RESET}`);
     for (const field of r.changed) {
-      const show = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v));
+      const show = (v: unknown) => stripTerminalControl(typeof v === 'string' ? v : JSON.stringify(v));
       if (r.before) console.log(`      ${RED}- ${field}: ${show(r.before[field])}${RESET}`);
       console.log(`      ${GREEN}+ ${field}: ${show(r.after[field])}${RESET}`);
     }
@@ -175,8 +178,9 @@ ${BOLD}Setup${RESET}
   revoke <node_id>    Revoke a worker
   review              Agents quarantined after their definition changed
   review approve <#|name@alias>  Approve a quarantined agent
+  review reject <#|name@alias>   Reject a quarantined agent change
   token list          Scoped MCP tokens
-  token create <label> [--agents a,b@alias] [--readonly]
+  token create <label> [--agents a,b@alias] [--readonly] [--allow-context]
                       New MCP token limited to some agents / read-only
   token revoke <label>
 
@@ -225,9 +229,11 @@ ${BOLD}Config${RESET}
         } else {
           console.log(`${BOLD}Workers:${RESET}`);
           for (const w of workers) {
-            const nameSuffix = w.name && w.name !== w.alias ? ` (${w.name})` : '';
-            const desc = w.description ? ` — ${w.description}` : '';
-            console.log(`  ${statusIcon(w.online)} ${w.alias}${nameSuffix}${desc} ${DIM}(${w.nodeId})${RESET}`);
+            const name = stripTerminalControl(w.name);
+            const alias = stripTerminalControl(w.alias);
+            const nameSuffix = name && name !== alias ? ` (${name})` : '';
+            const desc = w.description ? ` — ${stripTerminalControl(w.description)}` : '';
+            console.log(`  ${statusIcon(w.online)} ${alias}${nameSuffix}${desc} ${DIM}(${w.nodeId})${RESET}`);
           }
         }
         break;
@@ -239,7 +245,6 @@ ${BOLD}Config${RESET}
           console.log('No agents registered. Connect a worker to declare agents.');
           break;
         }
-        // Group by node so the operator sees which machine owns each agent.
         const byNode = new Map<string, { nodeName: string; online: boolean; items: typeof agents }>();
         for (const a of agents) {
           if (!byNode.has(a.nodeAlias)) {
@@ -253,12 +258,14 @@ ${BOLD}Config${RESET}
         const aliases = [...byNode.keys()].sort();
         for (const alias of aliases) {
           const g = byNode.get(alias)!;
-          const nameSuffix = g.nodeName && g.nodeName !== alias ? ` ${DIM}(${g.nodeName})${RESET}` : '';
-          console.log(`  ${statusIcon(g.online)} ${BOLD}${alias}${RESET}${nameSuffix}`);
+          const safeAlias = stripTerminalControl(alias);
+          const safeNode = stripTerminalControl(g.nodeName);
+          const nameSuffix = safeNode && safeNode !== safeAlias ? ` ${DIM}(${safeNode})${RESET}` : '';
+          console.log(`  ${statusIcon(g.online)} ${BOLD}${safeAlias}${RESET}${nameSuffix}`);
           for (const a of g.items) {
             const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-            const desc = a.description ? ` — ${a.description}` : '';
-            console.log(`      ${statusIcon(a.online)} ${a.name}${desc}${caps}`);
+            const desc = a.description ? ` — ${stripTerminalControl(a.description)}` : '';
+            console.log(`      ${statusIcon(a.online)} ${stripTerminalControl(a.name)}${desc}${caps}`);
           }
         }
         console.log('');
@@ -269,23 +276,25 @@ ${BOLD}Config${RESET}
 
       case 'call': {
         if (!argStr) { console.log('Usage: call <name> | call <name>@<alias>'); break; }
-        // Allow `call claude@spot` to target a specific machine when multiple
-        // nodes have an agent of the same name. Falls back to name-only lookup.
+        // Explicit `name@alias` NEVER silently falls back to another machine (SEC-18).
         const atIdx = argStr.lastIndexOf('@');
         const agentName = atIdx >= 0 ? argStr.slice(0, atIdx) : argStr;
         const alias = atIdx >= 0 ? argStr.slice(atIdx + 1) : '';
         const agent = alias
-          ? (getAgentByNameAndAlias(agentName, alias) ?? getAgentByName(agentName))
+          ? getAgentByNameAndAlias(agentName, alias)
           : getAgentByName(agentName);
         if (!agent) {
           console.log(`${RED}Agent "${argStr}" not found.${RESET}`);
           break;
         }
         const existing = getActiveSessionByChatId(CLI_CHAT_ID);
-        if (existing) clearActiveSession(existing.nodeId);
+        if (existing) stopActiveSession(existing.nodeId, 'operator');
         const taskId = createTaskId();
         insertTask(taskId, 'cli', `call:${argStr}`, CLI_CHAT_ID);
-        const result = startAgentForTask(agent, taskId, `call:${argStr}`, CLI_CHAT_ID, 'explicit');
+        const result = startAgentForTask(agent, taskId, `call:${argStr}`, CLI_CHAT_ID, 'explicit', {
+          interactive: true,
+          source: 'cli',
+        });
         renderStartResult(result);
         break;
       }
@@ -326,30 +335,26 @@ ${BOLD}Config${RESET}
       case 'stop': {
         const session = getActiveSessionByChatId(CLI_CHAT_ID);
         if (!session) { console.log('No active session.'); break; }
-        clearActiveSession(session.nodeId);
-        console.log(`${RED}■${RESET} Session ended${session.agentName ? ': ' + session.agentName : ''}`);
-        const qr = processNextQueued(session.nodeId);
-        if (qr.outcome === 'started') {
-          console.log(`${GREEN}▶${RESET} Queued task started: ${qr.agentName}`);
-        }
+        const { killed } = stopActiveSession(session.nodeId, 'operator');
+        console.log(`${RED}■${RESET} Session ended${session.agentName ? ': ' + session.agentName : ''}${killed ? ' (process stopped)' : ''}`);
         break;
       }
 
       case 'tasks': {
-        const tasks = getRecentTasks(CLI_CHAT_ID, 10);
+        const tasks = getAllRecentTasks(10);
         if (tasks.length === 0) { console.log('No tasks yet.'); break; }
         console.log(`${BOLD}Recent tasks:${RESET}`);
         for (const t of tasks) {
           const intent = t.intent.length > 50 ? t.intent.slice(0, 50) + '...' : t.intent;
           const agent = t.agent_name ? ` → ${t.agent_name}` : '';
-          const src = t.source === 'mcp' ? ' (MCP)' : '';
-          console.log(`  ${taskIcon(t.status as TaskStatus)} ${DIM}${t.task_id.slice(0, 12)}${RESET}${agent}${src}  ${intent}`);
+          const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'a2a' ? ' (A2A)' : t.source === 'telegram' ? ' (TG)' : '';
+          console.log(`  ${taskIcon(t.status as TaskStatus)} ${DIM}${t.task_id.slice(0, 12)}${RESET}${agent}${src}  ${stripTerminalControl(intent)}`);
           if (t.result_summary) {
-            const s = t.result_summary.length > 60 ? t.result_summary.slice(0, 60) + '...' : t.result_summary;
+            const s = stripTerminalControl(t.result_summary.length > 60 ? t.result_summary.slice(0, 60) + '...' : t.result_summary);
             console.log(`    ${DIM}→ ${s}${RESET}`);
           }
           if (t.error) {
-            console.log(`    ${RED}✗ ${t.error}${RESET}`);
+            console.log(`    ${RED}✗ ${stripTerminalControl(t.error)}${RESET}`);
           }
         }
         break;
@@ -375,20 +380,20 @@ ${BOLD}Config${RESET}
           if (task.error) console.log(`\n  ${RED}Error: ${task.error}${RESET}`);
         } else {
           // history — show last 20 tasks
-          const tasks = getRecentTasks(CLI_CHAT_ID, 20);
+          const tasks = getAllRecentTasks(20);
           if (tasks.length === 0) { console.log('No task history yet.'); break; }
           console.log(`${BOLD}Task history:${RESET}`);
           for (const t of tasks) {
             const intent = t.intent.length > 40 ? t.intent.slice(0, 40) + '...' : t.intent;
             const agent = t.agent_name ? ` → ${t.agent_name}` : '';
-            const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'telegram' ? ' (TG)' : '';
-            console.log(`  ${taskIcon(t.status as TaskStatus)} ${DIM}${t.task_id.slice(0, 12)}${RESET}${agent}${src}  ${intent}`);
+            const src = t.source === 'mcp' ? ' (MCP)' : t.source === 'a2a' ? ' (A2A)' : t.source === 'telegram' ? ' (TG)' : '';
+            console.log(`  ${taskIcon(t.status as TaskStatus)} ${DIM}${t.task_id.slice(0, 12)}${RESET}${agent}${src}  ${stripTerminalControl(intent)}`);
             if (t.result_summary) {
-              const s = t.result_summary.length > 60 ? t.result_summary.slice(0, 60) + '...' : t.result_summary;
+              const s = stripTerminalControl(t.result_summary.length > 60 ? t.result_summary.slice(0, 60) + '...' : t.result_summary);
               console.log(`    ${DIM}→ ${s}${RESET}`);
             }
             if (t.error) {
-              console.log(`    ${RED}✗ ${t.error}${RESET}`);
+              console.log(`    ${RED}✗ ${stripTerminalControl(t.error)}${RESET}`);
             }
           }
           console.log(`\n${DIM}Use "history <task_id>" for full detail.${RESET}`);
@@ -422,15 +427,16 @@ ${BOLD}Config${RESET}
         // events                 → show last 20 events
         // events watch           → tail events live
         if (argStr === 'watch') {
-          console.log(`${DIM}Tailing event log. Press Ctrl+C to stop.${RESET}`);
-          onEvent((evt) => {
+          if (stopEventWatch) stopEventWatch();
+          console.log(`${DIM}Tailing event log. Press Ctrl+C to stop watching.${RESET}`);
+          stopEventWatch = onEvent((evt) => {
             const parts = [evt.t.slice(11, 19), evt.type];
-            if (evt.name) parts.push(evt.name);
+            if (evt.name) parts.push(stripTerminalControl(evt.name));
             if (evt.node_id) parts.push(DIM + evt.node_id + RESET);
-            if (evt.detail) parts.push(`— ${evt.detail}`);
+            if (evt.detail) parts.push(`— ${stripTerminalControl(evt.detail)}`);
             console.log(parts.join(' '));
           });
-          return; // don't re-prompt; user Ctrl+Cs
+          return;
         }
         const events = recentEventsList(20);
         if (events.length === 0) {
@@ -534,20 +540,50 @@ ${BOLD}Config${RESET}
           break;
         }
         if (sub === 'create') {
-          if (!label) { console.log('Usage: token create <label> [--agents a,b@alias] [--readonly]'); break; }
+          if (!label) { console.log('Usage: token create <label> [--agents a,b@alias] [--readonly] [--allow-context]'); break; }
           let agents: string[] | undefined;
           let readonly = false;
+          let allowContext = false;
+          let parseError = false;
           for (let i = 0; i < rest.length; i++) {
             const flag = rest[i];
-            if (flag === '--readonly' || flag === '--read-only') readonly = true;
-            else if (flag === '--agents') agents = (rest[++i] ?? '').split(',').map(s => s.trim()).filter(Boolean);
-            else if (flag.startsWith('--agents=')) agents = flag.slice(9).split(',').map(s => s.trim()).filter(Boolean);
-            else { console.log(`${RED}Unknown option "${flag}".${RESET}`); agents = undefined; readonly = false; break; }
+            if (flag === '--readonly' || flag === '--read-only') {
+              readonly = true;
+            } else if (flag === '--allow-context' || flag === '--context') {
+              allowContext = true;
+            } else if (flag === '--agents') {
+              const raw = rest[++i];
+              if (!raw || raw.startsWith('--')) {
+                console.log(`${RED}Missing value for --agents.${RESET}`);
+                parseError = true;
+                break;
+              }
+              agents = raw.split(',').map(s => s.trim()).filter(Boolean);
+              if (agents.length === 0) {
+                console.log(`${RED}--agents requires at least one agent name.${RESET}`);
+                parseError = true;
+                break;
+              }
+            } else if (flag.startsWith('--agents=')) {
+              agents = flag.slice(9).split(',').map(s => s.trim()).filter(Boolean);
+              if (agents.length === 0) {
+                console.log(`${RED}--agents requires at least one agent name.${RESET}`);
+                parseError = true;
+                break;
+              }
+            } else {
+              // Fail closed on any unrecognized flag — NEVER fall through to mint
+              // a wildcard token (SEC-05 / RT-03).
+              console.log(`${RED}Unknown option "${flag}". Usage: token create <label> [--agents a,b@alias] [--readonly] [--allow-context]${RESET}`);
+              parseError = true;
+              break;
+            }
           }
+          if (parseError) break;
           try {
-            const { token, scope } = createToken(label, { agents, readonly });
+            const { token, scope } = createToken(label, { agents, readonly, allowContext });
             const what = scope.readonly ? 'read-only' : scope.agents === '*' ? 'all agents' : scope.agents.join(', ');
-            console.log(`${GREEN}✓${RESET} Token ${BOLD}${label}${RESET} (${what}). Copy it now — it is not shown again:`);
+            console.log(`${GREEN}✓${RESET} Token ${BOLD}${label}${RESET} (${what}${scope.allowContext ? ', +context' : ''}). Copy it now — it is not shown again:`);
             // printSecret: shown in the terminal, never written to hub.log
             // (only the token's SHA-256 is stored anywhere).
             printSecret(`\n  ${BOLD}${token}${RESET}\n`);
@@ -598,11 +634,20 @@ ${BOLD}Config${RESET}
           console.log(`\n${DIM}Approve: review approve <#|name@alias>. If a change looks malicious, revoke the worker instead.${RESET}`);
           break;
         }
-        if (sub !== 'approve' || !target) { console.log('Usage: review | review approve <#|name@alias>'); break; }
+        if ((sub !== 'approve' && sub !== 'reject') || !target) {
+          console.log('Usage: review | review approve <#|name@alias> | review reject <#|name@alias>');
+          break;
+        }
         const byIndex = /^#?\d+$/.test(target) ? pending[parseInt(target.replace('#', ''), 10) - 1] : undefined;
         const picked = byIndex ?? pending.find(r => `${r.name}@${r.nodeAlias}` === target);
         if (!picked) { console.log(`${RED}No pending agent "${target}". Run "review" to list.${RESET}`); break; }
-        const approved = approvePendingAgent(picked.id);
+        if (sub === 'reject') {
+          const rejected = rejectPendingAgent(picked.id, picked.definitionHash);
+          if (rejected) console.log(`${YELLOW}✗${RESET} Rejected ${rejected.name}@${rejected.nodeAlias}. Prior pin remains intact.`);
+          else console.log(`${RED}Could not reject — it may have already been handled or changed.${RESET}`);
+          break;
+        }
+        const approved = approvePendingAgent(picked.id, picked.definitionHash);
         if (approved) console.log(`${GREEN}✓${RESET} Approved ${approved.name}@${approved.nodeAlias}. It is visible to MCP and routing again.`);
         else console.log(`${RED}Could not approve — it may have been approved or changed again.${RESET}`);
         break;
@@ -611,17 +656,17 @@ ${BOLD}Config${RESET}
       case 'revoke': {
         if (!argStr) { console.log('Usage: revoke <node_id>'); break; }
         const ok = revokeWorker(argStr);
-        if (ok) console.log(`${GREEN}✓${RESET} Node ${argStr} revoked.`);
+        if (ok) console.log(`${GREEN}✓${RESET} Node ${argStr} revoked and disconnected.`);
         else console.log(`${RED}Node "${argStr}" not found.${RESET}`);
         break;
       }
 
       case 'purge': {
-        const count = purgeTasksByChatId(CLI_CHAT_ID);
+        const count = purgeAllTasks();
         clearDefaultAgent(CLI_CHAT_ID);
         const session = getActiveSessionByChatId(CLI_CHAT_ID);
-        if (session) clearActiveSession(session.nodeId);
-        console.log(`${GREEN}✓${RESET} Purged ${count} task(s).`);
+        if (session) stopActiveSession(session.nodeId, 'operator');
+        console.log(`${GREEN}✓${RESET} Purged ${count} task(s) across all surfaces.`);
         break;
       }
 
@@ -629,18 +674,21 @@ ${BOLD}Config${RESET}
         const onlineAgents = getAgentList().filter(a => a.online);
         if (onlineAgents.length === 0) { console.log('No online agents.'); break; }
         console.log('Online agents:');
-        onlineAgents.forEach((a, i) => console.log(`  ${i + 1}. ${a.name} — ${a.description}`));
+        onlineAgents.forEach((a, i) => console.log(`  ${i + 1}. ${a.name}@${a.nodeAlias} — ${stripTerminalControl(a.description)}`));
         rl.question('Switch to (number): ', (answer) => {
           const idx = parseInt(answer) - 1;
           const picked = onlineAgents[idx];
           if (!picked) { console.log('Invalid choice.'); rl.prompt(); return; }
           const existing = getActiveSessionByChatId(CLI_CHAT_ID);
-          if (existing) clearActiveSession(existing.nodeId);
-          const agent = getAgentByName(picked.name);
+          if (existing) stopActiveSession(existing.nodeId, 'operator');
+          const agent = getAgentByNameAndNode(picked.name, picked.nodeId);
           if (!agent) { console.log('Agent not found.'); rl.prompt(); return; }
           const taskId = createTaskId();
-          insertTask(taskId, 'cli', `switch:${picked.name}`, CLI_CHAT_ID);
-          const result = startAgentForTask(agent, taskId, `switch:${picked.name}`, CLI_CHAT_ID, 'user_selected');
+          insertTask(taskId, 'cli', `switch:${picked.name}@${picked.nodeAlias}`, CLI_CHAT_ID);
+          const result = startAgentForTask(agent, taskId, `switch:${picked.name}@${picked.nodeAlias}`, CLI_CHAT_ID, 'user_selected', {
+            interactive: true,
+            source: 'cli',
+          });
           renderStartResult(result);
           rl.prompt();
         });
@@ -653,12 +701,12 @@ ${BOLD}Config${RESET}
         if (!original) { console.log(`${RED}Task not found.${RESET}`); break; }
         if (!original.agent_name) { console.log(`${RED}No agent on this task.${RESET}`); break; }
         if (original.retry_count >= 3) { console.log(`${RED}Max retries (3) reached.${RESET}`); break; }
-        const retryAgent = getAgentByName(original.agent_name);
+        const retryAgent = resolveTaskAgent(original);
         if (!retryAgent) { console.log(`${RED}Agent no longer exists.${RESET}`); break; }
         const retryIntent = original.error ? `${original.intent}\n[Previous: ${original.error}]` : original.intent;
         const retryTaskId = createTaskId();
         insertTask(retryTaskId, 'cli', retryIntent, CLI_CHAT_ID, original.retry_count + 1);
-        const retryResult = startAgentForTask(retryAgent, retryTaskId, retryIntent, CLI_CHAT_ID, 'explicit');
+        const retryResult = startAgentForTask(retryAgent, retryTaskId, retryIntent, CLI_CHAT_ID, 'explicit', { source: 'cli' });
         renderStartResult(retryResult);
         break;
       }
@@ -673,15 +721,18 @@ ${BOLD}Config${RESET}
 
       case 'yes':
       case 'y': {
-        // Approve the most recent pending_approval task
-        const tasks = getRecentTasks(CLI_CHAT_ID, 5);
-        const pending = tasks.find(t => t.status === 'pending_approval');
+        // Approve the most recent pending_approval task across all surfaces (V3/V5).
+        const pending = getPendingApprovalTasks(1)[0];
         if (!pending) { console.log('No pending approvals.'); break; }
         const decision = handleApprovalDecision(pending.task_id, 'approve');
         if (decision.ok && decision.task) {
-          // decision.agent is bound to the approved machine (not re-resolved by name)
           if (decision.agent) {
-            const r = startAgentForTask(decision.agent, pending.task_id, decision.task.intent, CLI_CHAT_ID, 'explicit');
+            const targetChatId = decision.task.chat_id ?? CLI_CHAT_ID;
+            const r = startAgentForTask(decision.agent, pending.task_id, decision.task.intent, targetChatId, 'explicit', {
+              tokenLabel: decision.task.token_label,
+              allowContext: !decision.task.token_label || decision.task.token_label === 'admin',
+              source: decision.task.source,
+            });
             renderStartResult(r);
           } else {
             updateTaskStatus(pending.task_id, 'failed', { error: 'Agent no longer exists' });
@@ -693,8 +744,7 @@ ${BOLD}Config${RESET}
 
       case 'no':
       case 'n': {
-        const tasks2 = getRecentTasks(CLI_CHAT_ID, 5);
-        const pending2 = tasks2.find(t => t.status === 'pending_approval');
+        const pending2 = getPendingApprovalTasks(1)[0];
         if (!pending2) { console.log('No pending approvals.'); break; }
         handleApprovalDecision(pending2.task_id, 'deny');
         console.log(`${RED}✗${RESET} Task denied.`);
@@ -702,14 +752,18 @@ ${BOLD}Config${RESET}
       }
 
       case 'trust': {
-        const tasks3 = getRecentTasks(CLI_CHAT_ID, 5);
-        const pending3 = tasks3.find(t => t.status === 'pending_approval');
+        const pending3 = getPendingApprovalTasks(1)[0];
         if (!pending3) { console.log('No pending approvals.'); break; }
         const decision3 = handleApprovalDecision(pending3.task_id, 'trust');
         if (decision3.ok && decision3.task && decision3.agentName) {
           console.log(`${GREEN}✓${RESET} Agent ${decision3.agentName} trusted.`);
           if (decision3.agent) {
-            const r3 = startAgentForTask(decision3.agent, pending3.task_id, decision3.task.intent, CLI_CHAT_ID, 'explicit');
+            const targetChatId = decision3.task.chat_id ?? CLI_CHAT_ID;
+            const r3 = startAgentForTask(decision3.agent, pending3.task_id, decision3.task.intent, targetChatId, 'explicit', {
+              tokenLabel: decision3.task.token_label,
+              allowContext: !decision3.task.token_label || decision3.task.token_label === 'admin',
+              source: decision3.task.source,
+            });
             renderStartResult(r3);
           } else {
             updateTaskStatus(pending3.task_id, 'failed', { error: 'Agent no longer exists' });
@@ -782,6 +836,27 @@ ${BOLD}Config${RESET}
   }
 
   // --- Start ---
+
+  // Handle Ctrl+C gracefully instead of silently killing the REPL on 1st press (V2).
+  let lastSigintAt = 0;
+  rl.on('SIGINT', () => {
+    if (stopEventWatch) {
+      stopEventWatch();
+      stopEventWatch = null;
+      console.log(`\n${DIM}Stopped watching events.${RESET}`);
+      rl.prompt();
+      return;
+    }
+    const now = Date.now();
+    if (now - lastSigintAt < 2000) {
+      console.log('\nShutting down...');
+      process.emit('SIGINT', 'SIGINT');
+      return;
+    }
+    lastSigintAt = now;
+    console.log(`\n${DIM}Press Ctrl+C again within 2s to stop the hub, or type "quit".${RESET}`);
+    rl.prompt();
+  });
 
   console.log(`${BOLD}${CYAN}AnyAgent${RESET} — type "help" for commands\n`);
   rl.on('line', handleCommand);

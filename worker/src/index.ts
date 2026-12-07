@@ -6,7 +6,9 @@
  * that handles `--doctor` first and then delegates to runWorker().
  */
 
-// --doctor flag — self-check and exit
+import 'dotenv/config';
+
+// --doctor flag — self-check and exit (runs AFTER loading .env, UX-04)
 if (process.argv.includes('--doctor')) {
   const { runDoctor } = await import('./doctor.js');
   const code = await runDoctor();

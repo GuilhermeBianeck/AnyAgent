@@ -30,33 +30,51 @@ const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 // Characters that render invisibly or reorder text, and are the standard way
 // to hide instructions from a human reviewer while the model still reads them.
+// Uses Unicode general categories (\p{Cf}, \p{Co}) plus fillers/non-emoji VS
+// while explicitly preserving U+FE0F (emoji variation selector-16) and \t \n \r.
 const INVISIBLE_RE = new RegExp(
   [
     '[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F]', // C0/C1 controls (keeps \t \n \r for whitespace pass)
-    '[\\u00AD\\u034F\\u061C\\u115F\\u1160\\u17B4\\u17B5\\u180E]',    // soft hyphen, CGJ, ALM, fillers
+    '[\\u00AD\\u034F\\u061C\\u070F\\u08E2\\u115F\\u1160\\u17B4\\u17B5\\u180B-\\u180E]', // soft hyphen, CGJ, ALM, Arabic/Mongolian format controls, fillers
     '[\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2064\\u2066-\\u206F]', // zero-width, bidi embeddings/isolates
-    '[\\uFEFF\\uFFF9-\\uFFFB]',                                        // BOM, interlinear annotations
+    '[\\u2800\\u3164\\uFE00-\\uFE0E\\uFEFF\\uFFA0\\uFFF9-\\uFFFB]',   // Braille blank, Hangul fillers, non-emoji VS1-15, BOM, interlinear
     '\\uDB40[\\uDC00-\\uDC7F]',                                        // U+E0000–E007F tag chars ("ASCII smuggling")
     '\\uDB40[\\uDD00-\\uDDEF]',                                        // U+E0100–E01EF variation selectors supplement
+    '\\p{Cf}',                                                         // All remaining Unicode Format characters
+    '\\p{Co}',                                                         // Private Use characters
   ].join('|'),
-  'g',
+  'gu',
 );
 
+// Control/bidi characters forbidden inside executable binary paths and CLI args (SEC-09).
+const UNSAFE_EXEC_CHAR_RE = /[\u0000-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]|\uDB40[\uDC00-\uDC7F]/;
+
 // Tool descriptions are plain text. HTML/XML-like tags (`<IMPORTANT>`,
-// `<system>`) are the classic tool-poisoning marker and have no legitimate use.
-const TAG_RE = /<\/?[A-Za-z][A-Za-z0-9_:-]{0,40}(\s[^<>]{0,200})?\/?>/g;
+// `<system>`, `<!-- ... -->`) are the classic tool-poisoning marker and have
+// no legitimate use. Unlimited attribute length + optional leading whitespace
+// after `<` closes SEC-13 bypasses while leaving plain comparisons (`a < b`) alone.
+const COMMENT_RE = /<!--[\s\S]*?-->/g;
+const TAG_RE = /<\/?[A-Za-z][A-Za-z0-9_:-]{0,64}(?:\s[^<>]*)?\/?>/g;
 
 export interface TextResult {
   value: string;
   changed: boolean;
 }
 
-/** Strip invisible characters and tags, collapse whitespace, cap length. */
+/** Strip invisible characters and tags (to fixed point), collapse whitespace, cap length. */
 export function sanitizeText(input: unknown, maxLen: number): TextResult {
   const original = typeof input === 'string' ? input : input == null ? '' : String(input);
   let s = original.normalize('NFC');
   s = s.replace(INVISIBLE_RE, '');
-  s = s.replace(TAG_RE, ' ');
+  // Loop tag/comment stripping to a fixed point so nested markers like
+  // `<<IMPORTANT>IMPORTANT>` cannot reconstruct `<IMPORTANT>` (SEC-13).
+  let prev: string;
+  let guard = 0;
+  do {
+    prev = s;
+    s = s.replace(COMMENT_RE, ' ');
+    s = s.replace(TAG_RE, ' ');
+  } while (s !== prev && ++guard < 10);
   s = s.replace(/\s+/g, ' ').trim();
   if (s.length > maxLen) s = s.slice(0, maxLen - 1).trimEnd() + '…';
   return { value: s, changed: s !== original };
@@ -111,7 +129,7 @@ function cleanArgs(input: unknown): string[] | null {
   if (!Array.isArray(input) || input.length > LIMITS.args) return null;
   const out: string[] = [];
   for (const a of input) {
-    if (typeof a !== 'string' || a.length > LIMITS.arg || a.includes('\0')) return null;
+    if (typeof a !== 'string' || a.length > LIMITS.arg || UNSAFE_EXEC_CHAR_RE.test(a)) return null;
     out.push(a);
   }
   return out;
@@ -149,7 +167,7 @@ export function sanitizeAgents(input: unknown, maxAgents: number): SanitizeRepor
       continue;
     }
     const binary = raw.binary;
-    if (typeof binary !== 'string' || !binary.trim() || binary.length > LIMITS.binary || /[\0\r\n]/.test(binary)) {
+    if (typeof binary !== 'string' || !binary.trim() || binary.length > LIMITS.binary || UNSAFE_EXEC_CHAR_RE.test(binary)) {
       report.rejected.push({ name: raw.name, reason: 'invalid binary' });
       continue;
     }

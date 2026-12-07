@@ -24,6 +24,7 @@ export type EventType =
   | 'worker.agent_rejected'
   | 'agent.quarantined'
   | 'agent.approved'
+  | 'agent.rejected'
   | 'task.submitted'
   | 'task.complete'
   | 'task.failed'
@@ -43,8 +44,12 @@ export interface HubEvent {
 type Listener = (evt: HubEvent) => void;
 const listeners: Listener[] = [];
 
-export function onEvent(listener: Listener): void {
+export function onEvent(listener: Listener): () => void {
   listeners.push(listener);
+  return () => {
+    const idx = listeners.indexOf(listener);
+    if (idx >= 0) listeners.splice(idx, 1);
+  };
 }
 
 // Recent events buffer for `watch` commands without tailing the file

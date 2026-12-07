@@ -1,6 +1,21 @@
 # AnyAgent — Market Position & Competitive Analysis
 
-**Date:** April 2026 · **Updated:** November 2026 (see the next section; the rest of the document is the April analysis)
+**Date:** April 2026 · **Updated:** December 2026 (see the next section; earlier sections preserve historical context)
+
+---
+
+## December 2026 Update (Supersedes Stale April/November Claims)
+
+Full verified December 2026 competitive intelligence and roadmap strategy live in [`PRODUCT-INVESTIGATION-2026-12.md`](PRODUCT-INVESTIGATION-2026-12.md) and [`MASTER-IMPROVEMENT-PLAN-2026-12.md`](MASTER-IMPROVEMENT-PLAN-2026-12.md). Key corrections to earlier snapshots below:
+
+| Competitor / Ecosystem Fact | Outdated Claim Below | Verified December 2026 Reality | Strategic Implication for AnyAgent |
+|---|---|---|---|
+| **Manus** | "Meta $2B acquisition / Meta cloud" | China's NDRC forced Meta to unwind/divest the $2B Manus acquisition in late 2026; Manus operates independently (cloud-only, no self-hosting, no MCP server). | Cloud sovereignty risk validated — self-hosted local infrastructure remains non-negotiable. |
+| **OpenClaw** | "247K GitHub stars" | Surpassed **330K+ GitHub stars**, but suffered **500+ CVEs** (including `ClawBleed` and `Claw Chain` CVSS 9.6) and Anthropic subscription restrictions. Lightweight sandboxed forks (**NanoClaw**, **Hermes**) emerged for single-host security. | Strongest opportunity for AnyAgent as the minimalist, zero-trust **"anti-OpenClaw"** multi-machine fabric. |
+| **AgentGateway (LF)** | "5K+ stars, K8s only, no UI" | **6.8K+ stars**; ships a standalone Rust binary with a built-in Web UI (not K8s-only). Still proxies existing network endpoints rather than wrapping remote NAT'd host CLIs. | AnyAgent complements enterprise gateways as an outbound Ed25519 edge worker fabric. |
+| **OpenAI Codex CLI** | Competing MCP server | OpenAI **phased out `codex mcp-server`** (Codex CLI is now MCP client-only). | Makes AnyAgent the cleanest self-hosted way to expose local Codex CLI as an MCP tool / A2A skill. |
+| **Mobile Control Planes** | *Missing category below* | **Happy Coder**, **Omnara** (`omnarad`), **VibeTunnel**, and **OpenHands** now own mobile/web human-to-agent control planes with live session streaming. | AnyAgent leads **Arena A** (multi-machine MCP/A2A agent federation) first, then adds a live-execution Operator Console (Phase 4) rather than an approval-only PWA. |
+| **MCP Spec & Governance** | SEP-2127 draft | **SEP-2127 Server Cards** reached Final; next MCP core revision lands **March 30, 2027**; native Tasks, MCP Apps, and OAuth 2.1 are the 2027 baseline. | Lock in Arena A leadership before March 2027. |
 
 ---
 

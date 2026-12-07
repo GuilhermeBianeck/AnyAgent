@@ -1,38 +1,50 @@
 /**
- * `anyagent quickstart` — one-command hub-side bootstrap.
+ * `anyagent quickstart` — one-command local hub + worker bootstrap.
  *
  * Generates WS_SECRET + MCP_TOKEN, writes hub/.env with AUTO_APPROVE_LOOPBACK=1,
- * starts the hub as a child of this process (the binary re-execs itself with
- * `anyagent hub`), writes the MCP client config. Caller sees the hub running
- * in the foreground; Ctrl+C stops it cleanly.
- *
- * The worker side is NOT started here — that still needs npm (node-pty).
- * The final summary prints the one-liner the user runs on the worker host.
+ * starts the hub (and local worker when an AI CLI is detected on PATH), and
+ * wires the MCP client config. Ctrl+C stops both processes cleanly.
  */
 
 import { randomBytes } from 'crypto';
-import { writeFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
+import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
 import { join, resolve } from 'path';
 import { spawn, spawnSync } from 'child_process';
 import { runWireMcp } from './wire-mcp.js';
 
 /**
- * Presets — map a detected AI CLI binary to a default capability set. Mirrors
- * the list in add-worker.sh so the binary and source paths agree.
+ * Presets — map a detected AI CLI binary to its default capabilities and
+ * one-shot print-mode arguments (UX-02). Matches add-worker.sh.
  */
-const AGENT_PRESETS: Record<string, string[]> = {
-  claude:  ['coding', 'refactoring', 'testing', 'shell'],
-  codex:   ['coding', 'review', 'refactoring'],
-  aider:   ['coding', 'git', 'refactoring'],
-  ollama:  ['llm', 'chat', 'local'],
-  gemini:  ['coding', 'chat'],
-  bash:    ['shell', 'scripts', 'ops'],
+const AGENT_PRESETS: Record<string, { caps: string[]; args: string[] }> = {
+  claude: { caps: ['coding', 'refactoring', 'testing', 'shell'], args: ['-p'] },
+  codex:  { caps: ['coding', 'review', 'refactoring'],           args: ['exec', '--skip-git-repo-check', '-'] },
+  aider:  { caps: ['coding', 'git', 'refactoring'],              args: ['--yes', '--no-pretty'] },
+  ollama: { caps: ['llm', 'chat', 'local'],                      args: [] },
+  gemini: { caps: ['coding', 'chat'],                            args: ['-p'] },
+  bash:   { caps: ['shell', 'scripts', 'ops'],                   args: [] },
 };
-const CANDIDATES = ['claude', 'codex', 'aider', 'ollama', 'gemini', 'bash'] as const;
 
-function whichBinary(): string | null {
+// Never auto-expose raw shell (`bash`) without explicit `--binary bash` or `--allow-shell` (SEC-07).
+const CANDIDATES = ['claude', 'codex', 'aider', 'ollama', 'gemini'] as const;
+
+function sanitizeModelId(model: string): string {
+  return model.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '') || 'model';
+}
+
+function probeOllamaModel(): string | null {
+  const probe = spawnSync('ollama', ['list'], { encoding: 'utf-8', timeout: 2500 });
+  if (probe.status !== 0 || !probe.stdout) return null;
+  const lines = probe.stdout.split('\n').slice(1).map(l => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+  const firstModel = lines[0].split(/\s+/)[0];
+  return firstModel || null;
+}
+
+function whichBinary(allowShell: boolean): string | null {
   const whichCmd = process.platform === 'win32' ? 'where' : 'which';
-  for (const bin of CANDIDATES) {
+  const list: readonly string[] = allowShell ? [...CANDIDATES, 'bash'] : CANDIDATES;
+  for (const bin of list) {
     const r = spawnSync(whichCmd, [bin], { encoding: 'utf-8' });
     if (r.status === 0 && r.stdout.trim()) return bin;
   }
@@ -41,12 +53,6 @@ function whichBinary(): string | null {
 
 /**
  * Build argv for re-execing ourselves with a subcommand.
- *
- * Under SEA, `process.execPath` IS the anyagent binary, so subcommands go
- * directly as arg[0]: `anyagent hub`.
- *
- * Under `node cli/dist/main.js quickstart`, we need to pass the script path
- * as arg[0] and the subcommand as arg[1]: `node main.js hub`.
  */
 function selfExecArgs(sub: string, extra: string[] = []): string[] {
   let isSea = false;
@@ -56,6 +62,22 @@ function selfExecArgs(sub: string, extra: string[] = []): string[] {
     isSea = typeof sea.isSea === 'function' ? sea.isSea() : false;
   } catch { /* pre-22 or no SEA — treat as non-SEA */ }
   return isSea ? [sub, ...extra] : [process.argv[1]!, sub, ...extra];
+}
+
+async function waitForHealth(port: number, timeoutMs = 5000): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${port}/health`, {
+        signal: AbortSignal.timeout(500),
+      });
+      if (res.ok) return true;
+    } catch {
+      // Not listening yet
+    }
+    await new Promise(r => setTimeout(r, 200));
+  }
+  return false;
 }
 
 interface Args {
@@ -69,6 +91,8 @@ interface Args {
   hubOnly: boolean;
   /** Force a specific binary instead of PATH-autodetect. */
   binary?: string;
+  /** Opt in to bash fallback if no AI CLI is installed. */
+  allowShell: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -78,6 +102,7 @@ function parseArgs(argv: string[]): Args {
     hubDir,
     workerDir: resolve('./anyagent-worker'),
     hubOnly: false,
+    allowShell: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -91,6 +116,7 @@ function parseArgs(argv: string[]): Args {
       case '--worker-dir':  out.workerDir = resolve(next); i++; break;
       case '--hub-only':    out.hubOnly = true; break;
       case '--binary':      out.binary = next; i++; break;
+      case '--allow-shell': out.allowShell = true; break;
     }
   }
   return out;
@@ -102,6 +128,8 @@ function rand(): string {
 
 export async function runQuickstart(argv: string[]): Promise<number> {
   const args = parseArgs(argv);
+  const mcpPort = args.port ?? 3000;
+  const wsPort = args.wsPort ?? 8080;
 
   // 1. Ensure the hub directory exists with data/ + logs/
   mkdirSync(join(args.hubDir, 'data'), { recursive: true, mode: 0o700 });
@@ -110,18 +138,17 @@ export async function runQuickstart(argv: string[]): Promise<number> {
   // 2. Generate or reuse config
   const envPath = join(args.hubDir, '.env');
   let mcpToken: string;
+  let wsSecret: string;
   if (existsSync(envPath)) {
-    // Reuse the existing token so a re-run doesn't invalidate wired MCP configs
-    const { readFileSync } = await import('fs');
     const text = readFileSync(envPath, 'utf-8');
-    const m = text.match(/^MCP_TOKEN=(.+)$/m);
-    mcpToken = m ? m[1].trim() : rand();
+    const mToken = text.match(/^MCP_TOKEN=(.+)$/m);
+    const mSecret = text.match(/^WS_SECRET=(.+)$/m);
+    mcpToken = mToken ? mToken[1].trim() : rand();
+    wsSecret = mSecret ? mSecret[1].trim() : '';
     console.log(`[quickstart] reusing existing ${envPath}`);
   } else {
     mcpToken = rand();
-    const wsSecret = rand();
-    const mcpPort = args.port ?? 3000;
-    const wsPort = args.wsPort ?? 8080;
+    wsSecret = rand();
     const envBody = [
       'ALLOWED_USER_ID=0',
       `WS_PORT=${wsPort}`,
@@ -138,48 +165,62 @@ export async function runQuickstart(argv: string[]): Promise<number> {
 
   // 3. Wire MCP config (optional)
   if (args.wire) {
-    const port = args.port ?? 3000;
-    const wireArgs = ['--url', `http://127.0.0.1:${port}`, '--token', mcpToken];
+    const wireArgs = ['--url', `http://127.0.0.1:${mcpPort}`, '--token', mcpToken];
     if (args.config) wireArgs.push('--config', args.config);
     const rc = await runWireMcp(wireArgs);
-    if (rc !== 0) {
+    if (rc === 2) {
+      console.log('[quickstart] Paste this into your MCP client config (or re-run with --config <path>):');
+      await runWireMcp(['--url', `http://127.0.0.1:${mcpPort}`, '--token', mcpToken, '--print']);
+    } else if (rc !== 0) {
       console.error('[quickstart] wire-mcp failed; continuing with hub start');
     }
   }
 
   // 4. Detect an AI CLI for the local worker, unless --hub-only / no-binary.
-  //    AUTO_APPROVE_LOOPBACK=1 in hub/.env means the worker auto-pairs on
-  //    127.0.0.1 without any human approval.
-  let workerSpec: { binary: string; caps: string[] } | null = null;
+  let workerSpec: { name: string; binary: string; args: string[]; caps: string[]; desc: string } | null = null;
   if (!args.hubOnly) {
-    const binary = args.binary ?? whichBinary();
-    if (binary) {
-      const caps = AGENT_PRESETS[binary] ?? ['general'];
-      workerSpec = { binary, caps };
-      // Seed the worker .env on first run. On subsequent runs we keep the
-      // existing file (it may have a saved NODE_ID from prior pairing).
-      mkdirSync(args.workerDir, { recursive: true });
+    const binary = args.binary ?? whichBinary(args.allowShell);
+    if (binary === 'ollama') {
+      const model = probeOllamaModel();
+      if (!model) {
+        console.warn('[quickstart] ollama found on PATH, but no local models are downloaded (`ollama pull llama3.2`). Skipping local worker.');
+      } else {
+        workerSpec = {
+          name: `ollama-${sanitizeModelId(model)}`,
+          binary: 'ollama',
+          args: ['run', model],
+          caps: ['llm', 'chat', 'local', model.split(':')[0] ?? 'ollama'],
+          desc: `ollama ${model} on localhost`,
+        };
+      }
+    } else if (binary) {
+      const preset = AGENT_PRESETS[binary] ?? { caps: ['general'], args: [] };
+      workerSpec = {
+        name: binary,
+        binary,
+        args: [...preset.args],
+        caps: [...preset.caps],
+        desc: `${binary} on localhost`,
+      };
+    }
+
+    if (workerSpec) {
+      mkdirSync(args.workerDir, { recursive: true, mode: 0o700 });
       const workerEnvPath = join(args.workerDir, '.env');
       if (!existsSync(workerEnvPath)) {
-        const wsPort = args.wsPort ?? 8080;
-        const { readFileSync } = await import('fs');
-        // Re-read WS_SECRET from hub .env (either freshly-generated or reused)
-        const hubEnvText = readFileSync(envPath, 'utf-8');
-        const wsSecret = (hubEnvText.match(/^WS_SECRET=(.+)$/m) ?? [,''])[1]?.trim() ?? '';
         const agents = JSON.stringify([{
-          name: binary,
-          binary,
-          args: [],
-          description: `${binary} on localhost`,
-          capabilities: caps,
+          name: workerSpec.name,
+          binary: workerSpec.binary,
+          args: workerSpec.args,
+          description: workerSpec.desc,
+          capabilities: workerSpec.caps,
         }]);
         writeFileSync(workerEnvPath, [
           `HUB_URL=ws://127.0.0.1:${wsPort}`,
           `WS_SECRET=${wsSecret}`,
-          `WORKER_NAME=${binary}-local`,
+          `WORKER_NAME=${workerSpec.name}-local`,
           'WORKER_DESCRIPTION=Quickstart local worker',
           `WORKER_AGENTS=${agents}`,
-          // PAIR_CODE gets filled in below once the hub has generated one.
           '',
         ].join('\n'), { mode: 0o600 });
         chmodSync(workerEnvPath, 0o600);
@@ -190,55 +231,49 @@ export async function runQuickstart(argv: string[]): Promise<number> {
   // 5. Start the hub as a child process.
   console.log('');
   console.log(`[quickstart] starting hub (Ctrl+C to stop)...`);
-  console.log(`[quickstart] MCP endpoint: http://127.0.0.1:${args.port ?? 3000}`);
+  console.log(`[quickstart] MCP endpoint: http://127.0.0.1:${mcpPort}`);
 
   const hubChild = spawn(process.execPath, selfExecArgs('hub'), {
     stdio: 'inherit',
     env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir },
   });
 
-  // 6. If we detected a binary, start a worker alongside. We generate a pair
-  //    code via `anyagent pair` (which talks to the same SQLite file the hub
-  //    is using), inject it into the worker .env, and spawn the worker.
-  //    node:sqlite handles concurrent open — the two processes both hold
-  //    read-write handles safely.
+  // 6. Wait for /health before generating pair code + starting local worker (UX-03).
   let workerChild: ReturnType<typeof spawn> | null = null;
   if (workerSpec) {
-    // Wait briefly for the hub to bind + schema-init before we poke its DB.
-    await new Promise(r => setTimeout(r, 800));
-
-    // Generate a pair code through the same binary (ANYAGENT_HUB_DIR points
-    // at the hub's data dir so the insert hits the right SQLite file).
-    const pairResult = spawnSync(process.execPath, selfExecArgs('pair'), {
-      env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir },
-      encoding: 'utf-8',
-    });
-    const code = pairResult.stdout.trim();
-    if (!/^[A-F0-9]{32}$/.test(code)) {
-      console.error('[quickstart] Failed to generate pair code — skipping local worker.');
+    const healthy = await waitForHealth(mcpPort, 5000);
+    if (!healthy) {
+      console.error(`[quickstart] Hub did not respond on http://127.0.0.1:${mcpPort}/health within 5s — skipping local worker.`);
     } else {
-      // Splice the PAIR_CODE into the worker env (only needed on first run —
-      // subsequent runs reuse saved NODE_ID/PRIVATE_KEY_HEX).
-      const workerEnvPath = join(args.workerDir, '.env');
-      const { readFileSync } = await import('fs');
-      const text = readFileSync(workerEnvPath, 'utf-8');
-      const hasCreds = /^NODE_ID=.+$/m.test(text) && /^PRIVATE_KEY_HEX=.+$/m.test(text);
-      if (!hasCreds) {
-        const withCode = /^PAIR_CODE=.*/m.test(text)
-          ? text.replace(/^PAIR_CODE=.*/m, `PAIR_CODE=${code}`)
-          : text + `PAIR_CODE=${code}\n`;
-        writeFileSync(workerEnvPath, withCode, { mode: 0o600 });
-      }
-      console.log(`[quickstart] starting local worker (${workerSpec.binary})...`);
-      workerChild = spawn(process.execPath, selfExecArgs('worker'), {
-        stdio: 'inherit',
-        cwd: args.workerDir,
+      const pairResult = spawnSync(process.execPath, selfExecArgs('pair'), {
+        env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir },
+        encoding: 'utf-8',
       });
+      const code = pairResult.stdout.trim();
+      if (!/^[A-F0-9]{32}$/.test(code)) {
+        console.error('[quickstart] Failed to generate pair code — skipping local worker.');
+      } else {
+        const workerEnvPath = join(args.workerDir, '.env');
+        const text = readFileSync(workerEnvPath, 'utf-8');
+        const hasCreds = /^NODE_ID=.+$/m.test(text) && /^PRIVATE_KEY_HEX=.+$/m.test(text);
+        if (!hasCreds) {
+          const withCode = /^PAIR_CODE=.*/m.test(text)
+            ? text.replace(/^PAIR_CODE=.*/m, `PAIR_CODE=${code}`)
+            : text + `PAIR_CODE=${code}\n`;
+          writeFileSync(workerEnvPath, withCode, { mode: 0o600 });
+          chmodSync(workerEnvPath, 0o600);
+        }
+        console.log(`[quickstart] starting local worker (${workerSpec.name})...`);
+        workerChild = spawn(process.execPath, selfExecArgs('worker'), {
+          stdio: 'inherit',
+          cwd: args.workerDir,
+        });
+      }
     }
   } else {
     console.log(`[quickstart] No AI CLI detected on PATH. Worker not started.`);
-    console.log(`[quickstart] To add a worker yourself:`);
-    console.log(`   anyagent worker --hub ws://127.0.0.1:${args.wsPort ?? 8080} --pair $(anyagent pair)`);
+    console.log(`[quickstart] To add a worker yourself (read WS_SECRET from ${envPath}):`);
+    console.log(`   anyagent worker --hub ws://127.0.0.1:${wsPort} --secret <WS_SECRET> --pair $(ANYAGENT_HUB_DIR=${args.hubDir} anyagent pair) --agents '[{"name":"claude","binary":"claude","args":["-p"],"capabilities":["coding"]}]'`);
   }
 
   return new Promise<number>((resolvePromise) => {

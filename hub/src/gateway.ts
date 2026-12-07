@@ -1,6 +1,6 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
-import { randomBytes, verify as cryptoVerify, timingSafeEqual } from 'crypto';
+import { createHash, createPublicKey, randomBytes, verify as cryptoVerify, timingSafeEqual } from 'crypto';
 import { Bot } from 'grammy';
 import {
   getPairCode,
@@ -25,6 +25,8 @@ import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
 import { processDeclaration, MAX_AGENTS_PER_NODE } from './declare.js';
 import { incReconnect, incAuthFailure, setWorkersOnline } from './metrics.js';
+import { cleanTerminalOutput, MAX_RESULT_BYTES } from './output.js';
+import { sanitizeText, LIMITS } from './sanitize.js';
 import type {
   JsonRpcRequest,
   JsonRpcResponse,
@@ -47,21 +49,111 @@ interface WorkerSession {
   authenticated: boolean;
   challenge?: string;
   heartbeatTimer?: ReturnType<typeof setInterval>;
+  authTimer?: ReturnType<typeof setTimeout>;
   pongReceived?: boolean;
   remoteAddress?: string;
+  hasProxyHeaders?: boolean;
 }
 
-// ::1, 127.0.0.1, plain "localhost" routed to loopback — and the IPv4-mapped IPv6
-// form that Node emits on some platforms (::ffff:127.0.0.1).
-function isLoopbackAddr(addr: string | undefined): boolean {
+// Strict loopback IP check — rejects arbitrary 127.* hostnames and proxy headers (V10).
+function isStrictLoopbackAddr(addr: string | undefined): boolean {
   if (!addr) return false;
-  return (
-    addr === '::1' ||
-    addr === '127.0.0.1' ||
-    addr === '::ffff:127.0.0.1' ||
-    addr.startsWith('127.') ||
-    addr === 'localhost'
+  return addr === '::1' || addr === '127.0.0.1' || addr === '::ffff:127.0.0.1';
+}
+
+function hasProxyHeaders(req: IncomingMessage): boolean {
+  return Boolean(
+    req.headers['x-forwarded-for'] ||
+    req.headers['forwarded'] ||
+    req.headers['x-real-ip'] ||
+    req.headers['via'],
   );
+}
+
+// Constant-time secret check using SHA-256 digests so secret length is not leaked (SEC-23).
+function safeSecretEqual(presented: string, expected: string): boolean {
+  const a = createHash('sha256').update(presented).digest();
+  const b = createHash('sha256').update(expected).digest();
+  return timingSafeEqual(a, b);
+}
+
+// Validate that a pairing public key is a genuine Ed25519 SPKI DER key (SEC-14).
+function isValidEd25519SpkiHex(hex: string): boolean {
+  if (!/^[0-9a-fA-F]{64,256}$/.test(hex) || hex.length % 2 !== 0) return false;
+  try {
+    const key = createPublicKey({ key: Buffer.from(hex, 'hex'), format: 'der', type: 'spki' });
+    return key.asymmetricKeyType === 'ed25519';
+  } catch {
+    return false;
+  }
+}
+
+const MAX_WS_CONNECTIONS = 256;
+const AUTH_TIMEOUT_MS = 10_000;
+const AUTH_RATE_WINDOW_MS = 60_000;
+const AUTH_RATE_MAX_FAILS = 15;
+const authFailuresByIp = new Map<string, number[]>();
+
+function isRateLimited(ip: string | undefined): boolean {
+  if (!ip) return false;
+  const now = Date.now();
+  const list = (authFailuresByIp.get(ip) ?? []).filter(t => now - t < AUTH_RATE_WINDOW_MS);
+  if (list.length === 0) {
+    authFailuresByIp.delete(ip);
+    return false;
+  }
+  authFailuresByIp.set(ip, list);
+  return list.length >= AUTH_RATE_MAX_FAILS;
+}
+
+function recordAuthFailureIp(ip: string | undefined): void {
+  if (!ip) return;
+  const now = Date.now();
+  const list = (authFailuresByIp.get(ip) ?? []).filter(t => now - t < AUTH_RATE_WINDOW_MS);
+  list.push(now);
+  authFailuresByIp.set(ip, list);
+}
+
+// Track active task + bounded PTY output capture per node so stock PTY workers
+// return real results to MCP/A2A (V13) and late exits from completed SDK tasks
+// cannot corrupt the next queued task (SDK Exit-Race).
+const MAX_RAW_TTY_CAPTURE = 256 * 1024;
+const activeTaskByNode = new Map<string, string>();
+const taskTtyCapture = new Map<string, string>();
+const recentlyCompletedByOutput = new Map<string, number>();
+
+function markCompletedByOutput(taskId: string): void {
+  recentlyCompletedByOutput.set(taskId, Date.now());
+  if (recentlyCompletedByOutput.size > 500) {
+    const cutoff = Date.now() - 120_000;
+    for (const [k, t] of recentlyCompletedByOutput) {
+      if (t < cutoff) recentlyCompletedByOutput.delete(k);
+    }
+  }
+}
+
+function appendTtyCapture(nodeId: string, chunk: Buffer): void {
+  const taskId = activeTaskByNode.get(nodeId);
+  if (!taskId) return;
+  const prev = taskTtyCapture.get(taskId) ?? '';
+  if (prev.length >= MAX_RAW_TTY_CAPTURE) return;
+  const next = prev + chunk.toString('utf-8');
+  taskTtyCapture.set(taskId, next.length > MAX_RAW_TTY_CAPTURE ? next.slice(0, MAX_RAW_TTY_CAPTURE) : next);
+}
+
+function consumeTtyCapture(taskId: string): string | undefined {
+  const raw = taskTtyCapture.get(taskId);
+  taskTtyCapture.delete(taskId);
+  if (!raw) return undefined;
+  const cleaned = cleanTerminalOutput(raw, MAX_RESULT_BYTES);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function truncateText(text: string, maxChars: number = MAX_RESULT_BYTES): string {
+  if (text.length <= maxChars) return text;
+  const marker = '\n\n...[truncated]...\n\n';
+  const half = Math.max(0, Math.floor((maxChars - marker.length) / 2));
+  return text.slice(0, half) + marker + text.slice(text.length - half);
 }
 
 type TtyCallback = (nodeId: string, data: Buffer) => void;
@@ -134,13 +226,63 @@ export function isNodeOnline(nodeId: string): boolean {
   return session?.authenticated === true;
 }
 
-export function sendSpawn(nodeId: string, binary: string, args: string[] = [], taskId?: string, context?: string): boolean {
+export function sendSpawn(
+  nodeId: string,
+  binary: string,
+  args: string[] = [],
+  taskId?: string,
+  context?: string,
+  opts?: { agentName?: string; interactive?: boolean },
+): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
   const session = sessions.get(id);
   if (!session?.authenticated) return false;
-  const msg: SpawnParams = { binary, args, taskId, context };
+  if (taskId) {
+    activeTaskByNode.set(nodeId, taskId);
+    taskTtyCapture.set(taskId, '');
+  }
+  const msg: SpawnParams = {
+    binary,
+    args,
+    agentName: opts?.agentName,
+    taskId,
+    context,
+    interactive: opts?.interactive,
+  };
   sendJson(session.ws, makeRpc('spawn', msg));
+  return true;
+}
+
+/**
+ * Synchronously terminate and purge a revoked worker's live WebSocket so it
+ * can no longer send RPCs or hold sessions (V8 / SEC-02).
+ */
+export function disconnectNode(nodeId: string, reason = 'Node revoked'): boolean {
+  const wsId = nodeMap.get(nodeId);
+  nodeMap.delete(nodeId);
+  activeTaskByNode.delete(nodeId);
+  const killTimer = pendingKills.get(nodeId);
+  if (killTimer) {
+    clearTimeout(killTimer);
+    pendingKills.delete(nodeId);
+  }
+  clearActiveSession(nodeId);
+  if (!wsId) return false;
+  const session = sessions.get(wsId);
+  if (!session) return false;
+  session.authenticated = false;
+  if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+  if (session.authTimer) clearTimeout(session.authTimer);
+  sessions.delete(wsId);
+  try {
+    session.ws.close(4403, reason);
+    session.ws.terminate();
+  } catch { /* already closed */ }
+  refreshWorkerCount();
+  for (const cb of agentChangeCallbacks) {
+    try { cb(); } catch { /* isolate */ }
+  }
   return true;
 }
 
@@ -216,6 +358,7 @@ const KILL_EXIT_GRACE_MS = 30_000;
 
 /** End a node's active session and let listeners advance its queue. */
 function endActiveSession(nodeId: string, exitCode: number): void {
+  activeTaskByNode.delete(nodeId);
   clearActiveSession(nodeId);
   for (const cb of sessionEndCallbacks) {
     try { cb(nodeId, exitCode); } catch { /* isolate */ }
@@ -265,18 +408,48 @@ export function createGateway(
   allowedUserId: number,
   wsSecret?: string
 ): WebSocketServer {
-  const wss = new WebSocketServer({ port, maxPayload: 1_048_576 }); // 1MB max per message
+  const wss = new WebSocketServer({
+    port,
+    maxPayload: 1_048_576, // 1MB max per message
+    verifyClient: ({ origin, req }, done) => {
+      // Reject browser-originated WebSocket upgrades before handshake completes (CSWSH, SEC-14).
+      if (origin || req.headers.origin) {
+        console.warn(`[gateway] Upgrade rejected: unexpected Origin header from ${req.socket.remoteAddress}`);
+        done(false, 403, 'Browser origins are not allowed');
+        return;
+      }
+      done(true);
+    },
+  });
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
+    // Reject browser-originated WebSocket upgrades (CSWSH protection, SEC-14).
+    // Workers are native/Node clients and never send a browser Origin header.
+    if (req.headers.origin) {
+      console.warn(`[gateway] Connection rejected: unexpected Origin header from ${req.socket.remoteAddress}`);
+      ws.close(4403, 'Browser origins are not allowed');
+      return;
+    }
+
+    if (sessions.size >= MAX_WS_CONNECTIONS) {
+      console.warn(`[gateway] Connection rejected: max concurrent sockets (${MAX_WS_CONNECTIONS}) reached`);
+      ws.close(4429, 'Too many connections');
+      return;
+    }
+
+    if (isRateLimited(req.socket.remoteAddress)) {
+      console.warn(`[gateway] Connection rejected: rate limited ${req.socket.remoteAddress}`);
+      ws.close(4429, 'Too many failed auth attempts');
+      return;
+    }
+
     if (wsSecret) {
       const token = req.headers['x-ws-secret'];
       const tokenStr = Array.isArray(token) ? token[0] : token;
-      const secretBuf = Buffer.from(wsSecret);
-      const tokenBuf = Buffer.from(tokenStr ?? '');
-      const valid =
-        tokenBuf.length === secretBuf.length &&
-        timingSafeEqual(tokenBuf, secretBuf);
+      const valid = Boolean(tokenStr) && safeSecretEqual(tokenStr!, wsSecret);
       if (!valid) {
+        recordAuthFailureIp(req.socket.remoteAddress);
+        incAuthFailure();
         console.warn(`[gateway] Connection rejected: invalid WS_SECRET from ${req.socket.remoteAddress}`);
         ws.close(4401, 'Invalid or missing WS_SECRET');
         return;
@@ -289,7 +462,16 @@ export function createGateway(
       wsId: connId,
       authenticated: false,
       remoteAddress: req.socket.remoteAddress,
+      hasProxyHeaders: hasProxyHeaders(req),
     };
+    // Close sockets that never authenticate or submit a pair request (SEC-14).
+    session.authTimer = setTimeout(() => {
+      if (!session.authenticated && !pendingPairs.has(connId)) {
+        console.warn(`[gateway] Closing unauthenticated socket ${connId.slice(0, 8)} (auth timeout)`);
+        ws.close(4408, 'Authentication timeout');
+      }
+    }, AUTH_TIMEOUT_MS);
+    session.authTimer.unref();
     sessions.set(connId, session);
 
     // Pong handler for heartbeat
@@ -300,9 +482,12 @@ export function createGateway(
     ws.on('message', async (data, isBinary) => {
       if (isBinary) {
         // Binary frames = TTY data; only accept from authenticated workers
-        if (session.authenticated && session.nodeId && ttyOutputCallbacks.length > 0) {
+        if (session.authenticated && session.nodeId) {
           const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
-          for (const cb of ttyOutputCallbacks) cb(session.nodeId, buf);
+          appendTtyCapture(session.nodeId, buf);
+          for (const cb of ttyOutputCallbacks) {
+            try { cb(session.nodeId, buf); } catch { /* isolate */ }
+          }
           touchSession(session.nodeId);
         }
         return;
@@ -314,42 +499,67 @@ export function createGateway(
         ws.send(JSON.stringify(makeError(undefined, -32700, 'Parse error')));
         return;
       }
-      await handleMessage(connId, session, rpcReq, bot, allowedUserId);
+      try {
+        await handleMessage(connId, session, rpcReq, bot, allowedUserId);
+      } catch (err) {
+        console.error('[gateway] Error handling RPC message:', err);
+        try {
+          sendJson(ws, makeError(rpcReq.id, -32603, 'Internal error'));
+        } catch { /* socket may already be closed */ }
+      }
     });
 
     ws.on('close', () => {
       if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
+      if (session.authTimer) clearTimeout(session.authTimer);
+      pendingPairs.delete(connId);
       if (session.nodeId) {
         const disconnectedNodeId = session.nodeId;
-        const active = getActiveSession(disconnectedNodeId);
+        // Only clean up node state if THIS socket is still the active owner for
+        // `disconnectedNodeId`. Otherwise a superseded socket's async close event
+        // would evict the NEW live worker (RT-02 / SEC-14)!
+        const isCurrentOwner = nodeMap.get(disconnectedNodeId) === connId;
+        if (isCurrentOwner) {
+          const active = getActiveSession(disconnectedNodeId);
+          nodeMap.delete(disconnectedNodeId);
+          if (session.authenticated) {
+            const n = getNodeById(disconnectedNodeId);
+            emitEvent('worker.offline', { node_id: disconnectedNodeId, name: n?.name });
+          }
+          refreshWorkerCount();
+          for (const cb of agentChangeCallbacks) {
+            try { cb(); } catch { /* isolate */ }
+          }
 
-        // Remove from node map immediately so isNodeOnline returns false
-        nodeMap.delete(disconnectedNodeId);
-        if (session.authenticated) {
-          const n = getNodeById(disconnectedNodeId);
-          emitEvent('worker.offline', { node_id: disconnectedNodeId, name: n?.name });
-        }
-        refreshWorkerCount();
-        for (const cb of agentChangeCallbacks) cb();
-
-        if (active) {
-          // Grace period: wait 60 seconds for reconnection before marking failed
-          bot?.api.sendMessage(active.chatId, `⚠️ Worker disconnected. Waiting 60s for reconnect...`, { parse_mode: 'HTML' }).catch(() => {});
-          setTimeout(() => {
-            // Check if the node reconnected (new session in nodeMap)
-            if (isNodeOnline(disconnectedNodeId)) {
-              bot?.api.sendMessage(active.chatId, `✅ Worker reconnected.`, { parse_mode: 'HTML' }).catch(() => {});
-              return; // Reconnected — don't fail the task
+          if (active) {
+            if (active.chatId > 0) {
+              bot?.api.sendMessage(active.chatId, `⚠️ Worker disconnected. Waiting 60s for reconnect...`, { parse_mode: 'HTML' }).catch(() => {});
             }
-            // Still offline — clear session and fail tasks
-            const stillActive = getActiveSession(disconnectedNodeId);
-            if (stillActive) {
-              const label = stillActive.agentName ? `Agent <code>${escapeHtml(stillActive.agentName)}</code>` : 'Session';
-              bot?.api.sendMessage(stillActive.chatId, `❌ ${label} — worker did not reconnect.`, { parse_mode: 'HTML' }).catch(() => {});
-              clearActiveSession(disconnectedNodeId);
-              for (const cb of sessionEndCallbacks) cb(disconnectedNodeId, 1);
-            }
-          }, 60_000).unref();
+            setTimeout(() => {
+              if (isNodeOnline(disconnectedNodeId)) {
+                if (active.chatId > 0) {
+                  bot?.api.sendMessage(active.chatId, `✅ Worker reconnected.`, { parse_mode: 'HTML' }).catch(() => {});
+                }
+                return;
+              }
+              // Still offline — fail any orphaned running tasks and clear session (RT-05).
+              const running = getRunningTasksByNodeId(disconnectedNodeId);
+              for (const task of running) {
+                taskTtyCapture.delete(task.task_id);
+                updateTaskStatus(task.task_id, 'failed', { error: 'Worker disconnected' });
+              }
+              const stillActive = getActiveSession(disconnectedNodeId);
+              if (stillActive) {
+                const label = stillActive.agentName ? `Agent <code>${escapeHtml(stillActive.agentName)}</code>` : 'Session';
+                if (stillActive.chatId > 0) {
+                  bot?.api.sendMessage(stillActive.chatId, `❌ ${label} — worker did not reconnect.`, { parse_mode: 'HTML' }).catch(() => {});
+                }
+                endActiveSession(disconnectedNodeId, 1);
+              }
+            }, 60_000).unref();
+          }
+        } else {
+          refreshWorkerCount();
         }
       }
       sessions.delete(connId);
@@ -378,9 +588,11 @@ export function createGateway(
             sendJson(workerSession.ws, makeRpc('kill', {}));
           }
         }
-        // Notify user
+        // Notify user (Telegram chats only — never chat_id=0)
         const label = row.agent_name ? `Agent <code>${escapeHtml(row.agent_name)}</code>` : 'Session';
-        bot?.api.sendMessage(row.chat_id, `${label} timed out after inactivity.`, { parse_mode: 'HTML' }).catch(() => {});
+        if (row.chat_id > 0) {
+          bot?.api.sendMessage(row.chat_id, `${label} timed out after inactivity.`, { parse_mode: 'HTML' }).catch(() => {});
+        }
         clearActiveSession(row.node_id);
         console.log(`[gateway] Session on ${row.node_id} timed out`);
       }
@@ -411,29 +623,36 @@ async function handleMessage(
         sendJson(session.ws, makeError(req.id, -32602, 'Invalid params'));
         return;
       }
+      if (!isValidEd25519SpkiHex(params.publicKey)) {
+        sendJson(session.ws, makeError(req.id, -32602, 'Invalid Ed25519 SPKI public key'));
+        return;
+      }
       const codeRow = getPairCode(params.code);
       if (!codeRow || new Date(codeRow.expires_at) < new Date()) {
         if (codeRow) deletePairCode(params.code);
+        recordAuthFailureIp(session.remoteAddress);
+        incAuthFailure();
         sendJson(session.ws, makeError(req.id, -32001, 'Invalid or expired pairing code'));
         return;
       }
+      const cleanName = sanitizeText(params.name ?? '', LIMITS.nodeName).value;
+      const cleanDesc = sanitizeText(params.description ?? '', LIMITS.nodeDescription).value;
       pendingPairs.set(connId, {
         wsId: connId,
         code: params.code,
         publicKey: params.publicKey,
-        name: params.name,
-        description: params.description,
+        name: cleanName,
+        description: cleanDesc,
       });
       deletePairCode(params.code);
 
-      // Auto-approve mode: when AUTO_APPROVE_LOOPBACK=1 and the worker is connecting
-      // from the same host, skip the human approval step. Used by quickstart.sh.
-      // The loopback check is a hard gate — this flag cannot trigger auto-approve
-      // for anything coming over the LAN, WAN, or through a reverse proxy (which
-      // would show a non-loopback X-Forwarded-For upstream anyway).
-      const autoApprove = process.env.AUTO_APPROVE_LOOPBACK === '1' && isLoopbackAddr(session.remoteAddress);
+      // Auto-approve only for direct loopback connections with no proxy headers (V10).
+      const autoApprove =
+        process.env.AUTO_APPROVE_LOOPBACK === '1' &&
+        isStrictLoopbackAddr(session.remoteAddress) &&
+        !session.hasProxyHeaders;
       if (autoApprove) {
-        console.log(`[gateway] Auto-approving loopback pairing for ${params.name ?? connId.slice(0, 8)}`);
+        console.log(`[gateway] Auto-approving loopback pairing for ${cleanName || connId.slice(0, 8)}`);
         const nodeId = approvePair(connId);
         if (!nodeId) {
           sendJson(session.ws, makeError(req.id, -32002, 'Auto-approve failed'));
@@ -443,7 +662,7 @@ async function handleMessage(
 
       // Notify management interface(s) about the pairing request
       if (pairingRequestCallbacks.length > 0) {
-        for (const cb of pairingRequestCallbacks) cb(connId, params.name ?? '', params.description ?? '');
+        for (const cb of pairingRequestCallbacks) cb(connId, cleanName, cleanDesc);
       } else {
         console.warn('[gateway] Pairing request received but no management interface registered');
         sendJson(session.ws, makeError(req.id, -32002, 'No management interface available'));
@@ -501,6 +720,10 @@ async function handleMessage(
           signatureBuf
         );
         if (!valid) {
+          session.challenge = undefined;
+          recordAuthFailureIp(session.remoteAddress);
+          incAuthFailure();
+          emitEvent('worker.auth_fail', { node_id: params.nodeId, detail: 'invalid signature' });
           sendJson(session.ws, makeResult(req.id, { success: false, error: 'Invalid signature' }));
           return;
         }
@@ -510,14 +733,30 @@ async function handleMessage(
           const oldSession = sessions.get(existingWsId);
           if (oldSession) {
             oldSession.authenticated = false;
+            if (oldSession.heartbeatTimer) clearInterval(oldSession.heartbeatTimer);
             oldSession.ws.close(4409, 'Superseded by new connection');
           }
         }
         session.authenticated = true;
         session.challenge = undefined;
+        if (session.authTimer) clearTimeout(session.authTimer);
         nodeMap.set(params.nodeId, connId);
         startHeartbeat(session);
         sendJson(session.ws, makeResult(req.id, { success: true }));
+
+        // Reconcile orphaned running tasks when a worker reconnects after killing
+        // its child process on disconnect — prevents permanent worker wedge (RT-05).
+        const reportedActive = new Set(Array.isArray(params.activeTaskIds) ? params.activeTaskIds : []);
+        const staleRunning = getRunningTasksByNodeId(params.nodeId).filter(t => !reportedActive.has(t.task_id));
+        if (staleRunning.length > 0) {
+          for (const t of staleRunning) {
+            taskTtyCapture.delete(t.task_id);
+            updateTaskStatus(t.task_id, 'failed', { error: 'Worker disconnected before task completed' });
+          }
+          activeTaskByNode.delete(params.nodeId);
+          clearActiveSession(params.nodeId);
+        }
+
         emitEvent('worker.online', { node_id: params.nodeId, name: node.name });
         incReconnect();
         refreshWorkerCount();
@@ -525,6 +764,8 @@ async function handleMessage(
           try { cb(params.nodeId); } catch { /* isolate */ }
         }
       } catch (err) {
+        session.challenge = undefined;
+        recordAuthFailureIp(session.remoteAddress);
         console.error('[gateway] Signature verification failed for node', params.nodeId);
         incAuthFailure();
         emitEvent('worker.auth_fail', { node_id: params.nodeId });
@@ -541,15 +782,17 @@ async function handleMessage(
         // Mark running tasks as failed
         const runningTasks = getRunningTasksByNodeId(session.nodeId);
         for (const task of runningTasks) {
+          taskTtyCapture.delete(task.task_id);
           updateTaskStatus(task.task_id, 'failed', { error: params.error ?? 'Spawn failed' });
         }
         const active = getActiveSession(session.nodeId);
-        if (active) {
+        if (active && active.chatId > 0) {
           const label = active.agentName ? `Agent <code>${escapeHtml(active.agentName)}</code>` : 'Process';
           const reason = params.error ? `: ${escapeHtml(params.error)}` : '';
           bot?.api.sendMessage(active.chatId, `❌ ${label} failed to start${reason}`, { parse_mode: 'HTML' }).catch(() => {});
-          clearActiveSession(session.nodeId);
         }
+        // Always end active session & notify listeners so queued tasks drain (RT-07).
+        endActiveSession(session.nodeId, 1);
       }
       break;
     }
@@ -568,24 +811,45 @@ async function handleMessage(
           endActiveSession(session.nodeId, params.code);
           break;
         }
+        // SDK exit-race guard: if a worker sends `exit` with a taskId that
+        // already finished via structured `output(result/error)`, OR if the
+        // node currently has a DIFFERENT active task running, ignore the stale exit.
+        const currentTaskId = activeTaskByNode.get(session.nodeId);
+        if (params.taskId && recentlyCompletedByOutput.has(params.taskId)) {
+          recentlyCompletedByOutput.delete(params.taskId);
+          break;
+        }
+        if (params.taskId && currentTaskId && params.taskId !== currentTaskId) {
+          break;
+        }
+        // Also guard legacy workers omitting params.taskId: if no running tasks
+        // exist on this node, do not touch anything.
+        const runningTasks = getRunningTasksByNodeId(session.nodeId);
+        if (runningTasks.length === 0 && !getActiveSession(session.nodeId)) {
+          break;
+        }
+
         const active = getActiveSession(session.nodeId);
-        if (active) {
+        if (active && active.chatId > 0) {
           const label = active.agentName ? `Agent <code>${escapeHtml(active.agentName)}</code>` : 'Session';
           const codeStr = params.code === 0 ? 'normally' : `with code ${params.code}`;
           bot?.api.sendMessage(active.chatId, `${label} exited ${codeStr}.`, { parse_mode: 'HTML' }).catch(() => {});
         }
-        // Mark running tasks on this node as complete/failed (legacy TTY agents don't send structured output)
-        const runningTasks = getRunningTasksByNodeId(session.nodeId);
+        // Mark running tasks on this node as complete/failed, saving captured
+        // cleaned PTY output so stock workers return real results to MCP/A2A (V13).
         for (const task of runningTasks) {
+          if (params.taskId && task.task_id !== params.taskId) continue;
+          const captured = consumeTtyCapture(task.task_id);
           if (params.code === 0) {
-            updateTaskStatus(task.task_id, 'complete');
+            updateTaskStatus(task.task_id, 'complete', captured !== undefined ? { result_summary: captured } : undefined);
           } else {
-            updateTaskStatus(task.task_id, 'failed', { error: `Process exited with code ${params.code}` });
+            updateTaskStatus(task.task_id, 'failed', {
+              error: `Process exited with code ${params.code}`,
+              ...(captured !== undefined ? { result_summary: captured } : {}),
+            });
           }
         }
-        clearActiveSession(session.nodeId);
-        // Notify bot to process queued tasks
-        for (const cb of sessionEndCallbacks) cb(session.nodeId, params.code);
+        endActiveSession(session.nodeId, params.code);
       }
       break;
     }
@@ -598,31 +862,41 @@ async function handleMessage(
         console.warn('[gateway] Malformed output message, ignoring');
         break;
       }
-      // Verify this worker owns the task (prevent cross-worker spoofing)
+      // Strictly verify the task exists, belongs to this worker, AND is actively
+      // running — blocks forging pending_approval/queued/historical tasks (SEC-12).
       const taskForOutput = getTask(params.taskId);
-      if (taskForOutput && taskForOutput.node_id !== session.nodeId) {
+      if (!taskForOutput) {
+        console.warn(`[gateway] Node ${session.nodeId} sent output for unknown task ${params.taskId}, ignoring`);
+        break;
+      }
+      if (taskForOutput.node_id !== session.nodeId) {
         console.warn(`[gateway] Node ${session.nodeId} sent output for task owned by ${taskForOutput.node_id}, ignoring`);
         break;
       }
-      // A cancelled task may still emit output before its kill lands; it must
-      // not flip back to complete/failed or end the next task's session.
-      if (taskForOutput?.status === 'cancelled') break;
-      // Update task status based on output type
+      if (taskForOutput.status !== 'running') {
+        break;
+      }
+      // Update task status based on output type (cap text size to MAX_RESULT_BYTES)
       if (params.type === 'result') {
         const payload = params.payload as { text?: string };
-        updateTaskStatus(params.taskId, 'complete', { result_summary: payload.text ?? '' });
+        const text = truncateText(typeof payload.text === 'string' ? payload.text : '');
+        taskTtyCapture.delete(params.taskId);
+        markCompletedByOutput(params.taskId);
+        updateTaskStatus(params.taskId, 'complete', { result_summary: text });
       } else if (params.type === 'error') {
         const payload = params.payload as { message?: string };
-        updateTaskStatus(params.taskId, 'failed', { error: payload.message ?? 'Unknown error' });
+        const message = truncateText(typeof payload.message === 'string' ? payload.message : 'Unknown error', 4096);
+        taskTtyCapture.delete(params.taskId);
+        markCompletedByOutput(params.taskId);
+        updateTaskStatus(params.taskId, 'failed', { error: message });
       }
-      // Forward to callback (bot.ts will render to Telegram)
+      // Forward to callback (bot.ts / mcp progress / cli)
       for (const cb of structuredOutputCallbacks) {
-        cb(session.nodeId, params);
+        try { cb(session.nodeId, params); } catch { /* isolate */ }
       }
       // Clear session and process queue on terminal output types
       if (params.type === 'result' || params.type === 'error') {
-        clearActiveSession(session.nodeId);
-        for (const cb of sessionEndCallbacks) cb(session.nodeId, params.type === 'result' ? 0 : 1);
+        endActiveSession(session.nodeId, params.type === 'result' ? 0 : 1);
       }
       break;
     }
@@ -630,6 +904,11 @@ async function handleMessage(
     case 'declare': {
       if (!session.authenticated || !session.nodeId) {
         sendJson(session.ws, makeError(req.id, -32006, 'Not authenticated'));
+        return;
+      }
+      const node = getNodeById(session.nodeId);
+      if (!node || !node.approved) {
+        disconnectNode(session.nodeId, 'Node revoked');
         return;
       }
       const params = (req.params ?? {}) as DeclareParams;
@@ -650,7 +929,9 @@ async function handleMessage(
         ...(outcome.modified.length ? { sanitized: outcome.modified } : {}),
         ...(outcome.pendingReview.length ? { pendingReview: outcome.pendingReview } : {}),
       }));
-      for (const cb of agentChangeCallbacks) cb();
+      for (const cb of agentChangeCallbacks) {
+        try { cb(); } catch { /* isolate */ }
+      }
       break;
     }
 
@@ -667,6 +948,7 @@ export function approvePair(connId: string): string | null {
   insertNode(nodeId, pending.publicKey, pending.name, pending.description);
   const session = sessions.get(connId);
   if (session) {
+    if (session.authTimer) clearTimeout(session.authTimer);
     session.nodeId = nodeId;
     session.authenticated = true;
     nodeMap.set(nodeId, connId);

@@ -16,7 +16,7 @@
 import { getBuildInfo } from './build-info.js';
 
 const startedAt = Date.now();
-const ENABLED = process.env.ENABLE_METRICS === '1';
+const MAX_MCP_METRIC_KEYS = 500;
 
 // counters (monotonic)
 const taskCounters = new Map<string, number>(); // key: `${status}|${source}`
@@ -27,34 +27,44 @@ let authFailures = 0;
 // gauges (set externally)
 let workersOnline = 0;
 
+function escLabel(v: string): string {
+  return v.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\n/g, '\\n');
+}
+
 export function metricsEnabled(): boolean {
-  return ENABLED;
+  return process.env.ENABLE_METRICS === '1';
 }
 
 export function incTask(status: string, source: string): void {
-  if (!ENABLED) return;
+  if (!metricsEnabled()) return;
   const key = `${status}|${source}`;
   taskCounters.set(key, (taskCounters.get(key) ?? 0) + 1);
 }
 
 export function incMcpCall(tool: string, outcome: string): void {
-  if (!ENABLED) return;
-  const key = `${tool}|${outcome}`;
+  if (!metricsEnabled()) return;
+  const safeTool = /^[A-Za-z0-9_.:-]{1,96}$/.test(tool) ? tool : 'other';
+  const key = `${safeTool}|${outcome}`;
+  if (!mcpCallCounters.has(key) && mcpCallCounters.size >= MAX_MCP_METRIC_KEYS) {
+    const overflow = `other|${outcome}`;
+    mcpCallCounters.set(overflow, (mcpCallCounters.get(overflow) ?? 0) + 1);
+    return;
+  }
   mcpCallCounters.set(key, (mcpCallCounters.get(key) ?? 0) + 1);
 }
 
 export function incReconnect(): void {
-  if (!ENABLED) return;
+  if (!metricsEnabled()) return;
   reconnects++;
 }
 
 export function incAuthFailure(): void {
-  if (!ENABLED) return;
+  if (!metricsEnabled()) return;
   authFailures++;
 }
 
 export function setWorkersOnline(n: number): void {
-  if (!ENABLED) return;
+  if (!metricsEnabled()) return;
   workersOnline = n;
 }
 
@@ -64,7 +74,7 @@ export function renderMetrics(): string {
 
   lines.push('# HELP anyagent_build_info Build metadata');
   lines.push('# TYPE anyagent_build_info gauge');
-  lines.push(`anyagent_build_info{version="${info.version}"} 1`);
+  lines.push(`anyagent_build_info{version="${escLabel(info.version)}"} 1`);
 
   lines.push('# HELP anyagent_uptime_seconds Hub process uptime in seconds');
   lines.push('# TYPE anyagent_uptime_seconds gauge');
@@ -86,14 +96,14 @@ export function renderMetrics(): string {
   lines.push('# TYPE anyagent_tasks_total counter');
   for (const [key, count] of taskCounters.entries()) {
     const [status, source] = key.split('|');
-    lines.push(`anyagent_tasks_total{status="${status}",source="${source}"} ${count}`);
+    lines.push(`anyagent_tasks_total{status="${escLabel(status)}",source="${escLabel(source)}"} ${count}`);
   }
 
   lines.push('# HELP anyagent_mcp_calls_total MCP tool calls by tool and outcome');
   lines.push('# TYPE anyagent_mcp_calls_total counter');
   for (const [key, count] of mcpCallCounters.entries()) {
     const [tool, outcome] = key.split('|');
-    lines.push(`anyagent_mcp_calls_total{tool="${tool}",outcome="${outcome}"} ${count}`);
+    lines.push(`anyagent_mcp_calls_total{tool="${escLabel(tool)}",outcome="${escLabel(outcome)}"} ${count}`);
   }
 
   return lines.join('\n') + '\n';
