@@ -40,7 +40,7 @@ export function clearContext(): void {
 export function buildSpawnContext(
   chatId: number | null,
   intent: string,
-  opts?: { tokenLabel?: string | null; allowContext?: boolean },
+  opts?: { tokenLabel?: string | null; allowContext?: boolean; conversationSessionId?: string | null },
 ): string {
   const parts: string[] = [];
 
@@ -54,8 +54,8 @@ export function buildSpawnContext(
     }
   }
 
-  // Recent completed tasks scoped strictly to the caller's principal
-  const recent = getRecentCompletedTasksByScope(chatId, opts?.tokenLabel, 5);
+  // Recent completed tasks scoped strictly to the caller's principal (and conversation session if provided)
+  const recent = getRecentCompletedTasksByScope(chatId, opts?.tokenLabel, 5, opts?.conversationSessionId);
   if (recent.length > 0) {
     parts.push('[Recent tasks]');
     for (const t of recent) {

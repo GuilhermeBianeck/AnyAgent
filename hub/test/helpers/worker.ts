@@ -30,8 +30,10 @@ export async function startGateway(): Promise<Gateway> {
 export interface SpawnRequest {
   binary: string;
   args?: string[];
+  agentName?: string;
   taskId?: string;
   context?: string;
+  cwd?: string;
 }
 
 export interface FakeWorker {
@@ -41,6 +43,7 @@ export interface FakeWorker {
   /** Resolves with the next spawn request (or the oldest unconsumed one). */
   nextSpawn(): Promise<SpawnRequest>;
   output(taskId: string, type: 'status' | 'progress' | 'result' | 'error', payload: Record<string, unknown>): void;
+  chunk(taskId: string, stream: 'stdout' | 'stderr' | 'tty', text: string): void;
   exit(code: number): void;
   close(): Promise<void>;
 }
@@ -71,6 +74,7 @@ export async function connectWorker(
       return new Promise(resolve => spawnWaiters.push(s => { consumed++; resolve(s); }));
     },
     output(taskId, type, payload) { send({ method: 'output', params: { taskId, type, payload } }); },
+    chunk(taskId, stream, text) { send({ method: 'chunk', params: { taskId, stream, text } }); },
     exit(code) { send({ method: 'exit', params: { code } }); },
     close: () => new Promise<void>(r => { ws.once('close', () => r()); ws.close(); }),
   };

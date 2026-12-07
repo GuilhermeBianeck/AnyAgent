@@ -247,8 +247,61 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tasks_chat_created ON tasks(chat_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_tasks_token_status ON tasks(token_label, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_tasks_principal_created ON tasks(principal_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_tasks_session_status ON tasks(conversation_session_id, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_tasks_execution_id ON tasks(execution_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
+`);
+
+// Phase 2: A2A Push Notification configs & OAuth 2.1 + PKCE tables
+db.exec(`
+  CREATE TABLE IF NOT EXISTS a2a_push_configs (
+    id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    url TEXT NOT NULL,
+    token TEXT NOT NULL DEFAULT '',
+    owner_token TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_a2a_push_task ON a2a_push_configs(task_id);
+
+  CREATE TABLE IF NOT EXISTS oauth_clients (
+    client_id TEXT PRIMARY KEY,
+    client_name TEXT NOT NULL DEFAULT '',
+    redirect_uris TEXT NOT NULL DEFAULT '[]',
+    grant_types TEXT NOT NULL DEFAULT '["authorization_code","refresh_token"]',
+    scope TEXT NOT NULL DEFAULT 'mcp:read',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_codes (
+    code_sha256 TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL,
+    redirect_uri TEXT NOT NULL,
+    code_challenge TEXT NOT NULL,
+    code_challenge_method TEXT NOT NULL DEFAULT 'S256',
+    scope TEXT NOT NULL DEFAULT 'mcp:read',
+    agents TEXT NOT NULL DEFAULT '*',
+    readonly INTEGER NOT NULL DEFAULT 0,
+    allow_context INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    consumed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS oauth_tokens (
+    token_sha256 TEXT PRIMARY KEY,
+    token_type TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    scope TEXT NOT NULL DEFAULT 'mcp:read',
+    agents TEXT NOT NULL DEFAULT '*',
+    readonly INTEGER NOT NULL DEFAULT 0,
+    allow_context INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT NOT NULL,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id);
 `);
 
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
@@ -384,6 +437,7 @@ export function insertNode(nodeId: string, publicKey: string, name?: string, des
   db.prepare(
     `INSERT INTO nodes (node_id, public_key, name, description, alias, approved) VALUES (?, ?, ?, ?, ?, 1)`
   ).run(nodeId, publicKey, name ?? '', description ?? '', alias);
+  eventBus.bumpFleetRevision('node.inserted');
 }
 
 export function updateNodeName(nodeId: string, name: string): void {
@@ -566,6 +620,7 @@ export function insertDeclaredAgent(
     def.driver ?? 'exec', def.concurrency ?? 1, def.resourceLock ?? '', def.sandbox ?? 'standard', def.inputSchemaJson ?? '',
   );
   if (approved) upsertAgentPin(nodeId, name, hash, defJson);
+  eventBus.bumpFleetRevision('agent.inserted');
 }
 
 /**
@@ -593,10 +648,12 @@ export function updateDeclaredAgent(id: number, def: AgentDefinition, opts: { ap
     const row = db.prepare(`SELECT node_id, name FROM agents WHERE id = ?`).get(id) as { node_id: string; name: string } | undefined;
     if (row) upsertAgentPin(row.node_id, row.name, hash, defJson);
   }
+  eventBus.bumpFleetRevision('agent.updated');
 }
 
 export function deleteAgentById(id: number): void {
   db.prepare(`DELETE FROM agents WHERE id = ?`).run(id);
+  eventBus.bumpFleetRevision('agent.deleted');
 }
 
 /** All agents of a node regardless of review state. Declaration handling only. */
@@ -635,6 +692,7 @@ export function approveAgentDefinition(id: number, expectedHash?: string): boole
   db.prepare(`UPDATE agents SET approved_hash = definition_hash, approved_json = ? WHERE id = ?`)
     .run(defJson, id);
   upsertAgentPin(row.node_id, row.name, row.definition_hash, defJson);
+  eventBus.bumpFleetRevision('agent.approved');
   return true;
 }
 
@@ -648,11 +706,13 @@ export function rejectAgentDefinition(id: number, expectedHash?: string): boolea
   if (!row || row.definition_hash === row.approved_hash) return false;
   if (expectedHash && row.definition_hash !== expectedHash) return false;
   db.prepare(`DELETE FROM agents WHERE id = ?`).run(id);
+  eventBus.bumpFleetRevision('agent.rejected');
   return true;
 }
 
 export function deleteAgentsByNodeId(nodeId: string): void {
   db.prepare(`DELETE FROM agents WHERE node_id = ?`).run(nodeId);
+  eventBus.bumpFleetRevision('agents.deleted_node');
 }
 
 export function getAgentsByNodeId(nodeId: string): AgentRow[] {
@@ -905,19 +965,36 @@ export function getRecentCompletedTasksByScope(
   chatId: number | null,
   tokenLabel?: string | null,
   limit: number = 5,
+  conversationSessionId?: string | null,
 ): TaskRow[] {
   if (tokenLabel) {
+    if (conversationSessionId) {
+      return db.prepare(
+        `SELECT * FROM tasks WHERE token_label = ? AND conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+      ).all(tokenLabel, conversationSessionId, limit) as TaskRow[];
+    }
     return db.prepare(
-      `SELECT * FROM tasks WHERE token_label = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+      `SELECT * FROM tasks WHERE token_label = ? AND conversation_session_id IS NULL AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
     ).all(tokenLabel, limit) as TaskRow[];
   }
   if (chatId === null || chatId === undefined) return [];
+  if (conversationSessionId) {
+    return db.prepare(
+      `SELECT * FROM tasks WHERE chat_id = ? AND conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+    ).all(chatId, conversationSessionId, limit) as TaskRow[];
+  }
   if (chatId === 0) {
     return db.prepare(
       `SELECT * FROM tasks WHERE source = 'cli' AND chat_id = 0 AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
     ).all(limit) as TaskRow[];
   }
   return getRecentCompletedTasksByChatId(chatId, limit);
+}
+
+export function listRecentTasksPage(limit: number = 50, offset: number = 0): TaskRow[] {
+  return db.prepare(
+    `SELECT * FROM tasks ORDER BY created_at DESC, rowid DESC LIMIT ? OFFSET ?`
+  ).all(limit, offset) as TaskRow[];
 }
 
 export function getPendingApprovalTasks(limit: number = 20): TaskRow[] {
@@ -1057,4 +1134,130 @@ export function insertApprovalPolicy(rule: {
 
 export function deleteApprovalPolicy(id: number): boolean {
   return db.prepare(`DELETE FROM approval_policies WHERE id = ?`).run(id).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// A2A Push Notification Configs (Phase 2 — P2.2)
+// ---------------------------------------------------------------------------
+
+export interface A2aPushConfigRow {
+  id: string;
+  task_id: string;
+  url: string;
+  token: string;
+  owner_token: string;
+  created_at: string;
+}
+
+export function upsertA2aPushConfig(row: Omit<A2aPushConfigRow, 'created_at'>): A2aPushConfigRow {
+  db.prepare(
+    `INSERT OR REPLACE INTO a2a_push_configs (id, task_id, url, token, owner_token)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(row.id, row.task_id, row.url, row.token, row.owner_token);
+  return db.prepare(`SELECT * FROM a2a_push_configs WHERE id = ?`).get(row.id) as A2aPushConfigRow;
+}
+
+export function getA2aPushConfig(id: string): A2aPushConfigRow | undefined {
+  return db.prepare(`SELECT * FROM a2a_push_configs WHERE id = ?`).get(id) as A2aPushConfigRow | undefined;
+}
+
+export function listA2aPushConfigsForTask(taskId: string): A2aPushConfigRow[] {
+  return db.prepare(`SELECT * FROM a2a_push_configs WHERE task_id = ? ORDER BY created_at ASC`).all(taskId) as A2aPushConfigRow[];
+}
+
+export function deleteA2aPushConfig(id: string, taskId?: string): boolean {
+  if (taskId) {
+    return db.prepare(`DELETE FROM a2a_push_configs WHERE id = ? AND task_id = ?`).run(id, taskId).changes > 0;
+  }
+  return db.prepare(`DELETE FROM a2a_push_configs WHERE id = ?`).run(id).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// OAuth 2.1 + PKCE Storage (Phase 2 — P2.2)
+// ---------------------------------------------------------------------------
+
+export interface OAuthClientRow {
+  client_id: string;
+  client_name: string;
+  redirect_uris: string;
+  grant_types: string;
+  scope: string;
+  created_at: string;
+}
+
+export interface OAuthCodeRow {
+  code_sha256: string;
+  client_id: string;
+  redirect_uri: string;
+  code_challenge: string;
+  code_challenge_method: string;
+  scope: string;
+  agents: string;
+  readonly: number;
+  allow_context: number;
+  expires_at: string;
+  consumed: number;
+  created_at: string;
+}
+
+export interface OAuthTokenRow {
+  token_sha256: string;
+  token_type: 'access' | 'refresh';
+  client_id: string;
+  label: string;
+  scope: string;
+  agents: string;
+  readonly: number;
+  allow_context: number;
+  expires_at: string;
+  revoked: number;
+  created_at: string;
+}
+
+export function insertOAuthClient(row: Omit<OAuthClientRow, 'created_at'>): void {
+  db.prepare(
+    `INSERT INTO oauth_clients (client_id, client_name, redirect_uris, grant_types, scope)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(row.client_id, row.client_name, row.redirect_uris, row.grant_types, row.scope);
+}
+
+export function getOAuthClient(clientId: string): OAuthClientRow | undefined {
+  return db.prepare(`SELECT * FROM oauth_clients WHERE client_id = ?`).get(clientId) as OAuthClientRow | undefined;
+}
+
+export function insertOAuthCode(row: Omit<OAuthCodeRow, 'consumed' | 'created_at'>): void {
+  db.prepare(
+    `INSERT INTO oauth_codes (code_sha256, client_id, redirect_uri, code_challenge, code_challenge_method, scope, agents, readonly, allow_context, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.code_sha256, row.client_id, row.redirect_uri, row.code_challenge,
+    row.code_challenge_method, row.scope, row.agents, row.readonly, row.allow_context, row.expires_at,
+  );
+}
+
+export function consumeOAuthCode(codeSha256: string): OAuthCodeRow | undefined {
+  const row = db.prepare(`SELECT * FROM oauth_codes WHERE code_sha256 = ?`).get(codeSha256) as OAuthCodeRow | undefined;
+  if (!row || row.consumed === 1) return undefined;
+  const changed = db.prepare(`UPDATE oauth_codes SET consumed = 1 WHERE code_sha256 = ? AND consumed = 0`).run(codeSha256).changes;
+  return changed > 0 ? row : undefined;
+}
+
+export function insertOAuthToken(row: Omit<OAuthTokenRow, 'revoked' | 'created_at'>): void {
+  db.prepare(
+    `INSERT INTO oauth_tokens (token_sha256, token_type, client_id, label, scope, agents, readonly, allow_context, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.token_sha256, row.token_type, row.client_id, row.label,
+    row.scope, row.agents, row.readonly, row.allow_context, row.expires_at,
+  );
+}
+
+export function getOAuthTokenByHash(tokenSha256: string, tokenType: 'access' | 'refresh'): OAuthTokenRow | undefined {
+  return db.prepare(
+    `SELECT * FROM oauth_tokens WHERE token_sha256 = ? AND token_type = ? AND revoked = 0`
+  ).get(tokenSha256, tokenType) as OAuthTokenRow | undefined;
+}
+
+export function revokeOAuthToken(tokenSha256: string): boolean {
+  return db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE token_sha256 = ? AND revoked = 0`).run(tokenSha256).changes > 0;
 }

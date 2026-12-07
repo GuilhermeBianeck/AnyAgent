@@ -244,7 +244,7 @@ export function sendSpawn(
   args: string[] = [],
   taskId?: string,
   context?: string,
-  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown> },
+  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown>; cwd?: string },
 ): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
@@ -262,6 +262,7 @@ export function sendSpawn(
     executionId: opts?.executionId,
     context,
     toolArgs: opts?.toolArgs,
+    ...(opts?.cwd ? { cwd: opts.cwd } : {}),
     interactive: opts?.interactive,
   };
   sendJson(session.ws, makeRpc('spawn', msg));

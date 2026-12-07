@@ -262,10 +262,10 @@ Environment variables:
       try {
         let handle: DriverHandle;
         if (agent.driver === 'exec') {
-          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context }, callbacks);
+          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd }, callbacks);
         } else if (agent.driver === 'pty') {
           handle = spawnPtyDriver(
-            { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, interactive: params.interactive },
+            { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd, interactive: params.interactive },
             callbacks,
           );
         } else if (agent.driver === 'http') {

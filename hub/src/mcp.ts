@@ -6,25 +6,71 @@ import { readFileSync } from 'fs';
 import { McpServer, createMcpHandler, type ToolAnnotations, type ServerContext, type AuthInfo } from '@modelcontextprotocol/server';
 import { toNodeHandler } from '@modelcontextprotocol/node';
 import { z } from 'zod';
-import { getTask, getNodeById, nodeDisplayAlias } from './db.js';
+import { getTask, getNodeById, nodeDisplayAlias, insertTask, listRecentTasksPage } from './db.js';
 import {
   ADMIN_SCOPE, resolveBearer, scopeAllows, scopeAllowsAnyNode, taskOutOfScope as taskOutOfScopeFor,
   type TokenScope,
 } from './tokens.js';
-import type { AgentRow } from './types.js';
+import type { AgentRow, TaskRow, OutputParams } from './types.js';
+import { isTerminalStatus } from './types.js';
 import {
   findAgentByCapability, createTaskId, startAgentForTask,
   getAgentList, getWorkerList, resolveShortFormAgent, cancelTask, waitForTerminal,
 } from './manager.js';
 import { getContext } from './context.js';
-import type { TaskRow, OutputParams } from './types.js';
-import { isTerminalStatus } from './types.js';
-import { insertTask } from './db.js';
 import { onStructuredOutput } from './gateway.js';
 import { stripTerminalControl } from './output.js';
+import { eventBus } from './event-bus.js';
+import { getBuildInfo, uptimeSeconds } from './build-info.js';
+import { metricsEnabled, renderMetrics, setWorkersOnline } from './metrics.js';
+import { recordMcpCall } from './audit.js';
+import {
+  a2aEnabled, buildAgentCard, handleA2aRpc, handleA2aStreamRpc, isA2aStreamingRequest,
+  AGENT_CARD_PATH, JWKS_PATH, A2A_RPC_PATH, A2A_PROTOCOL_VERSION,
+} from './a2a.js';
+import { getHubJwks } from './hub-identity.js';
+import {
+  MCP_SERVER_CARD_WELL_KNOWN_PATH, MCP_SERVER_CARD_PATH, AI_CATALOG_PATH,
+  buildMcpServerCard, buildAiCatalog,
+} from './mcp-cards.js';
+import {
+  MCP_APP_TASK_CARD_URI, MCP_APP_FLEET_URI, MCP_APP_MIME_TYPE,
+  renderTaskCardHtml, renderFleetOverviewHtml,
+} from './mcp-apps.js';
+import { handleOAuthRequest, oauthEnabled, OAUTH_PROTECTED_RESOURCE_PATH } from './oauth.js';
+
+export type McpToolMode = 'smart' | 'compact' | 'explicit';
 
 type ToolExtra = ServerContext;
 type ProgressFn = (message: string) => void;
+
+export const MAX_TIMEOUT_MS = 600_000;
+const DEFAULT_BLOCKING_WAIT_MS = 60_000;
+
+export function resolveConfiguredToolMode(override?: string | null): McpToolMode {
+  const raw = (override ?? process.env.MCP_TOOL_MODE ?? 'smart').trim().toLowerCase();
+  if (raw === 'compact' || raw === 'explicit' || raw === 'smart') return raw;
+  return 'smart';
+}
+
+function defaultWaitMs(serverOverride?: number): number {
+  if (typeof serverOverride === 'number' && Number.isFinite(serverOverride) && serverOverride >= 0 && serverOverride <= MAX_TIMEOUT_MS) {
+    return serverOverride;
+  }
+  const raw = process.env.MCP_DEFAULT_WAIT_MS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_BLOCKING_WAIT_MS;
+  const parsed = parseInt(raw, 10);
+  if (Number.isFinite(parsed) && parsed >= 0 && parsed <= MAX_TIMEOUT_MS) return parsed;
+  return DEFAULT_BLOCKING_WAIT_MS;
+}
+
+function resolveEffectiveWaitMs(timeoutMs?: number, isAsync?: boolean, serverDefaultWaitMs?: number): number {
+  if (isAsync === true || timeoutMs === 0) return 0;
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    return Math.min(timeoutMs, MAX_TIMEOUT_MS);
+  }
+  return defaultWaitMs(serverDefaultWaitMs);
+}
 
 /**
  * MCP progress notifications for a call, if the client asked for them by
@@ -55,15 +101,9 @@ function describeOutput(p: OutputParams): string | undefined {
   }
   return undefined;
 }
-import { getBuildInfo, uptimeSeconds } from './build-info.js';
-import { metricsEnabled, renderMetrics, setWorkersOnline } from './metrics.js';
-import { recordMcpCall } from './audit.js';
-import { a2aEnabled, buildAgentCard, handleA2aRpc, AGENT_CARD_PATH, A2A_RPC_PATH, A2A_PROTOCOL_VERSION } from './a2a.js';
 
 // ---------------------------------------------------------------------------
-// Tool metadata (AR-1). Annotations let MCP clients tell a read-only status
-// query apart from "run a process on another machine", which is what they use
-// to decide when to ask the user for confirmation.
+// Tool metadata (AR-1) & Hoisted Schemas (zero per-request Zod allocation)
 // ---------------------------------------------------------------------------
 
 const READ_ONLY: ToolAnnotations = {
@@ -73,8 +113,6 @@ const READ_ONLY: ToolAnnotations = {
   openWorldHint: false,
 };
 
-// Agent tools spawn an arbitrary declared process on a worker machine. We
-// cannot know what it does, so we declare the conservative worst case.
 const RUNS_AGENT: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
@@ -82,11 +120,60 @@ const RUNS_AGENT: ToolAnnotations = {
   openWorldHint: true,
 };
 
-const timeoutParam = z.number().int().min(0).max(120000).optional()
-  .describe('Block up to this many ms (max 120000) waiting for the result. Omit for async; poll with anyagent_task_status.');
+const CANCELS_TASK: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: true,
+  idempotentHint: true,
+  openWorldHint: false,
+};
 
-// Task lifecycle in the MCP Tasks extension's vocabulary (SEP-2663), so
-// clients that understand Tasks can treat AnyAgent handles the same way.
+const TASK_CARD_META = { ui: { resourceUri: MCP_APP_TASK_CARD_URI } } as const;
+const FLEET_CARD_META = { ui: { resourceUri: MCP_APP_FLEET_URI } } as const;
+
+const timeoutParam = z.number().int().min(0).max(MAX_TIMEOUT_MS).optional()
+  .describe('Wait ms (default 60000, max 600000; 0=async)');
+const asyncParam = z.boolean().optional().describe('Return task handle immediately');
+const sessionIdParam = z.string().max(128).optional().describe('Multi-turn session ID');
+const cwdParam = z.string().max(512).optional().describe('Scoped working directory');
+
+// Hoisted static input schemas so buildMcpServer allocates ZERO new Zod ASTs per request.
+const ROUTE_INPUT_SCHEMA = {
+  intent: z.string().describe('Task prompt'),
+  session_id: sessionIdParam,
+  cwd: cwdParam,
+  timeout_ms: timeoutParam,
+  async: asyncParam,
+};
+
+const AGENT_INPUT_SCHEMA = {
+  intent: z.string().describe('Task prompt'),
+  arguments: z.record(z.string(), z.unknown()).optional().describe('Structured JSON args'),
+  session_id: sessionIdParam,
+  cwd: cwdParam,
+  timeout_ms: timeoutParam,
+  async: asyncParam,
+};
+
+const COMPACT_RUN_INPUT_SCHEMA = {
+  agent: z.string().describe('Agent name or name@node'),
+  intent: z.string().describe('Task prompt'),
+  arguments: z.record(z.string(), z.unknown()).optional().describe('Structured JSON args'),
+  session_id: sessionIdParam,
+  cwd: cwdParam,
+  timeout_ms: timeoutParam,
+  async: asyncParam,
+};
+
+const COMPACT_TASK_INPUT_SCHEMA = {
+  action: z.enum(['status', 'cancel']).describe('status or cancel'),
+  task_id: z.string().describe('Task ID'),
+};
+
+const TASK_ID_INPUT_SCHEMA = {
+  task_id: z.string().describe('Task ID'),
+};
+
+// Task lifecycle in the MCP Tasks extension's vocabulary (SEP-2663)
 export type McpTaskStatus = 'working' | 'input_required' | 'completed' | 'failed' | 'cancelled';
 
 export function toMcpTaskStatus(status: string): McpTaskStatus {
@@ -95,33 +182,121 @@ export function toMcpTaskStatus(status: string): McpTaskStatus {
     case 'failed':
     case 'timeout': return 'failed';
     case 'cancelled': return 'cancelled';
-    case 'pending_approval': return 'input_required'; // waiting on the operator
-    default: return 'working'; // submitted | routed | queued | running
+    case 'pending_approval': return 'input_required';
+    default: return 'working';
   }
 }
 
-/** Suggested poll interval for non-terminal tasks. */
 export const POLL_INTERVAL_MS = 2_000;
-/** Tasks are kept for 30 days (cleanOldTasks), so handles stay valid that long. */
 export const TASK_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
-// Shape shared by every tool that creates or reports on a task.
-const taskOutputShape = {
+// Hoisted output schemas (attached in `explicit` mode; omitted from tools/list in `smart`/`compact`
+// to cut 75%+ token bloat while still returning complete `structuredContent` on every call).
+const TASK_OUTPUT_SHAPE = {
   taskId: z.string(),
-  status: z.string().describe('AnyAgent status: submitted | pending_approval | queued | routed | running | complete | failed | timeout | cancelled'),
-  taskStatus: z.enum(['working', 'input_required', 'completed', 'failed', 'cancelled'])
-    .describe('Same state in MCP Tasks vocabulary'),
-  pollIntervalMs: z.number().optional().describe('Suggested delay before polling anyagent_task_status again (non-terminal tasks only)'),
-  ttlMs: z.number().describe('How long this task id stays queryable'),
+  status: z.string(),
+  taskStatus: z.enum(['working', 'input_required', 'completed', 'failed', 'cancelled']),
+  pollIntervalMs: z.number().optional(),
+  ttlMs: z.number(),
   agent: z.string().optional(),
-  node: z.string().optional().describe('Alias of the machine the task runs on'),
+  node: z.string().optional(),
   intent: z.string().optional(),
   result: z.string().optional(),
   error: z.string().optional(),
   queuePosition: z.number().optional(),
+  sessionId: z.string().optional(),
+  routingDecision: z.record(z.string(), z.unknown()).optional(),
   createdAt: z.string().optional(),
   updatedAt: z.string().optional(),
 };
+
+const LIST_AGENTS_OUTPUT_SCHEMA = z.object({
+  agents: z.array(z.object({
+    name: z.string(),
+    node: z.string(),
+    nodeName: z.string(),
+    online: z.boolean(),
+    description: z.string(),
+    capabilities: z.array(z.string()),
+    tool: z.string(),
+    explicitTool: z.string(),
+  })),
+});
+
+const CONTEXT_OUTPUT_SCHEMA = z.object({ context: z.string() });
+
+// Pre-built static JSON Schemas for zero-allocation cached `tools/list` responses.
+const JSON_SCHEMA_EMPTY = { type: 'object', properties: {} } as const;
+const JSON_SCHEMA_TASK_ID = {
+  type: 'object',
+  properties: { task_id: { type: 'string', description: 'Task ID' } },
+  required: ['task_id'],
+} as const;
+const JSON_SCHEMA_COMPACT_TASK = {
+  type: 'object',
+  properties: {
+    action: { type: 'string', enum: ['status', 'cancel'] },
+    task_id: { type: 'string' },
+  },
+  required: ['action', 'task_id'],
+} as const;
+const JSON_SCHEMA_ROUTE = {
+  type: 'object',
+  properties: {
+    intent: { type: 'string' },
+    session_id: { type: 'string' },
+    cwd: { type: 'string' },
+    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    async: { type: 'boolean' },
+  },
+  required: ['intent'],
+} as const;
+const JSON_SCHEMA_AGENT_LEAN = {
+  type: 'object',
+  properties: {
+    intent: { type: 'string' },
+    arguments: { type: 'object' },
+    session_id: { type: 'string' },
+    cwd: { type: 'string' },
+    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    async: { type: 'boolean' },
+  },
+  required: ['intent'],
+} as const;
+const JSON_SCHEMA_COMPACT_RUN = {
+  type: 'object',
+  properties: {
+    agent: { type: 'string', description: 'name or name@node' },
+    intent: { type: 'string' },
+    arguments: { type: 'object' },
+    session_id: { type: 'string' },
+    cwd: { type: 'string' },
+    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    async: { type: 'boolean' },
+  },
+  required: ['agent', 'intent'],
+} as const;
+const JSON_SCHEMA_TASK_OUTPUT = {
+  type: 'object',
+  properties: {
+    taskId: { type: 'string' },
+    status: { type: 'string' },
+    taskStatus: { type: 'string', enum: ['working', 'input_required', 'completed', 'failed', 'cancelled'] },
+    pollIntervalMs: { type: 'number' },
+    ttlMs: { type: 'number' },
+    agent: { type: 'string' },
+    node: { type: 'string' },
+    intent: { type: 'string' },
+    result: { type: 'string' },
+    error: { type: 'string' },
+    queuePosition: { type: 'number' },
+    sessionId: { type: 'string' },
+    createdAt: { type: 'string' },
+    updatedAt: { type: 'string' },
+  },
+  required: ['taskId', 'status', 'taskStatus', 'ttlMs'],
+} as const;
+
 type TaskOutput = {
   taskId: string;
   status: string;
@@ -134,6 +309,8 @@ type TaskOutput = {
   result?: string;
   error?: string;
   queuePosition?: number;
+  sessionId?: string;
+  routingDecision?: Record<string, unknown>;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -150,7 +327,6 @@ function nodeAliasFor(nodeId: string | null | undefined): string | undefined {
   return node ? nodeDisplayAlias(node) : undefined;
 }
 
-// Drop undefined keys so structuredContent round-trips through JSON unchanged.
 function compact<T extends Record<string, unknown>>(obj: T): T {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined)) as T;
 }
@@ -173,8 +349,43 @@ export function taskToOutput(task: TaskRow): TaskOutput {
     intent: task.intent,
     result: task.result_summary ?? undefined,
     error: task.error ?? undefined,
+    sessionId: task.conversation_session_id ?? undefined,
     createdAt: task.created_at,
     updatedAt: task.updated_at,
+  });
+}
+
+function isoTime(sqlite: string): string {
+  return sqlite.includes('T') ? sqlite : `${sqlite.replace(' ', 'T')}Z`;
+}
+
+/** Format a TaskRow as a native SEP-2663 `io.modelcontextprotocol/tasks` Task object. */
+export function toMcpNativeTask(task: TaskRow): Record<string, unknown> {
+  const status = toMcpTaskStatus(task.status);
+  const terminal = isTerminalStatus(task.status);
+  const statusMessage = task.error
+    ? stripTerminalControl(task.error)
+    : task.status === 'pending_approval'
+      ? 'Waiting for operator approval'
+      : task.status === 'queued'
+        ? 'Queued on worker'
+        : task.status === 'complete'
+          ? 'Completed'
+          : `Running (${task.status})`;
+  return compact({
+    taskId: task.task_id,
+    status,
+    statusMessage,
+    createdAt: isoTime(task.created_at),
+    lastUpdatedAt: isoTime(task.updated_at),
+    ttl: TASK_TTL_MS,
+    pollInterval: terminal ? undefined : POLL_INTERVAL_MS,
+    metadata: compact({
+      anyagentStatus: task.status,
+      agent: task.agent_name ?? undefined,
+      node: nodeAliasFor(task.node_id),
+      sessionId: task.conversation_session_id ?? undefined,
+    }),
   });
 }
 
@@ -204,9 +415,6 @@ export function notifyApprovalPending(task: TaskRow): void {
 }
 
 const waitForTask = waitForTerminal;
-
-// Results refused by token scope. Tracked out-of-band so the audit wrapper can
-// record outcome "denied" without adding fields to what the client receives.
 const deniedResults = new WeakMap<ToolResult, string>();
 
 function deniedResult(text: string, reason: string): ToolResult {
@@ -221,10 +429,26 @@ function aliasOf(agent: AgentRow): string {
 
 const taskOutOfScope = taskOutOfScopeFor;
 
-async function handleToolCall(scope: TokenScope, agentName: string, intent: string, timeoutMs: number | undefined, routingMethod: 'matched' | 'explicit', options?: { explicitAlias?: string; progress?: ProgressFn; toolArgs?: Record<string, unknown> }): Promise<ToolResult> {
+interface HandleCallOptions {
+  explicitAlias?: string;
+  progress?: ProgressFn;
+  toolArgs?: Record<string, unknown>;
+  sessionId?: string;
+  cwd?: string;
+  isAsync?: boolean;
+  defaultWaitMs?: number;
+  routingDecision?: Record<string, unknown>;
+}
+
+async function handleToolCall(
+  scope: TokenScope,
+  agentName: string,
+  intent: string,
+  timeoutMs: number | undefined,
+  routingMethod: 'matched' | 'explicit',
+  options?: HandleCallOptions,
+): Promise<ToolResult> {
   const { getAgentByNameAndAlias } = await import('./db.js');
-  // If the caller targeted a specific node via `anyagent_<name>_<alias>`, resolve
-  // it that way — never collapse the collision to some other node.
   const agent = options?.explicitAlias
     ? getAgentByNameAndAlias(agentName, options.explicitAlias)
     : resolveShortFormAgent(agentName);
@@ -234,24 +458,25 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
       : `Agent "${agentName}" not found.`;
     return textResult(hint, undefined, true);
   }
-  // Defence in depth: tools outside the token's scope are not even listed,
-  // but re-check against the machine (including immutable node_id) the call resolved to.
   if (!scopeAllows(scope, agent.name, aliasOf(agent), agent.node_id)) {
     return deniedResult(`Token "${scope.token}" may not call ${agent.name}@${aliasOf(agent)}.`, `out of scope: ${agent.name}@${aliasOf(agent)}`);
   }
 
+  const sessionId = options?.sessionId?.trim() ? options.sessionId.trim().slice(0, 128) : undefined;
   const taskId = createTaskId();
-  insertTask(taskId, 'mcp', intent, 0, 0, scope.token); // chatId=0, isolated by token_label
+  insertTask(taskId, 'mcp', intent, 0, 0, scope.token, {
+    conversationSessionId: sessionId,
+  });
 
-  // Use manager.startAgentForTask — includes global approval gate + isolated context injection
   const result = startAgentForTask(agent, taskId, intent, 0, routingMethod, {
     tokenLabel: scope.token,
     allowContext: scope.allowContext === true,
     source: 'mcp',
+    conversationSessionId: sessionId,
     toolArgs: options?.toolArgs,
+    cwd: options?.cwd,
   });
 
-  // Notify via callback
   if (result.outcome !== 'offline' && result.outcome !== 'queue_full') {
     const task = getTask(taskId);
     if (task) {
@@ -260,23 +485,29 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
     }
   }
 
+  const attachDecision = (out: TaskOutput): TaskOutput => {
+    if (options?.routingDecision) out.routingDecision = options.routingDecision;
+    return out;
+  };
+
   const current = (): TaskOutput => {
     const t = getTask(taskId);
-    return t
-      ? taskToOutput(t)
-      : compact({ ...handle(taskId, 'failed'), agent: result.agentName, node: result.nodeAlias });
+    return attachDecision(
+      t
+        ? taskToOutput(t)
+        : compact({ ...handle(taskId, 'failed'), agent: result.agentName, node: result.nodeAlias, sessionId }),
+    );
   };
 
   if (result.outcome === 'failed' || result.outcome === 'offline' || result.outcome === 'queue_full') {
     return textResult(`Failed: ${result.error ?? result.outcome}`, current(), true);
   }
 
-  // Blocking mode
-  if (timeoutMs && timeoutMs > 0) {
+  const effectiveWaitMs = resolveEffectiveWaitMs(timeoutMs, options?.isAsync, options?.defaultWaitMs);
+
+  // Blocking mode (default 60s unless async=true or timeout_ms=0 or MCP_DEFAULT_WAIT_MS=0)
+  if (effectiveWaitMs > 0) {
     const ranOn = result.nodeAlias ? ` (${result.agentName}@${result.nodeAlias})` : '';
-    // Relay the worker's status/progress output as MCP progress notifications
-    // while we wait. Besides informing the user, progress lets clients that
-    // reset their request timeout on progress keep long calls alive.
     const progress = options?.progress;
     let unsubscribe: (() => void) | undefined;
     if (progress) {
@@ -293,12 +524,12 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
     }
     let completed: TaskRow | null;
     try {
-      completed = await waitForTask(taskId, timeoutMs);
+      completed = await waitForTask(taskId, effectiveWaitMs);
     } finally {
       unsubscribe?.();
     }
     if (completed) {
-      const out = taskToOutput(completed);
+      const out = attachDecision(taskToOutput(completed));
       if (completed.status === 'complete') {
         const cleanRes = completed.result_summary ? stripTerminalControl(completed.result_summary) : undefined;
         if (cleanRes !== undefined) out.result = cleanRes;
@@ -309,11 +540,10 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
       }
       return textResult(`Task failed${ranOn}: ${stripTerminalControl(completed.error ?? 'unknown')}`, out, true);
     }
-    return textResult(`Task ${taskId}${ranOn} still running after ${timeoutMs}ms. Use anyagent_task_status to check.`, current());
+    return textResult(`Task ${taskId}${ranOn} still running after ${effectiveWaitMs}ms. Use anyagent_task_status or tasks/get to check.`, current());
   }
 
-  // Async mode — echo the resolved node so the operator sees WHICH machine
-  // their short-form call landed on without a follow-up anyagent_task_status.
+  // Async mode
   const target = result.nodeAlias ? `${result.agentName}@${result.nodeAlias}` : result.agentName;
   const statusMsg = result.outcome === 'queued'
     ? `Agent ${target} busy. Task ${taskId} queued.`
@@ -325,10 +555,8 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
   return textResult(`${statusMsg} Use anyagent_task_status to check.`, out);
 }
 
-// --- Tool registration functions ---
+// --- Tool naming & registry ---
 
-// MCP tool names must be `[a-zA-Z0-9_-]`. Worker-declared names are validated
-// on declare, but we still defensively strip anything unusual here.
 function mcpSafe(s: string): string {
   return s.replace(/[^a-zA-Z0-9_-]/g, '_');
 }
@@ -341,18 +569,14 @@ export function explicitToolName(agentName: string, nodeAlias: string): string {
   return `anyagent_${mcpSafe(agentName)}_${mcpSafe(nodeAlias)}`;
 }
 
-/**
- * Registers tools while refusing duplicates, and wraps every handler with
- * the audit trail (AR-4).
- *
- * Duplicates: two different agents can map to the same MCP name (agent
- * `claude` on node `spot` and an agent literally called `claude_spot`), and
- * the SDK throws on a duplicate — which would fail every MCP request, not
- * just the clashing tool. First registration wins.
- */
 class ToolRegistry {
   private readonly names = new Set<string>();
-  constructor(readonly server: McpServer, readonly ctx: TokenScope) {}
+  constructor(
+    readonly server: McpServer,
+    readonly ctx: TokenScope,
+    readonly mode: McpToolMode,
+    readonly defaultWaitMsOverride?: number,
+  ) {}
 
   claim(name: string): boolean {
     if (this.names.has(name)) {
@@ -363,12 +587,10 @@ class ToolRegistry {
     return true;
   }
 
-  /** Wrap a tool handler so every call is timed and recorded. */
   handler<A>(tool: string, fn: (args: A, extra: ToolExtra) => Promise<ToolResult>): (args: A, extra: ToolExtra) => Promise<ToolResult> {
     return async (args: A, extra: ToolExtra) => this.audited(tool, args, () => fn(args, extra));
   }
 
-  /** Same, for tools without an input schema (the SDK passes only `extra`). */
   handlerNoArgs(tool: string, fn: (extra: ToolExtra) => Promise<ToolResult>): (extra: ToolExtra) => Promise<ToolResult> {
     return async (extra: ToolExtra) => this.audited(tool, {}, () => fn(extra));
   }
@@ -389,215 +611,354 @@ class ToolRegistry {
   }
 }
 
+async function runTaskStatus(scope: TokenScope, taskId: string): Promise<ToolResult> {
+  const task = getTask(taskId);
+  if (!task) return textResult(`Task ${taskId} not found.`, undefined, true);
+  const outOfScope = taskOutOfScope(scope, task);
+  if (outOfScope) return deniedResult(`Task ${taskId} not found.`, outOfScope);
+  const out = taskToOutput(task);
+  const onNode = out.node ? `@${out.node}` : '';
+  let text = `Task: ${task.task_id}\nStatus: ${task.status}\nAgent: ${task.agent_name ? task.agent_name + onNode : 'none'}\nIntent: ${task.intent}`;
+  if (task.result_summary) text += `\nResult: ${task.result_summary}`;
+  if (task.error) text += `\nError: ${task.error}`;
+  return textResult(text, out);
+}
+
+async function runTaskCancel(scope: TokenScope, taskId: string): Promise<ToolResult> {
+  if (scope.readonly) return deniedResult('Read-only token cannot cancel tasks.', 'readonly token');
+  const task = getTask(taskId);
+  if (!task) return textResult(`Task ${taskId} not found.`, undefined, true);
+  const outOfScope = taskOutOfScope(scope, task);
+  if (outOfScope) return deniedResult(`Task ${taskId} not found.`, outOfScope);
+  const res = cancelTask(taskId, `mcp:${scope.token}`);
+  const out = taskToOutput(res.task ?? task);
+  if (!res.ok) return textResult(`Cannot cancel ${taskId}: ${res.reason}.`, out, true);
+  return textResult(`Task ${taskId} cancelled${res.killed ? '; its process was stopped' : ''}.`, out);
+}
+
+async function runListAgents(scope: TokenScope, mode: McpToolMode): Promise<ToolResult> {
+  const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
+  const nameCounts = new Map<string, number>();
+  for (const a of agents) nameCounts.set(a.name, (nameCounts.get(a.name) ?? 0) + 1);
+
+  const structured = {
+    agents: agents.map(a => {
+      const collides = (nameCounts.get(a.name) ?? 0) > 1;
+      const canShort = scopeAllowsAnyNode(scope, a.name);
+      const preferredTool = mode === 'compact'
+        ? 'anyagent_run'
+        : (canShort && (!collides || mode === 'explicit') ? shortToolName(a.name) : explicitToolName(a.name, a.nodeAlias));
+      return {
+        name: a.name,
+        node: a.nodeAlias,
+        nodeName: a.nodeName,
+        online: a.online,
+        description: a.description,
+        capabilities: a.capabilities,
+        tool: preferredTool,
+        explicitTool: explicitToolName(a.name, a.nodeAlias),
+      };
+    }),
+  };
+  if (agents.length === 0) {
+    return textResult('No agents registered.', structured);
+  }
+
+  const byNode = new Map<string, { nodeName: string; online: boolean; items: typeof agents }>();
+  for (const a of agents) {
+    const key = a.nodeAlias;
+    if (!byNode.has(key)) byNode.set(key, { nodeName: a.nodeName, online: a.online, items: [] });
+    const group = byNode.get(key)!;
+    group.items.push(a);
+    if (a.online) group.online = true;
+  }
+
+  const lines: string[] = [];
+  for (const alias of [...byNode.keys()].sort()) {
+    const group = byNode.get(alias)!;
+    const header = `${group.online ? '🟢' : '🔴'} ${alias}${group.nodeName && group.nodeName !== alias ? ` (${group.nodeName})` : ''}`;
+    lines.push(header);
+    for (const a of group.items) {
+      const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+      const desc = a.description ? ` — ${a.description}` : '';
+      lines.push(`   ${a.online ? '🟢' : '🔴'} ${a.name}${desc}${caps}`);
+    }
+  }
+  lines.push('');
+  if (mode === 'compact') {
+    lines.push('Run an agent: anyagent_run(agent: "<name>" or "<name>@<alias>", intent: "...")');
+  } else {
+    lines.push('Call short form (hub picks the node):  anyagent_<name>');
+    lines.push('Call a specific machine:               anyagent_<name>_<alias>');
+  }
+  return textResult(lines.join('\n'), structured);
+}
+
 function registerStaticTools(reg: ToolRegistry): void {
-  const server = reg.server;
-  const scope = reg.ctx;
+  const { server, ctx: scope, mode } = reg;
+  const includeOutputSchema = mode === 'explicit';
+
   reg.claim('anyagent_list_agents');
   server.registerTool(
     'anyagent_list_agents',
     {
       title: 'List agents',
-      description: 'List all registered agents grouped by machine, with online/offline status and the MCP tool name for each.',
+      description: 'List agents by machine with status and tool names.',
       annotations: READ_ONLY,
-      outputSchema: z.object({
-        agents: z.array(z.object({
-          name: z.string(),
-          node: z.string().describe('Machine alias'),
-          nodeName: z.string(),
-          online: z.boolean(),
-          description: z.string(),
-          capabilities: z.array(z.string()),
-          tool: z.string().describe('Short-form tool; the hub picks the machine'),
-          explicitTool: z.string().describe('Tool that always targets this machine'),
-        })),
-      }),
+      ...(includeOutputSchema ? { outputSchema: LIST_AGENTS_OUTPUT_SCHEMA } : {}),
+      _meta: FLEET_CARD_META,
     },
-    reg.handlerNoArgs('anyagent_list_agents', async () => {
-      const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
-      const structured = {
-        agents: agents.map(a => ({
-          name: a.name,
-          node: a.nodeAlias,
-          nodeName: a.nodeName,
-          online: a.online,
-          description: a.description,
-          capabilities: a.capabilities,
-          // A token scoped to name@alias has no short-form tool for this agent.
-          tool: scopeAllowsAnyNode(scope, a.name) ? shortToolName(a.name) : explicitToolName(a.name, a.nodeAlias),
-          explicitTool: explicitToolName(a.name, a.nodeAlias),
-        })),
-      };
-      if (agents.length === 0) {
-        return textResult('No agents registered.', structured);
-      }
-
-      // Group by nodeAlias so the user can see which agents live on which machine.
-      const byNode = new Map<string, { nodeName: string; online: boolean; items: typeof agents }>();
-      for (const a of agents) {
-        const key = a.nodeAlias;
-        if (!byNode.has(key)) {
-          byNode.set(key, { nodeName: a.nodeName, online: a.online, items: [] });
-        }
-        const group = byNode.get(key)!;
-        group.items.push(a);
-        // A node is "online" in the header if ANY of its agents are online,
-        // which today is equivalent to the worker being connected.
-        if (a.online) group.online = true;
-      }
-
-      const lines: string[] = [];
-      // Sort nodes alphabetically by alias for stable output
-      const sortedAliases = [...byNode.keys()].sort();
-      for (const alias of sortedAliases) {
-        const group = byNode.get(alias)!;
-        const header = `${group.online ? '🟢' : '🔴'} ${alias}${group.nodeName && group.nodeName !== alias ? ` (${group.nodeName})` : ''}`;
-        lines.push(header);
-        for (const a of group.items) {
-          const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-          const desc = a.description ? ` — ${a.description}` : '';
-          lines.push(`   ${a.online ? '🟢' : '🔴'} ${a.name}${desc}${caps}`);
-        }
-      }
-      lines.push('');
-      lines.push('Call short form (hub picks the node):  anyagent_<name>');
-      lines.push('Call a specific machine:               anyagent_<name>_<alias>');
-      return textResult(lines.join('\n'), structured);
-    })
+    reg.handlerNoArgs('anyagent_list_agents', () => runListAgents(scope, mode)),
   );
 
-  if (!scope.readonly) {
-  reg.claim('anyagent_route');
-  server.registerTool(
-    'anyagent_route',
-    {
-      title: 'Route task to best agent',
-      description: 'Route a task to the best available agent by capability. Runs a process on a worker machine. Set timeout_ms to wait for the result.',
-      annotations: RUNS_AGENT,
-      inputSchema: {
-        intent: z.string().describe('Natural language description of what you want done'),
-        timeout_ms: timeoutParam,
-      },
-      outputSchema: taskOutputShape,
-    },
-    reg.handler('anyagent_route', async ({ intent, timeout_ms }: { intent: string; timeout_ms?: number }, extra) => {
-      // Only agents this token may call are candidates.
-      const routing = findAgentByCapability(intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
-      if (routing.type === 'none') {
-        return textResult('No online agents available.', undefined, true);
-      }
-      // For MCP, if ambiguous pick first match (no interactive selection)
-      const agent = routing.agent ?? routing.agents?.[0];
-      if (!agent) {
-        return textResult('No matching agent found.', undefined, true);
-      }
-      // Pin to the machine routing chose, so short-form resolution cannot
-      // move the task to a same-named agent elsewhere.
-      return handleToolCall(scope, agent.name, intent, timeout_ms, 'matched', { explicitAlias: aliasOf(agent), progress: progressReporter(extra) });
-    })
-  );
-  }
+  if (mode === 'compact') {
+    if (!scope.readonly) {
+      reg.claim('anyagent_run');
+      server.registerTool(
+        'anyagent_run',
+        {
+          title: 'Run agent',
+          description: 'Run a named agent ("name" or "name@node") on a worker.',
+          annotations: RUNS_AGENT,
+          inputSchema: COMPACT_RUN_INPUT_SCHEMA,
+          _meta: TASK_CARD_META,
+        },
+        reg.handler('anyagent_run', async (args: {
+          agent: string; intent: string; arguments?: Record<string, unknown>;
+          session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+        }, extra) => {
+          const atIdx = args.agent.lastIndexOf('@');
+          const agentName = atIdx > 0 ? args.agent.slice(0, atIdx) : args.agent;
+          const explicitAlias = atIdx > 0 ? args.agent.slice(atIdx + 1) : undefined;
+          return handleToolCall(scope, agentName, args.intent, args.timeout_ms, 'explicit', {
+            explicitAlias,
+            progress: progressReporter(extra),
+            toolArgs: args.arguments,
+            sessionId: args.session_id,
+            cwd: args.cwd,
+            isAsync: args.async,
+            defaultWaitMs: reg.defaultWaitMsOverride,
+          });
+        }),
+      );
 
-  reg.claim('anyagent_task_status');
-  server.registerTool(
-    'anyagent_task_status',
-    {
-      title: 'Task status',
-      description: 'Check the status and result of a task by ID.',
-      annotations: READ_ONLY,
-      inputSchema: { task_id: z.string().describe('The task ID returned by anyagent_route or anyagent_<agent>') },
-      outputSchema: taskOutputShape,
-    },
-    reg.handler('anyagent_task_status', async ({ task_id }: { task_id: string }) => {
-      const task = getTask(task_id);
-      if (!task) {
-        return textResult(`Task ${task_id} not found.`, undefined, true);
-      }
-      // A scoped token must not read results of agents it cannot call. Answer
-      // "not found" rather than confirming the task exists.
-      const outOfScope = taskOutOfScope(scope, task);
-      if (outOfScope) return deniedResult(`Task ${task_id} not found.`, outOfScope);
-      // Surface WHICH machine the task ran on so the operator knows which
-      // worker to look at for logs, CLI state, etc. when they didn't pick.
-      const out = taskToOutput(task);
-      const onNode = out.node ? `@${out.node}` : '';
-      let text = `Task: ${task.task_id}\nStatus: ${task.status}\nAgent: ${task.agent_name ? task.agent_name + onNode : 'none'}\nIntent: ${task.intent}`;
-      if (task.result_summary) text += `\nResult: ${task.result_summary}`;
-      if (task.error) text += `\nError: ${task.error}`;
-      return textResult(text, out);
-    })
-  );
+      reg.claim('anyagent_route');
+      server.registerTool(
+        'anyagent_route',
+        {
+          title: 'Route task',
+          description: 'Route task to best online agent by capabilities and load.',
+          annotations: RUNS_AGENT,
+          inputSchema: ROUTE_INPUT_SCHEMA,
+          _meta: TASK_CARD_META,
+        },
+        reg.handler('anyagent_route', async (args: {
+          intent: string; session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+        }, extra) => {
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
+          if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
+          const agent = routing.agent ?? routing.agents?.[0];
+          if (!agent) return textResult('No matching agent found.', undefined, true);
+          return handleToolCall(scope, agent.name, args.intent, args.timeout_ms, 'matched', {
+            explicitAlias: aliasOf(agent),
+            progress: progressReporter(extra),
+            sessionId: args.session_id,
+            cwd: args.cwd,
+            isAsync: args.async,
+            defaultWaitMs: reg.defaultWaitMsOverride,
+            routingDecision: routing.decision as unknown as Record<string, unknown> | undefined,
+          });
+        }),
+      );
+    }
 
-  if (!scope.readonly) {
-    reg.claim('anyagent_task_cancel');
+    reg.claim('anyagent_task');
     server.registerTool(
-      'anyagent_task_cancel',
+      'anyagent_task',
       {
-        title: 'Cancel task',
-        description: 'Cancel a queued, pending or running task. A running task\'s process is stopped on its worker.',
-        annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
-        inputSchema: { task_id: z.string().describe('The task ID to cancel') },
-        outputSchema: taskOutputShape,
+        title: 'Task status / cancel',
+        description: scope.readonly ? 'Check status of a task.' : 'Check status or cancel a task.',
+        annotations: scope.readonly ? READ_ONLY : CANCELS_TASK,
+        inputSchema: COMPACT_TASK_INPUT_SCHEMA,
+        _meta: TASK_CARD_META,
       },
-      reg.handler('anyagent_task_cancel', async ({ task_id }: { task_id: string }) => {
-        const task = getTask(task_id);
-        if (!task) return textResult(`Task ${task_id} not found.`, undefined, true);
-        const outOfScope = taskOutOfScope(scope, task);
-        if (outOfScope) return deniedResult(`Task ${task_id} not found.`, outOfScope);
-        const res = cancelTask(task_id, `mcp:${scope.token}`);
-        const out = taskToOutput(res.task ?? task);
-        if (!res.ok) return textResult(`Cannot cancel ${task_id}: ${res.reason}.`, out, true);
-        return textResult(`Task ${task_id} cancelled${res.killed ? '; its process was stopped' : ''}.`, out);
-      })
+      reg.handler('anyagent_task', async ({ action, task_id }: { action: 'status' | 'cancel'; task_id: string }) => {
+        if (action === 'cancel') return runTaskCancel(scope, task_id);
+        return runTaskStatus(scope, task_id);
+      }),
     );
+  } else {
+    if (!scope.readonly) {
+      reg.claim('anyagent_route');
+      server.registerTool(
+        'anyagent_route',
+        {
+          title: 'Route task to best agent',
+          description: 'Route task to best online agent by capabilities and load.',
+          annotations: RUNS_AGENT,
+          inputSchema: ROUTE_INPUT_SCHEMA,
+          ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+          _meta: TASK_CARD_META,
+        },
+        reg.handler('anyagent_route', async (args: {
+          intent: string; session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+        }, extra) => {
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
+          if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
+          const agent = routing.agent ?? routing.agents?.[0];
+          if (!agent) return textResult('No matching agent found.', undefined, true);
+          return handleToolCall(scope, agent.name, args.intent, args.timeout_ms, 'matched', {
+            explicitAlias: aliasOf(agent),
+            progress: progressReporter(extra),
+            sessionId: args.session_id,
+            cwd: args.cwd,
+            isAsync: args.async,
+            defaultWaitMs: reg.defaultWaitMsOverride,
+            routingDecision: routing.decision as unknown as Record<string, unknown> | undefined,
+          });
+        }),
+      );
+    }
+
+    reg.claim('anyagent_task_status');
+    server.registerTool(
+      'anyagent_task_status',
+      {
+        title: 'Task status',
+        description: 'Check status and result of a task by ID.',
+        annotations: READ_ONLY,
+        inputSchema: TASK_ID_INPUT_SCHEMA,
+        ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+        _meta: TASK_CARD_META,
+      },
+      reg.handler('anyagent_task_status', ({ task_id }: { task_id: string }) => runTaskStatus(scope, task_id)),
+    );
+
+    if (!scope.readonly) {
+      reg.claim('anyagent_task_cancel');
+      server.registerTool(
+        'anyagent_task_cancel',
+        {
+          title: 'Cancel task',
+          description: 'Cancel a queued, pending, or running task.',
+          annotations: CANCELS_TASK,
+          inputSchema: TASK_ID_INPUT_SCHEMA,
+          ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+          _meta: TASK_CARD_META,
+        },
+        reg.handler('anyagent_task_cancel', ({ task_id }: { task_id: string }) => runTaskCancel(scope, task_id)),
+      );
+    }
   }
 
-  // Gate operator context behind explicit allowContext scope (SEC-08).
-  // Admin token (MCP_TOKEN) has allowContext=true; scoped tokens must opt in with --allow-context.
   if (scope.allowContext) {
     reg.claim('anyagent_context');
     server.registerTool(
       'anyagent_context',
       {
         title: 'Operator context',
-        description: 'Read the operator\'s persistent context (environment info, preferences, notes).',
+        description: 'Read operator context notes.',
         annotations: READ_ONLY,
-        outputSchema: z.object({ context: z.string() }),
+        ...(includeOutputSchema ? { outputSchema: CONTEXT_OUTPUT_SCHEMA } : {}),
       },
       reg.handlerNoArgs('anyagent_context', async () => {
         const ctx = getContext();
         return textResult(ctx || 'No operator context set.', { context: ctx ?? '' });
-      })
+      }),
     );
   }
 }
 
 function registerDynamicAgentTools(reg: ToolRegistry): void {
-  const server = reg.server;
-  const scope = reg.ctx;
-  if (scope.readonly) return; // read-only tokens cannot run agents
-  const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
+  const { server, ctx: scope, mode } = reg;
+  if (scope.readonly || mode === 'compact') return;
 
-  // ---- Short-form tools (one per distinct agent NAME, regardless of node) ----
-  // Register `anyagent_<name>` once per distinct name. The handler uses the
-  // deterministic picker in manager.resolveShortFormAgent so the user can't see
-  // the shape change under them as workers come online/offline — the same input
-  // on the same fleet state always picks the same node.
+  const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
   const byName = new Map<string, typeof agents>();
   for (const a of agents) {
     if (!byName.has(a.name)) byName.set(a.name, []);
     byName.get(a.name)!.push(a);
   }
+  const includeOutputSchema = mode === 'explicit';
 
+  type AgentArgs = {
+    intent: string; arguments?: Record<string, unknown>;
+    session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+  };
+
+  if (mode === 'smart') {
+    // Smart mode: emit `anyagent_<name>` when unique across fleet; emit `anyagent_<name>_<alias>`
+    // ONLY on collision (>1 machine) or when the token is pinned to `name@alias`.
+    for (const [name, variants] of byName.entries()) {
+      const collides = variants.length > 1;
+      const canShort = scopeAllowsAnyNode(scope, name);
+
+      if (!collides && canShort) {
+        const a = variants[0];
+        const toolName = shortToolName(name);
+        if (!reg.claim(toolName)) continue;
+        const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+        server.registerTool(
+          toolName,
+          {
+            title: name,
+            description: `${a.description || name}${caps}`,
+            annotations: RUNS_AGENT,
+            inputSchema: AGENT_INPUT_SCHEMA,
+            _meta: TASK_CARD_META,
+          },
+          reg.handler(toolName, async (args: AgentArgs, extra) =>
+            handleToolCall(scope, name, args.intent, args.timeout_ms, 'explicit', {
+              progress: progressReporter(extra),
+              toolArgs: args.arguments,
+              sessionId: args.session_id,
+              cwd: args.cwd,
+              isAsync: args.async,
+              defaultWaitMs: reg.defaultWaitMsOverride,
+            }),
+          ),
+        );
+      } else {
+        for (const a of variants) {
+          const toolName = explicitToolName(a.name, a.nodeAlias);
+          if (!reg.claim(toolName)) continue;
+          const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+          server.registerTool(
+            toolName,
+            {
+              title: `${a.name}@${a.nodeAlias}`,
+              description: `${a.description || a.name} (${a.nodeAlias})${caps}`,
+              annotations: RUNS_AGENT,
+              inputSchema: AGENT_INPUT_SCHEMA,
+              _meta: TASK_CARD_META,
+            },
+            reg.handler(toolName, async (args: AgentArgs, extra) =>
+              handleToolCall(scope, a.name, args.intent, args.timeout_ms, 'explicit', {
+                explicitAlias: a.nodeAlias,
+                progress: progressReporter(extra),
+                toolArgs: args.arguments,
+                sessionId: args.session_id,
+                cwd: args.cwd,
+                isAsync: args.async,
+                defaultWaitMs: reg.defaultWaitMsOverride,
+              }),
+            ),
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  // Explicit mode: full legacy surface (both short-form and per-machine tools)
   for (const [name, variants] of byName.entries()) {
-    // The short form lets the hub pick the machine, so it needs the bare name
-    // in scope — a token limited to claude@laptop only gets the explicit tool.
     if (!scopeAllowsAnyNode(scope, name)) continue;
     const toolName = shortToolName(name);
     if (!reg.claim(toolName)) continue;
     const caps = variants[0].capabilities.length > 0 ? ` [${variants[0].capabilities.join(', ')}]` : '';
     const nodeCount = variants.length;
     const nodeHint = nodeCount > 1
-      ? ` (available on ${nodeCount} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')} — hub picks the oldest online pairing by default; use ${toolName}_<alias> to target a specific one)`
+      ? ` (${nodeCount} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')})`
       : '';
     server.registerTool(
       toolName,
@@ -605,60 +966,447 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
         title: name,
         description: `${variants[0].description || name}${caps}${nodeHint}`,
         annotations: RUNS_AGENT,
-        inputSchema: {
-          intent: z.string().describe('What you want this agent to do'),
-          arguments: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON arguments (for mcp-proxy or http tools)'),
-          timeout_ms: timeoutParam,
-        },
-        outputSchema: taskOutputShape,
+        inputSchema: AGENT_INPUT_SCHEMA,
+        ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+        _meta: TASK_CARD_META,
       },
-      reg.handler(toolName, async ({ intent, arguments: toolArgs, timeout_ms }: { intent: string; arguments?: Record<string, unknown>; timeout_ms?: number }, extra) => {
-        return handleToolCall(scope, name, intent, timeout_ms, 'explicit', { progress: progressReporter(extra), toolArgs });
-      })
+      reg.handler(toolName, async (args: AgentArgs, extra) =>
+        handleToolCall(scope, name, args.intent, args.timeout_ms, 'explicit', {
+          progress: progressReporter(extra),
+          toolArgs: args.arguments,
+          sessionId: args.session_id,
+          cwd: args.cwd,
+          isAsync: args.async,
+          defaultWaitMs: reg.defaultWaitMsOverride,
+        }),
+      ),
     );
   }
 
-  // ---- Explicit per-machine tools ----
-  // For every registered agent, expose `anyagent_<name>_<alias>` so callers
-  // that know which machine they want can address it unambiguously. This is
-  // the recommended form when more than one node has an agent with the same
-  // name — the short form falls back to the picker, which can surprise you.
   for (const a of agents) {
     const toolName = explicitToolName(a.name, a.nodeAlias);
     if (!reg.claim(toolName)) continue;
     const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-    // Omit mutable worker-declared nodeName from MCP tool descriptions so a
-    // compromised worker cannot inject unpinned text without triggering review (SEC-06).
     server.registerTool(
       toolName,
       {
         title: `${a.name} on ${a.nodeAlias}`,
         description: `${a.description || a.name} on ${a.nodeAlias}${caps}`,
         annotations: RUNS_AGENT,
-        inputSchema: {
-          intent: z.string().describe('What you want this agent to do'),
-          arguments: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON arguments (for mcp-proxy or http tools)'),
-          timeout_ms: timeoutParam,
-        },
-        outputSchema: taskOutputShape,
+        inputSchema: AGENT_INPUT_SCHEMA,
+        ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+        _meta: TASK_CARD_META,
       },
-      reg.handler(toolName, async ({ intent, arguments: toolArgs, timeout_ms }: { intent: string; arguments?: Record<string, unknown>; timeout_ms?: number }, extra) => {
-        return handleToolCall(scope, a.name, intent, timeout_ms, 'explicit', { explicitAlias: a.nodeAlias, progress: progressReporter(extra), toolArgs });
-      })
+      reg.handler(toolName, async (args: AgentArgs, extra) =>
+        handleToolCall(scope, a.name, args.intent, args.timeout_ms, 'explicit', {
+          explicitAlias: a.nodeAlias,
+          progress: progressReporter(extra),
+          toolArgs: args.arguments,
+          sessionId: args.session_id,
+          cwd: args.cwd,
+          isAsync: args.async,
+          defaultWaitMs: reg.defaultWaitMsOverride,
+        }),
+      ),
     );
   }
 }
 
-/** Build a fully-registered MCP server instance (one per HTTP request). */
-export function buildMcpServer(ctx: TokenScope = ADMIN_SCOPE): McpServer {
+function registerMcpAppResources(server: McpServer): void {
+  server.registerResource(
+    'anyagent-task-card',
+    MCP_APP_TASK_CARD_URI,
+    {
+      title: 'AnyAgent Task Card',
+      description: 'Interactive task status, output, and cancellation card.',
+      mimeType: MCP_APP_MIME_TYPE,
+    },
+    async () => ({
+      contents: [{ uri: MCP_APP_TASK_CARD_URI, mimeType: MCP_APP_MIME_TYPE, text: renderTaskCardHtml() }],
+    }),
+  );
+
+  server.registerResource(
+    'anyagent-fleet-overview',
+    MCP_APP_FLEET_URI,
+    {
+      title: 'AnyAgent Fleet Overview',
+      description: 'Interactive fleet status overview card.',
+      mimeType: MCP_APP_MIME_TYPE,
+    },
+    async () => ({
+      contents: [{ uri: MCP_APP_FLEET_URI, mimeType: MCP_APP_MIME_TYPE, text: renderFleetOverviewHtml() }],
+    }),
+  );
+}
+
+/** Build a fully-registered MCP server instance for a request scope & exposure mode. */
+export function buildMcpServer(
+  ctx: TokenScope = ADMIN_SCOPE,
+  mode: McpToolMode = resolveConfiguredToolMode(),
+  defaultWaitMsOverride?: number,
+): McpServer {
   const server = new McpServer(
     { name: 'anyagent-hub', title: 'AnyAgent', version: getBuildInfo().version },
-    { capabilities: { tools: {} } }
+    { capabilities: { tools: {}, resources: {} } },
   );
-  const reg = new ToolRegistry(server, ctx);
+  const reg = new ToolRegistry(server, ctx, mode, defaultWaitMsOverride);
   registerStaticTools(reg);
   registerDynamicAgentTools(reg);
+  registerMcpAppResources(server);
   return server;
+}
+
+// ---------------------------------------------------------------------------
+// Fleet-Revision-Keyed `tools/list` LRU Cache (Fixes +146 MB RSS Churn — P2.1)
+// ---------------------------------------------------------------------------
+
+interface CachedToolDescriptor {
+  name: string;
+  title: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  outputSchema?: Record<string, unknown>;
+  annotations: ToolAnnotations;
+  _meta?: Record<string, unknown>;
+}
+
+interface CachedToolsEntry {
+  tools: CachedToolDescriptor[];
+  /** Pre-encoded UTF-8 Buffers so tools/list serves zero-copy with zero string/JSON churn. */
+  modernSuffix: Buffer;
+  legacySuffix: Buffer;
+}
+
+const TOOLS_LIST_CACHE_MAX = 64;
+const toolsListCache = new Map<string, CachedToolsEntry>();
+
+function scopeCacheKey(scope: TokenScope, mode: McpToolMode): string {
+  const rev = eventBus.getFleetRevision();
+  const agentsKey = scope.agents === '*' ? '*' : scope.agents.join(',');
+  const bindKey = scope.nodeBindings ? Object.entries(scope.nodeBindings).map(([k, v]) => `${k}=${v}`).join(',') : '';
+  return `${rev}|${mode}|${scope.token}|${scope.readonly ? 1 : 0}|${scope.allowContext ? 1 : 0}|${agentsKey}|${bindKey}`;
+}
+
+export function clearToolsListCache(): void {
+  toolsListCache.clear();
+}
+
+function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsEntry {
+  const key = scopeCacheKey(scope, mode);
+  const hit = toolsListCache.get(key);
+  if (hit) {
+    toolsListCache.delete(key);
+    toolsListCache.set(key, hit);
+    return hit;
+  }
+
+  const tools: CachedToolDescriptor[] = [];
+  const claimed = new Set<string>();
+  const add = (t: CachedToolDescriptor): void => {
+    if (claimed.has(t.name)) return;
+    claimed.add(t.name);
+    tools.push(t);
+  };
+  const explicitOut = mode === 'explicit';
+
+  add({
+    name: 'anyagent_list_agents',
+    title: 'List agents',
+    description: 'List agents by machine with status and tool names.',
+    inputSchema: JSON_SCHEMA_EMPTY,
+    annotations: READ_ONLY,
+    _meta: FLEET_CARD_META,
+  });
+
+  if (mode === 'compact') {
+    if (!scope.readonly) {
+      add({
+        name: 'anyagent_run',
+        title: 'Run agent',
+        description: 'Run a named agent ("name" or "name@node") on a worker.',
+        inputSchema: JSON_SCHEMA_COMPACT_RUN,
+        annotations: RUNS_AGENT,
+        _meta: TASK_CARD_META,
+      });
+      add({
+        name: 'anyagent_route',
+        title: 'Route task',
+        description: 'Route task to best online agent by capabilities and load.',
+        inputSchema: JSON_SCHEMA_ROUTE,
+        annotations: RUNS_AGENT,
+        _meta: TASK_CARD_META,
+      });
+    }
+    add({
+      name: 'anyagent_task',
+      title: 'Task status / cancel',
+      description: scope.readonly ? 'Check status of a task.' : 'Check status or cancel a task.',
+      inputSchema: JSON_SCHEMA_COMPACT_TASK,
+      annotations: scope.readonly ? READ_ONLY : CANCELS_TASK,
+      _meta: TASK_CARD_META,
+    });
+  } else {
+    if (!scope.readonly) {
+      add({
+        name: 'anyagent_route',
+        title: 'Route task to best agent',
+        description: 'Route task to best online agent by capabilities and load.',
+        inputSchema: JSON_SCHEMA_ROUTE,
+        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+        annotations: RUNS_AGENT,
+        _meta: TASK_CARD_META,
+      });
+    }
+    add({
+      name: 'anyagent_task_status',
+      title: 'Task status',
+      description: 'Check status and result of a task by ID.',
+      inputSchema: JSON_SCHEMA_TASK_ID,
+      ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+      annotations: READ_ONLY,
+      _meta: TASK_CARD_META,
+    });
+    if (!scope.readonly) {
+      add({
+        name: 'anyagent_task_cancel',
+        title: 'Cancel task',
+        description: 'Cancel a queued, pending, or running task.',
+        inputSchema: JSON_SCHEMA_TASK_ID,
+        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+        annotations: CANCELS_TASK,
+        _meta: TASK_CARD_META,
+      });
+    }
+  }
+
+  if (scope.allowContext) {
+    add({
+      name: 'anyagent_context',
+      title: 'Operator context',
+      description: 'Read operator context notes.',
+      inputSchema: JSON_SCHEMA_EMPTY,
+      annotations: READ_ONLY,
+    });
+  }
+
+  if (!scope.readonly && mode !== 'compact') {
+    const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
+    const byName = new Map<string, typeof agents>();
+    for (const a of agents) {
+      if (!byName.has(a.name)) byName.set(a.name, []);
+      byName.get(a.name)!.push(a);
+    }
+
+    if (mode === 'smart') {
+      for (const [name, variants] of byName.entries()) {
+        const collides = variants.length > 1;
+        const canShort = scopeAllowsAnyNode(scope, name);
+        if (!collides && canShort) {
+          const a = variants[0];
+          const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+          add({
+            name: shortToolName(name),
+            title: name,
+            description: `${a.description || name}${caps}`,
+            inputSchema: JSON_SCHEMA_AGENT_LEAN,
+            annotations: RUNS_AGENT,
+            _meta: TASK_CARD_META,
+          });
+        } else {
+          for (const a of variants) {
+            const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+            add({
+              name: explicitToolName(a.name, a.nodeAlias),
+              title: `${a.name}@${a.nodeAlias}`,
+              description: `${a.description || a.name} (${a.nodeAlias})${caps}`,
+              inputSchema: JSON_SCHEMA_AGENT_LEAN,
+              annotations: RUNS_AGENT,
+              _meta: TASK_CARD_META,
+            });
+          }
+        }
+      }
+    } else {
+      for (const [name, variants] of byName.entries()) {
+        if (!scopeAllowsAnyNode(scope, name)) continue;
+        const caps = variants[0].capabilities.length > 0 ? ` [${variants[0].capabilities.join(', ')}]` : '';
+        const nodeHint = variants.length > 1
+          ? ` (${variants.length} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')})`
+          : '';
+        add({
+          name: shortToolName(name),
+          title: name,
+          description: `${variants[0].description || name}${caps}${nodeHint}`,
+          inputSchema: JSON_SCHEMA_AGENT_LEAN,
+          outputSchema: JSON_SCHEMA_TASK_OUTPUT,
+          annotations: RUNS_AGENT,
+          _meta: TASK_CARD_META,
+        });
+      }
+      for (const a of agents) {
+        const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+        add({
+          name: explicitToolName(a.name, a.nodeAlias),
+          title: `${a.name} on ${a.nodeAlias}`,
+          description: `${a.description || a.name} on ${a.nodeAlias}${caps}`,
+          inputSchema: JSON_SCHEMA_AGENT_LEAN,
+          outputSchema: JSON_SCHEMA_TASK_OUTPUT,
+          annotations: RUNS_AGENT,
+          _meta: TASK_CARD_META,
+        });
+      }
+    }
+  }
+
+  const toolsJson = JSON.stringify(tools);
+  const entry: CachedToolsEntry = {
+    tools,
+    modernSuffix: Buffer.from(`,"result":{"resultType":"complete","ttlMs":0,"cacheScope":"private","tools":${toolsJson}}}`, 'utf-8'),
+    legacySuffix: Buffer.from(`,"result":{"tools":${toolsJson}}}`, 'utf-8'),
+  };
+  if (toolsListCache.size >= TOOLS_LIST_CACHE_MAX) {
+    const oldest = toolsListCache.keys().next().value;
+    if (oldest !== undefined) toolsListCache.delete(oldest);
+  }
+  toolsListCache.set(key, entry);
+  return entry;
+}
+
+/** Compute & cache the exact `tools/list` descriptor array for (fleetRev, mode, scope). */
+export function getCachedToolsList(scope: TokenScope, mode: McpToolMode): CachedToolDescriptor[] {
+  return getCachedToolsEntry(scope, mode).tools;
+}
+
+// ---------------------------------------------------------------------------
+// Native MCP Tasks Protocol (`io.modelcontextprotocol/tasks`, SEP-2663)
+// ---------------------------------------------------------------------------
+
+const NATIVE_TASK_METHODS = new Set(['tasks/get', 'tasks/list', 'tasks/cancel', 'tasks/result', 'tasks/update']);
+
+async function handleNativeMcpTaskRpc(
+  scope: TokenScope,
+  rpc: { id?: string | number | null; method: string; params?: Record<string, unknown> },
+): Promise<{ jsonrpc: '2.0'; id: string | number | null; result?: unknown; error?: { code: number; message: string } }> {
+  const id = rpc.id ?? null;
+  const params = rpc.params ?? {};
+  const started = Date.now();
+  let isError = false;
+  let denied: string | undefined;
+  const taskIdArg = typeof params.taskId === 'string' ? params.taskId : typeof params.task_id === 'string' ? params.task_id : '';
+
+  const finishAudit = (structured: Record<string, unknown>) => {
+    recordMcpCall({
+      tool: rpc.method,
+      token: scope.token,
+      args: taskIdArg ? { task_id: taskIdArg } : params,
+      result: { isError, structuredContent: structured },
+      denied,
+      durationMs: Date.now() - started,
+    });
+  };
+
+  try {
+    if (rpc.method === 'tasks/list') {
+      const limitRaw = typeof params.limit === 'number' ? params.limit : 25;
+      const limit = Math.max(1, Math.min(100, Math.floor(limitRaw)));
+      const offsetRaw = typeof params.cursor === 'string' ? parseInt(params.cursor, 10) : 0;
+      const offset = Number.isFinite(offsetRaw) && offsetRaw >= 0 ? offsetRaw : 0;
+      const batch = listRecentTasksPage(limit * 3, offset);
+      const visible = batch.filter(t => !taskOutOfScope(scope, t)).slice(0, limit);
+      const nextCursor = batch.length === limit * 3 ? String(offset + batch.length) : undefined;
+      const result = compact({
+        tasks: visible.map(toMcpNativeTask),
+        nextCursor,
+      });
+      finishAudit({ count: visible.length });
+      return { jsonrpc: '2.0', id, result };
+    }
+
+    if (!taskIdArg) {
+      isError = true;
+      finishAudit({});
+      return { jsonrpc: '2.0', id, error: { code: -32602, message: 'params.taskId is required' } };
+    }
+
+    const task = getTask(taskIdArg);
+    if (!task) {
+      isError = true;
+      finishAudit({});
+      return { jsonrpc: '2.0', id, error: { code: -32001, message: `Task ${taskIdArg} not found` } };
+    }
+    const oos = taskOutOfScope(scope, task);
+    if (oos) {
+      isError = true;
+      denied = oos;
+      finishAudit({});
+      return { jsonrpc: '2.0', id, error: { code: -32001, message: `Task ${taskIdArg} not found` } };
+    }
+
+    if (rpc.method === 'tasks/get') {
+      const res = toMcpNativeTask(task);
+      finishAudit({ taskId: task.task_id, status: task.status });
+      return { jsonrpc: '2.0', id, result: res };
+    }
+
+    if (rpc.method === 'tasks/cancel' || (rpc.method === 'tasks/update' && params.action === 'cancel')) {
+      if (scope.readonly) {
+        isError = true;
+        denied = 'readonly token';
+        finishAudit({ taskId: task.task_id });
+        return { jsonrpc: '2.0', id, error: { code: -32003, message: 'Read-only token cannot cancel tasks' } };
+      }
+      const cancelled = cancelTask(task.task_id, `mcp:${scope.token}`);
+      if (!cancelled.ok) {
+        isError = true;
+        finishAudit({ taskId: task.task_id, status: task.status });
+        return { jsonrpc: '2.0', id, error: { code: -32002, message: `Cannot cancel task ${task.task_id}: ${cancelled.reason}` } };
+      }
+      const updated = cancelled.task ?? getTask(task.task_id) ?? task;
+      finishAudit({ taskId: updated.task_id, status: updated.status });
+      return { jsonrpc: '2.0', id, result: toMcpNativeTask(updated) };
+    }
+
+    if (rpc.method === 'tasks/update') {
+      finishAudit({ taskId: task.task_id, status: task.status });
+      return { jsonrpc: '2.0', id, result: toMcpNativeTask(task) };
+    }
+
+    if (rpc.method === 'tasks/result') {
+      const wait = typeof params.timeoutMs === 'number' && params.timeoutMs >= 0
+        ? Math.min(params.timeoutMs, MAX_TIMEOUT_MS)
+        : 30_000;
+      const latest = isTerminalStatus(task.status)
+        ? task
+        : (await waitForTask(task.task_id, wait)) ?? getTask(task.task_id) ?? task;
+      const out = taskToOutput(latest);
+      if (latest.result_summary) out.result = stripTerminalControl(latest.result_summary);
+      const isErr = latest.status === 'failed' || latest.status === 'timeout' || latest.status === 'cancelled';
+      const text = latest.status === 'complete'
+        ? (out.result ?? `Task ${latest.task_id} completed.`)
+        : isErr
+          ? `Task ${latest.task_id} ${latest.status}: ${stripTerminalControl(latest.error ?? 'unknown')}`
+          : `Task ${latest.task_id} is ${latest.status}.`;
+      finishAudit({ taskId: latest.task_id, status: latest.status });
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          content: [{ type: 'text', text }],
+          structuredContent: out,
+          ...(isErr ? { isError: true } : {}),
+        },
+      };
+    }
+
+    isError = true;
+    finishAudit({});
+    return { jsonrpc: '2.0', id, error: { code: -32601, message: `Unsupported tasks method: ${rpc.method}` } };
+  } catch (err) {
+    isError = true;
+    finishAudit({});
+    return { jsonrpc: '2.0', id, error: { code: -32603, message: err instanceof Error ? err.message : 'Internal error' } };
+  }
 }
 
 // --- HTTP Server ---
@@ -668,20 +1416,17 @@ let running = false;
 const DENY_ALL: TokenScope = { token: 'unknown', agents: [], readonly: true };
 
 function scopeFromAuth(authInfo: AuthInfo | undefined): TokenScope {
-  // Set by our own auth gate below; if it is ever missing, fail closed.
   return (authInfo?.extra?.anyagentScope as TokenScope | undefined) ?? DENY_ALL;
 }
 
-/** Whether the MCP HTTP server was started in this process. */
+function modeFromAuth(authInfo: AuthInfo | undefined): McpToolMode {
+  return (authInfo?.extra?.anyagentMode as McpToolMode | undefined) ?? resolveConfiguredToolMode();
+}
+
 export function mcpServerRunning(): boolean {
   return running;
 }
 
-/**
- * Start the MCP HTTP server. `adminToken` (MCP_TOKEN) grants full access;
- * scoped tokens from the `token` CLI command are also accepted. With no admin
- * token, only scoped tokens can authenticate.
- */
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 
 function isOriginAllowed(origin: string | undefined): boolean {
@@ -693,11 +1438,11 @@ function isOriginAllowed(origin: string | undefined): boolean {
   return allowed.includes(origin);
 }
 
-function resolveA2aBaseUrl(req: IncomingMessage, boundPort: number, useTls = false): string {
-  const configured = process.env.A2A_PUBLIC_URL?.trim();
+function resolvePublicBaseUrl(req: IncomingMessage, boundPort: number, useTls = false): string {
+  const configured = (process.env.MCP_PUBLIC_URL ?? process.env.A2A_PUBLIC_URL)?.trim();
   if (configured) return configured.replace(/\/+$/, '');
   const scheme = useTls ? 'https' : 'http';
-  // Never reflect arbitrary attacker Host headers into the Agent Card (SEC-10).
+  // Never reflect arbitrary attacker Host headers into discovery documents (SEC-10).
   const host = req.headers.host?.trim();
   if (host && LOOPBACK_HOST_RE.test(host)) {
     return `${scheme}://${host}`;
@@ -705,10 +1450,23 @@ function resolveA2aBaseUrl(req: IncomingMessage, boundPort: number, useTls = fal
   return `${scheme}://127.0.0.1:${boundPort}`;
 }
 
+function extractRequestMode(req: IncomingMessage, fallbackMode?: McpToolMode): McpToolMode {
+  const headerMode = typeof req.headers['x-anyagent-tool-mode'] === 'string'
+    ? req.headers['x-anyagent-tool-mode']
+    : undefined;
+  let queryMode: string | null = null;
+  if (req.url && req.url.includes('?')) {
+    try {
+      queryMode = new URL(req.url, 'http://localhost').searchParams.get('mode');
+    } catch { /* ignore */ }
+  }
+  return resolveConfiguredToolMode(queryMode ?? headerMode ?? fallbackMode ?? undefined);
+}
+
 export function createMcpServer(
   mcpPort: number,
   adminToken?: string,
-  opts?: { tlsCertFile?: string; tlsKeyFile?: string },
+  opts?: { tlsCertFile?: string; tlsKeyFile?: string; defaultMode?: McpToolMode; defaultWaitMs?: number },
 ): Server {
   const MAX_BODY_SIZE = 1_048_576;
   running = true;
@@ -717,49 +1475,42 @@ export function createMcpServer(
   const tlsKeyFile = opts?.tlsKeyFile ?? process.env.TLS_KEY_FILE;
   const useTls = Boolean(tlsCertFile && tlsKeyFile);
 
-  // One handler for the process. It speaks MCP 2026-07-28 (stateless core,
-  // server/discover, per-request _meta) and, via `legacy: 'stateless'`, keeps
-  // serving 2025-11-25-and-earlier clients that still send `initialize`. The
-  // factory builds a server per request, scoped to the caller's token.
   const mcpHandler = createMcpHandler(
-    (ctx) => buildMcpServer(scopeFromAuth(ctx.authInfo)),
+    (ctx) => buildMcpServer(scopeFromAuth(ctx.authInfo), modeFromAuth(ctx.authInfo), opts?.defaultWaitMs),
     { legacy: 'stateless', maxRequestBodySize: MAX_BODY_SIZE, onerror: (e) => console.error('[mcp]', e.message) },
   );
   const nodeHandler = toNodeHandler(mcpHandler, { maxRequestBodySize: MAX_BODY_SIZE });
 
   const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    // Reject unexpected browser Origins to prevent cross-origin / DNS-rebinding reads (SEC-17).
     if (!isOriginAllowed(req.headers.origin)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Origin not allowed' }));
       return;
     }
 
-    // ---- Unauthenticated liveness / readiness / metrics endpoints ----
-    // Deliberately before the Bearer gate so orchestrators can probe without
-    // needing the MCP token.
     const url = req.url ?? '/';
+    const path = url.split('?')[0];
     const method = req.method ?? 'GET';
+    const baseUrl = resolvePublicBaseUrl(req, actualPort, useTls);
 
-    if (method === 'GET' && (url === '/health' || url.startsWith('/health?'))) {
+    // ---- Unauthenticated health / readiness / metrics / discovery / OAuth ----
+    if (method === 'GET' && path === '/health') {
       const workers = getWorkerList();
       const onlineCount = workers.filter(w => w.online).length;
       setWorkersOnline(onlineCount);
       const info = getBuildInfo();
-      const body = {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
         ok: true,
         version: info.version,
         node: info.node,
         uptime_s: uptimeSeconds(),
         workers: { total: workers.length, online: onlineCount },
-      };
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(body));
+      }));
       return;
     }
 
-    if (method === 'GET' && (url === '/ready' || url.startsWith('/ready?'))) {
-      // Ready = at least one worker online, OR READY_ALLOW_EMPTY=1 for bootstrap.
+    if (method === 'GET' && path === '/ready') {
       const workers = getWorkerList();
       const onlineCount = workers.filter(w => w.online).length;
       const allowEmpty = process.env.READY_ALLOW_EMPTY === '1';
@@ -769,17 +1520,38 @@ export function createMcpServer(
       return;
     }
 
-    // A2A discovery (AR-8, opt-in). Agent Cards are fetched without auth by
-    // design; never reflect unvalidated Host headers and prevent shared caching (SEC-10).
-    const path = url.split('?')[0];
-    if (a2aEnabled() && method === 'GET' && path === AGENT_CARD_PATH) {
-      const base = resolveA2aBaseUrl(req, actualPort, useTls);
+    // SEP-2127 MCP Server Cards & AI Catalog
+    if (method === 'GET' && (path === MCP_SERVER_CARD_WELL_KNOWN_PATH || path === MCP_SERVER_CARD_PATH)) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
-      res.end(JSON.stringify(buildAgentCard(base)));
+      res.end(JSON.stringify(buildMcpServerCard(baseUrl)));
+      return;
+    }
+    if (method === 'GET' && path === AI_CATALOG_PATH) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify(buildAiCatalog(baseUrl)));
       return;
     }
 
-    if (method === 'GET' && url === '/metrics') {
+    // Hub Ed25519 JWKS for A2A Agent Card & webhook JWS verification
+    if (method === 'GET' && path === JWKS_PATH) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify(getHubJwks()));
+      return;
+    }
+
+    // A2A v1.0+ Ed25519 JWS-signed Agent Card (opt-in)
+    if (a2aEnabled() && method === 'GET' && path === AGENT_CARD_PATH) {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify(buildAgentCard(baseUrl)));
+      return;
+    }
+
+    // Self-hosted OAuth 2.1 + PKCE metadata & endpoints
+    if (await handleOAuthRequest(req, res, baseUrl, adminToken)) {
+      return;
+    }
+
+    if (method === 'GET' && path === '/metrics') {
       if (!metricsEnabled()) {
         res.writeHead(404, { 'Content-Type': 'text/plain' });
         res.end('metrics disabled (set ENABLE_METRICS=1)\n');
@@ -792,10 +1564,14 @@ export function createMcpServer(
       return;
     }
 
-    // ---- MCP JSON-RPC endpoint — Bearer required (admin or scoped token) ----
+    // ---- Authenticated MCP & A2A endpoints (Bearer: admin, scoped, or OAuth 2.1) ----
     const scope = resolveBearer(req.headers.authorization, adminToken);
     if (!scope) {
-      res.writeHead(401, { 'Content-Type': 'application/json' });
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (oauthEnabled()) {
+        headers['WWW-Authenticate'] = `Bearer resource_metadata="${baseUrl}${OAUTH_PROTECTED_RESOURCE_PATH}"`;
+      }
+      res.writeHead(401, headers);
       res.end(JSON.stringify({ error: 'Unauthorized' }));
       return;
     }
@@ -838,10 +1614,15 @@ export function createMcpServer(
       }
     }
 
+    // ---- A2A v1.0+ JSON-RPC + SSE Streaming ----
     if (a2aEnabled() && path === A2A_RPC_PATH) {
       if (method !== 'POST') {
         res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Method not allowed' }));
+        return;
+      }
+      if (isA2aStreamingRequest(parsed)) {
+        await handleA2aStreamRpc(scope, parsed, req, res);
         return;
       }
       const reply = await handleA2aRpc(scope, parsed);
@@ -850,31 +1631,74 @@ export function createMcpServer(
       return;
     }
 
-    // Hand the resolved scope to the per-request server factory via AuthInfo.
+    const reqMode = extractRequestMode(req, opts?.defaultMode);
+
+    // ---- Fast-path cached `tools/list` & native MCP Tasks (`tasks/*`) ----
+    if (method === 'POST' && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const rpc = parsed as { jsonrpc?: unknown; id?: string | number | null; method?: unknown; params?: Record<string, unknown> };
+      const protoVer = typeof req.headers['mcp-protocol-version'] === 'string' ? req.headers['mcp-protocol-version'] : undefined;
+
+      if (rpc.jsonrpc === '2.0' && rpc.method === 'tools/list') {
+        const entry = getCachedToolsEntry(scope, reqMode);
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (protoVer) headers['MCP-Protocol-Version'] = protoVer;
+        const prefix = Buffer.from(`{"jsonrpc":"2.0","id":${JSON.stringify(rpc.id ?? null)}`, 'utf-8');
+        const suffix = protoVer && protoVer >= '2026-07-28' ? entry.modernSuffix : entry.legacySuffix;
+        headers['Content-Length'] = String(prefix.length + suffix.length);
+        res.writeHead(200, headers);
+        res.write(prefix);
+        res.end(suffix);
+        return;
+      }
+
+      if (rpc.jsonrpc === '2.0' && typeof rpc.method === 'string' && NATIVE_TASK_METHODS.has(rpc.method)) {
+        const reply = await handleNativeMcpTaskRpc(scope, { id: rpc.id, method: rpc.method, params: rpc.params });
+        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (protoVer) headers['MCP-Protocol-Version'] = protoVer;
+        res.writeHead(200, headers);
+        res.end(JSON.stringify(reply));
+        return;
+      }
+    }
+
     const auth: AuthInfo = {
       token: '', // never forwarded; the scope below is what the factory needs
       clientId: scope.token,
       scopes: scope.readonly ? ['read'] : ['read', 'run'],
-      extra: { anyagentScope: scope },
+      extra: { anyagentScope: scope, anyagentMode: reqMode },
     };
     (req as IncomingMessage & { auth?: AuthInfo }).auth = auth;
-    await nodeHandler(req, res, parsed);
+
+    try {
+      await nodeHandler(req, res, parsed);
+    } catch (err) {
+      console.error('[mcp] Request error:', err);
+      if (!res.headersSent) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Internal server error' }));
+      }
+    }
   };
 
-  const httpServer: Server = useTls
-    ? (createHttpsServer(
-        { cert: readFileSync(tlsCertFile!), key: readFileSync(tlsKeyFile!) },
-        requestHandler,
-      ) as unknown as Server)
+  const server: Server = useTls
+    ? (createHttpsServer({
+        cert: readFileSync(tlsCertFile!),
+        key: readFileSync(tlsKeyFile!),
+      }, requestHandler) as unknown as Server)
     : createServer(requestHandler);
 
-  // Bind loopback by default so local hubs are never accidentally exposed to LAN (SEC-17).
-  // Operators serving remote MCP clients set MCP_HOST=0.0.0.0 (or a Tailscale IP).
-  const bindHost = process.env.MCP_HOST?.trim() || '127.0.0.1';
-  httpServer.listen(mcpPort, bindHost, () => {
-    const addr = httpServer.address();
-    actualPort = typeof addr === 'object' && addr ? addr.port : mcpPort;
-    console.log(`[mcp] MCP server listening on ${useTls ? 'https' : 'http'}://${bindHost}:${actualPort}`);
+  const mcpHost = process.env.MCP_HOST || '127.0.0.1';
+  server.listen(mcpPort, mcpHost, () => {
+    const addr = server.address();
+    if (addr && typeof addr === 'object') actualPort = addr.port;
+    const proto = useTls ? 'https' : 'http';
+    console.log(`[mcp] Server listening on ${proto}://${mcpHost}:${actualPort}/mcp (mode=${resolveConfiguredToolMode()})`);
+    if (a2aEnabled()) {
+      console.log(`[a2a] Enabled at ${proto}://${mcpHost}:${actualPort}${A2A_RPC_PATH} (signed card: ${AGENT_CARD_PATH})`);
+    }
   });
-  return httpServer;
+
+  server.on('close', () => { running = false; });
+
+  return server;
 }

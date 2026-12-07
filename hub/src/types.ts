@@ -75,6 +75,8 @@ export interface SpawnParams {
   context?: string;
   /** Optional structured JSON arguments (used by mcp-proxy / typed tools). */
   toolArgs?: Record<string, unknown>;
+  /** Optional working directory validated fail-closed against worker allowedCwds (Phase 2). */
+  cwd?: string;
   /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
   interactive?: boolean;
 }

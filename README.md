@@ -179,22 +179,28 @@ Full operations guide: [`docs/OPERATIONS.md`](docs/OPERATIONS.md).
 
 ## MCP Tools
 
-The hub speaks **MCP 2026-07-28** (the stateless revision: no `initialize` handshake or session id, `server/discover`) and keeps serving clients on **2025-11-25 and earlier** through a stateless fallback. No configuration needed; each client gets the newest protocol it supports.
+The hub speaks **MCP 2026-07-28** (stateless core, `server/discover`, `resultType`/`cacheScope` hints), **MCP 2025-11-25**, native **MCP Tasks (`io.modelcontextprotocol/tasks`, SEP-2663)** (`tasks/get`, `tasks/list`, `tasks/cancel`, `tasks/result`, `tasks/update`), **SEP-2127 MCP Server Cards** (`/.well-known/mcp/server-card.json`, `/mcp/server-card`, `/.well-known/ai-catalog.json`), **MCP Apps** inline UI cards (`ui://anyagent/task-card`, `ui://anyagent/fleet-overview`), and **OAuth 2.1 + PKCE (`S256`)** alongside scoped Bearer tokens.
 
-Every registered agent becomes an MCP tool. Plus these built-in tools:
+### Token-Lean Exposure Modes (`MCP_TOOL_MODE` or `?mode=`)
+
+- **`smart` (default):** Exposes `anyagent_<name>` when unique across your fleet and `anyagent_<name>_<alias>` only on name collisions — keeping a 2-worker / 6-agent fleet under **1,300 tokens** (down from 6,068).
+- **`compact`:** Constant O(1) footprint (**~540 tokens even at 50+ agents**): exposes `anyagent_list_agents`, `anyagent_run`, `anyagent_route`, `anyagent_task` (plus `anyagent_context` when allowed).
+- **`explicit`:** Legacy full surface listing both short-form and `_<alias>` tools for every agent.
 
 | Tool | Input | Description |
 |------|-------|-------------|
-| `anyagent_route` | `intent`, `timeout_ms?` | Route to best agent by capability. Set `timeout_ms` (max 120s) to block for result. |
-| `anyagent_<name>` | `intent`, `timeout_ms?` | Call a specific agent directly. One tool per registered agent. |
-| `anyagent_list_agents` | — | List all agents with capabilities and online/offline status. |
-| `anyagent_task_status` | `task_id` | Check task progress and result by ID. |
-| `anyagent_task_cancel` | `task_id` | Cancel a queued, pending or running task. A running process is stopped on its worker. |
-| `anyagent_context` | — | Read the operator's persistent context notes. |
+| `anyagent_route` | `intent`, `session_id?`, `cwd?`, `timeout_ms?`, `async?` | 3-stage deterministic hybrid load-aware router (exact mention, capabilities + BM25 + local semantic, free slots & EWMA health tie-breaker). |
+| `anyagent_<name>` / `anyagent_<name>_<alias>` | `intent`, `arguments?`, `session_id?`, `cwd?`, `timeout_ms?`, `async?` | Call a specific agent directly (`cwd` is validated fail-closed against worker `allowedCwds`). |
+| `anyagent_run` *(compact mode)* | `agent` (`name` or `name@node`), `intent`, ... | Run any scoped agent in O(1) compact mode. |
+| `anyagent_list_agents` | — | List all agents with capabilities, online status, and tool names. |
+| `anyagent_task_status` / `anyagent_task_cancel` | `task_id` | Check progress/result or cancel a task (`anyagent_task` in `compact` mode; also native `tasks/get`, `tasks/list`, `tasks/result`, `tasks/cancel`). |
+| `anyagent_context` | — | Read the operator's persistent context notes (admin or `--allow-context` tokens only). |
 
-**Blocking mode:** Set `timeout_ms` to wait for the result inline. Without it, tool calls return a `task_id` for polling via `anyagent_task_status`. If the client sends a `progressToken`, the worker's status and progress updates arrive as MCP progress notifications while it waits.
+**Blocking by default + multi-turn sessions:** Tool calls wait up to `60s` by default (`timeout_ms`, max `600s`; pass `async: true` or `timeout_ms: 0` for immediate async handles). Pass `session_id` (or A2A `contextId`) to isolate multi-turn task history per conversation. If the client sends a `progressToken`, worker status/progress updates stream as MCP `notifications/progress`.
 
-**Structured results:** Every tool declares an `outputSchema` and returns `structuredContent` alongside the text. Task results carry `taskId`, `status`, the same state in MCP Tasks vocabulary (`taskStatus`: `working` / `input_required` / `completed` / `failed` / `cancelled`), `pollIntervalMs` while unfinished, `ttlMs`, and the `agent` and `node` that ran it. Tools are annotated (`readOnlyHint`, `destructiveHint`, `openWorldHint`), so clients can skip confirmation for read-only calls and ask before running an agent.
+**Structured results & MCP Apps:** Every call returns `structuredContent` alongside text (`taskId`, `status`, MCP Tasks `taskStatus`, `pollIntervalMs`, `ttlMs`, `agent`, `node`, `sessionId`, and `routingDecision` on routed calls), plus `_meta.ui.resourceUri` pointers for MCP Apps-capable clients. Tools carry MCP annotations (`readOnlyHint`, `destructiveHint`, `openWorldHint`).
+
+**A2A v1.0+ (opt-in `A2A_ENABLED=1`):** Publishes an **Ed25519 JWS-signed Agent Card** (`/.well-known/agent-card.json`) verifiable against `/.well-known/jwks.json`, supports **`SendStreamingMessage` / `message/stream`** SSE streaming, `SubscribeToTask`, multi-turn `contextId`, and **Ed25519-signed Push Notification Webhooks**.
 
 ---
 
@@ -265,14 +271,19 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `MCP_HOST` | `127.0.0.1` | Bind address for the MCP/A2A HTTP server. Defaults to loopback-only; set `0.0.0.0` for LAN/Tailscale/Docker. |
 | `MCP_PORT` | `3000` | MCP HTTP server port |
 | `MCP_TOKEN` | — | Full-access ("admin") MCP bearer token. The MCP server starts if this is set or any scoped token exists. |
+| `MCP_TOOL_MODE` | `smart` | MCP tool exposure mode: `smart` (collision-only `_<alias>`, <1,500 tokens), `compact` (O(1) 4-5 static tools), or `explicit` (legacy full surface). Can also be overridden per-request via `?mode=` or `X-AnyAgent-Tool-Mode`. |
+| `MCP_DEFAULT_WAIT_MS` | `60000` | Default blocking wait time in ms for MCP agent calls (max `600000`; set `0` for async-by-default). |
+| `MCP_PUBLIC_URL` | `http://127.0.0.1:<MCP_PORT>` | Base URL advertised in SEP-2127 MCP Server Cards, OAuth 2.1 metadata, and A2A Agent Cards. |
+| `OAUTH_ENABLED` | `1` | Self-hosted OAuth 2.1 + PKCE (`S256`) authorization server (`/.well-known/oauth-protected-resource`, `/oauth/*`). Set `=0` to disable. |
+| `ROUTER_LOCAL_SEMANTIC` | `1` | Enable zero-network offline concept + char-trigram similarity boost in the 3-stage hybrid router (`0` to disable). |
 | `SESSION_TIMEOUT_MS` | `1800000` | Inactivity timeout (30 min) |
 | `MAX_QUEUE_DEPTH` | `3` | Max queued tasks per worker |
 | `APPROVAL_TIMEOUT_MINUTES` | `15` | How long `pending_approval` tasks wait before expiring (persisted in SQLite across restarts) |
 | `NOTIFY_MCP_TO_TELEGRAM` | `0` | Set `=1` to mirror passive MCP task completions to Telegram (off by default for privacy) |
 | `AUTO_APPROVE_LOOPBACK` | — | Set `=1` to auto-approve pair requests from `127.0.0.1`/`::1` (ignored when proxy headers are present). Used by `quickstart.sh`. |
-| `A2A_ENABLED` | — | Set `=1` to publish an A2A v1.0 Agent Card at `/.well-known/agent-card.json` and accept A2A JSON-RPC at `/a2a` on `MCP_PORT`. |
-| `A2A_PUBLIC_URL` | `http://127.0.0.1:<MCP_PORT>` | Base URL advertised in the Agent Card (set this behind a reverse proxy or LAN host; non-loopback `Host` headers are not reflected). |
-| `A2A_WAIT_MS` | `60000` | How long `SendMessage` waits for the agent before returning a working task (max 120000). |
+| `A2A_ENABLED` | — | Set `=1` to publish an Ed25519 JWS-signed A2A v1.0+ Agent Card at `/.well-known/agent-card.json` (+ `/.well-known/jwks.json`) and accept A2A JSON-RPC & SSE streaming at `/a2a`. |
+| `A2A_PUBLIC_URL` | `http://127.0.0.1:<MCP_PORT>` | Base URL advertised in the Agent Card (fallback if `MCP_PUBLIC_URL` is unset; non-loopback `Host` headers are never reflected). |
+| `A2A_WAIT_MS` | `60000` | How long `SendMessage` / SSE stream waits for the agent before returning (max `600000`). |
 | `AGENT_REVIEW` | `changes` | Agent definition pinning. `changes`: an agent whose binary, args, description or capabilities change is hidden until you approve it with `review`. `all`: new agents need review too. `off`: accept changes automatically. |
 | `ANYAGENT_ADMIN_SOCK` | `<hub>/run/admin.sock` | Path to the `0600` Unix Admin Socket serving `/v1/*` + SSE `/v1/events` for `anyagent ctl` |
 | `ANYAGENT_HEADLESS` | — | Set `=1` to skip interactive stdin CLI even on a TTY (non-TTY daemons automatically run headless) |

@@ -20,6 +20,7 @@ import {
   getNodeById, getNodeByAlias, nodeDisplayAlias,
   type McpTokenRow,
 } from './db.js';
+import { resolveOAuthAccessToken } from './oauth.js';
 import type { TaskRow } from './types.js';
 
 export interface TokenScope {
@@ -155,9 +156,11 @@ export function resolveBearer(header: string | undefined, adminToken?: string): 
   if (!presented) return null;
   if (adminToken && safeTokenEqual(presented, adminToken)) return ADMIN_SCOPE;
   const row = getMcpTokenByHash(sha256(presented));
-  if (!row) return null;
-  scheduleTokenTouch(row.id);
-  return rowScope(row);
+  if (row) {
+    scheduleTokenTouch(row.id);
+    return rowScope(row);
+  }
+  return resolveOAuthAccessToken(presented);
 }
 
 /** May this scope call agent `name` on node `alias` (verified against bound `nodeId` if pinned)? */

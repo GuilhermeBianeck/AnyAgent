@@ -9,9 +9,9 @@
  */
 
 import { spawn } from 'child_process';
-import { mkdirSync, writeFileSync, chmodSync } from 'fs';
+import { mkdirSync, writeFileSync, chmodSync, existsSync, realpathSync } from 'fs';
 import { homedir } from 'os';
-import { join, resolve } from 'path';
+import { dirname, join, resolve, sep } from 'path';
 import { sanitizeEnv } from '../terminal.js';
 import { wrapWithSandbox } from '../sandbox.js';
 import type { LocalAgentConfig } from '../config.js';
@@ -25,9 +25,73 @@ export interface ExecSpawnOptions {
   taskId?: string;
   executionId?: string;
   context?: string;
+  cwd?: string;
   killGraceMs?: number;
   artifactDir?: string;
   extraDeniedReadPaths?: string[];
+}
+
+function canonicalizePathForBoundary(p: string): string {
+  const abs = resolve(p);
+  if (existsSync(abs)) {
+    try { return realpathSync(abs); } catch { return abs; }
+  }
+  // Walk up to the nearest existing ancestor so symlinked ancestors cannot bypass allowedCwds.
+  const trailing: string[] = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    trailing.unshift(cur.slice(parent.length).replace(/^[/\\]+/, ''));
+    cur = parent;
+  }
+  try {
+    const realBase = realpathSync(cur);
+    return join(realBase, ...trailing);
+  } catch {
+    return abs;
+  }
+}
+
+/**
+ * Validate caller-requested `cwd` fail-closed against the agent's `allowedCwds`
+ * (or its configured default `cwd`). Never permits path traversal or symlink
+ * escapes outside configured directory roots (Phase 2 — P2.1).
+ */
+export function resolveValidatedCwd(
+  agent: Pick<LocalAgentConfig, 'name' | 'cwd' | 'allowedCwds'>,
+  requestedCwd?: string,
+): { cwd: string } | { error: string } {
+  const defaultCwd = resolve(agent.cwd ?? process.env.HOME ?? homedir());
+  if (!requestedCwd) {
+    return { cwd: defaultCwd };
+  }
+  const trimmed = requestedCwd.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { error: `Invalid cwd requested for agent "${agent.name}"` };
+  }
+  const rawAllowed = agent.allowedCwds && agent.allowedCwds.length > 0
+    ? agent.allowedCwds
+    : agent.cwd
+      ? [agent.cwd]
+      : [];
+  if (rawAllowed.length === 0) {
+    return { error: `Requested cwd "${trimmed}" denied: agent "${agent.name}" has no allowedCwds configured` };
+  }
+
+  const candidate = trimmed.startsWith('/') || /^[A-Za-z]:[\\/]/.test(trimmed)
+    ? trimmed
+    : resolve(defaultCwd, trimmed);
+  const canonTarget = canonicalizePathForBoundary(candidate);
+  const canonRoots = rawAllowed.map(canonicalizePathForBoundary);
+
+  const permitted = canonRoots.some(root =>
+    canonTarget === root || canonTarget.startsWith(root.endsWith(sep) ? root : root + sep),
+  );
+  if (!permitted) {
+    return { error: `Requested cwd "${trimmed}" is outside allowedCwds for agent "${agent.name}"` };
+  }
+  return { cwd: canonTarget };
 }
 
 export function capHeadTail(text: string, maxBytes = MAX_CAPTURED_BYTES, artifactPath?: string): string {
@@ -116,7 +180,11 @@ function signalTree(pid: number | undefined, sig: NodeJS.Signals): void {
 
 export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): DriverHandle {
   const { agent, taskId, executionId, context } = opts;
-  const cwd = resolve(agent.cwd ?? process.env.HOME ?? homedir());
+  const validated = resolveValidatedCwd(agent, opts.cwd);
+  if ('error' in validated) {
+    throw new Error(validated.error);
+  }
+  const cwd = validated.cwd;
   const wrapped = wrapWithSandbox({
     binary: agent.binary,
     args: [...agent.args],

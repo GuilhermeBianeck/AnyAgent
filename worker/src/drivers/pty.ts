@@ -7,6 +7,7 @@
  */
 
 import { spawnTerminal } from '../terminal.js';
+import { resolveValidatedCwd } from './exec.js';
 import type { LocalAgentConfig } from '../config.js';
 import type { DriverCallbacks, DriverHandle } from './types.js';
 
@@ -15,12 +16,17 @@ export interface PtySpawnOptions {
   taskId?: string;
   executionId?: string;
   context?: string;
+  cwd?: string;
   interactive?: boolean;
   killGraceMs?: number;
 }
 
 export function spawnPtyDriver(opts: PtySpawnOptions, cb: DriverCallbacks): DriverHandle {
   const { agent, taskId, executionId, context, interactive } = opts;
+  const validated = resolveValidatedCwd(agent, opts.cwd);
+  if ('error' in validated) {
+    throw new Error(validated.error);
+  }
   const session = spawnTerminal(
     agent.binary,
     [...agent.args],
@@ -33,7 +39,7 @@ export function spawnPtyDriver(opts: PtySpawnOptions, cb: DriverCallbacks): Driv
     },
     {
       envAllowlist: agent.envAllowlist,
-      cwd: agent.cwd,
+      cwd: validated.cwd,
       killGraceMs: opts.killGraceMs,
     },
   );

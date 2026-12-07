@@ -38,20 +38,11 @@ import { buildSpawnContext } from './context.js';
 import { waitForTaskTerminalEvent, eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
 import { evaluateApprovalPolicy } from './policy.js';
+import { routeIntent, type RoutingDecision } from './router.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
 const MAX_QUEUE_DEPTH = parseInt(process.env.MAX_QUEUE_DEPTH ?? '3', 10);
 const APPROVAL_TIMEOUT_MS = (parseInt(process.env.APPROVAL_TIMEOUT_MINUTES ?? '15', 10) || 15) * 60 * 1000;
-
-const ROUTING_STOPWORDS = new Set([
-  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'your', 'our', 'can',
-  'you', 'please', 'help', 'use', 'want', 'need', 'just', 'make', 'all', 'are', 'was',
-  'were', 'will', 'would', 'could', 'should', 'have', 'has', 'had', 'not', 'but', 'out',
-]);
-
-function tokenize(text: string): string[] {
-  return text.toLowerCase().split(/[^a-z0-9_-]+/).filter(w => w.length >= 2 && !ROUTING_STOPWORDS.has(w));
-}
 
 // --- Result types (UI-agnostic, frontends render these) ---
 
@@ -74,6 +65,7 @@ export interface RoutingResult {
   agent?: AgentRow;
   agents?: AgentRow[];
   method: RoutingMethod;
+  decision?: RoutingDecision;
 }
 
 export interface QueueProcessResult {
@@ -93,49 +85,13 @@ export function createTaskId(): string {
 // --- Agent routing (shared by bot.ts, cli.ts, mcp.ts) ---
 
 /**
- * Pick an agent by capability keywords. `allow` restricts the candidate set
- * (e.g. to the agents a scoped MCP token may call).
+ * Pick an agent using the 3-stage deterministic hybrid load-aware router
+ * (hard eligibility -> exact mention/capabilities/BM25/local semantic ->
+ * free scheduler slots & EWMA health tie-breaker). `allow` restricts the
+ * candidate set (e.g. to the agents a scoped MCP token may call).
  */
 export function findAgentByCapability(intent: string, allow?: (agent: AgentRow) => boolean): RoutingResult {
-  const agents = getAllAgents().filter(a => !allow || allow(a));
-  const onlineAgents = agents.filter(a => isNodeOnline(a.node_id));
-  if (onlineAgents.length === 0) return { type: 'none', method: 'matched' };
-  if (onlineAgents.length === 1) return { type: 'single', agent: onlineAgents[0], method: 'single' };
-
-  const intentTokens = tokenize(intent);
-  const scored: Array<{ agent: AgentRow; score: number }> = [];
-
-  for (const agent of onlineAgents) {
-    const capabilities: string[] = JSON.parse(agent.capabilities || '[]');
-    const descTokens = new Set(tokenize(agent.description || ''));
-    const nameLower = agent.name.toLowerCase();
-    let score = 0;
-
-    for (const word of intentTokens) {
-      if (word === nameLower) score += 5;
-      for (const cap of capabilities) {
-        const capLower = cap.toLowerCase();
-        // Exact token match or meaningful prefix (>=4 chars) — eliminates false
-        // substring hits like "for" matching "refactoring" (UX-11).
-        if (word === capLower) {
-          score += 3;
-        } else if (word.length >= 4 && capLower.length >= 4 && (capLower.startsWith(word) || word.startsWith(capLower))) {
-          score += 2;
-        }
-      }
-      if (word.length >= 4 && descTokens.has(word)) {
-        score += 1;
-      }
-    }
-    scored.push({ agent, score });
-  }
-
-  scored.sort((a, b) => b.score - a.score);
-  if (scored[0].score > 0 && (scored.length === 1 || scored[0].score > scored[1].score)) {
-    return { type: 'matched', agent: scored[0].agent, method: 'matched' };
-  }
-
-  return { type: 'ambiguous', agents: onlineAgents, method: 'user_selected' };
+  return routeIntent(intent, allow);
 }
 
 /**
@@ -179,7 +135,9 @@ export interface StartTaskOptions {
   interactive?: boolean;
   source?: TaskSource;
   principalId?: string;
+  conversationSessionId?: string | null;
   toolArgs?: Record<string, unknown>;
+  cwd?: string;
 }
 
 export function startAgentForTask(
@@ -290,16 +248,20 @@ export function startAgentForTask(
   // Spawn with unique executionId correlation
   const agentArgs: string[] = JSON.parse(agent.args_json);
   const isContextAware = agent.context_aware !== 0;
+  const sessionId = opts?.conversationSessionId !== undefined
+    ? opts.conversationSessionId
+    : (currentTask?.conversation_session_id ?? null);
   const spawnContext = opts?.interactive
     ? undefined
     : isContextAware
-      ? buildSpawnContext(chatId, intent, { tokenLabel, allowContext: opts?.allowContext })
+      ? buildSpawnContext(chatId, intent, { tokenLabel, allowContext: opts?.allowContext, conversationSessionId: sessionId })
       : intent;
   const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
     agentName: agent.name,
     interactive: opts?.interactive,
     executionId: lease.executionId,
     toolArgs: opts?.toolArgs,
+    cwd: opts?.cwd,
   });
   if (!ok) {
     scheduler.releaseByExecutionId(lease.executionId);
@@ -372,7 +334,11 @@ export function processNextQueued(nodeId: string): QueueProcessResult {
     const isContextAware = agent.context_aware !== 0;
     const allowContext = !next.token_label || next.token_label === 'admin';
     const spawnIntent = isContextAware
-      ? buildSpawnContext(next.chat_id, next.intent, { tokenLabel: next.token_label, allowContext })
+      ? buildSpawnContext(next.chat_id, next.intent, {
+          tokenLabel: next.token_label,
+          allowContext,
+          conversationSessionId: next.conversation_session_id,
+        })
       : next.intent;
     const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, next.task_id, spawnIntent, {
       agentName: agent.name,

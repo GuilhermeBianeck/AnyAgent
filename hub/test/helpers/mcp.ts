@@ -2,7 +2,7 @@ import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import { createMcpServer } from '../../src/mcp.js';
+import { createMcpServer, type McpToolMode } from '../../src/mcp.js';
 
 export interface McpHarness {
   url: URL;
@@ -11,9 +11,22 @@ export interface McpHarness {
   close(): Promise<void>;
 }
 
-/** Start the hub's MCP HTTP server on an ephemeral port. */
-export async function startMcp(adminToken = 'test-admin-token'): Promise<McpHarness> {
-  const server = createMcpServer(0, adminToken);
+/**
+ * Start the hub's MCP HTTP server on an ephemeral port.
+ * Defaults to legacy explicit/async options for pre-Phase-2 tests unless
+ * overridden (Phase 2 tests pass `{ useProductionDefaults: true }`).
+ */
+export async function startMcp(
+  adminToken = 'test-admin-token',
+  opts?: { mode?: McpToolMode; defaultWaitMs?: number; useProductionDefaults?: boolean },
+): Promise<McpHarness> {
+  const server = createMcpServer(
+    0,
+    adminToken,
+    opts?.useProductionDefaults
+      ? undefined
+      : { defaultMode: opts?.mode ?? 'explicit', defaultWaitMs: opts?.defaultWaitMs ?? 0 },
+  );
   if (!server.listening) await new Promise<void>(r => server.once('listening', () => r()));
   const { port } = server.address() as AddressInfo;
   const url = new URL(`http://127.0.0.1:${port}/mcp`);

@@ -107,6 +107,7 @@ export interface SpawnParams {
   executionId?: string; // v3: unique execution lease ID
   context?: string; // v2/v3: injected context from prior tasks
   toolArgs?: Record<string, unknown>; // v3: structured JSON args for mcp-proxy tools
+  cwd?: string; // v3/Phase 2: optional caller working directory (validated against worker allowedCwds)
   interactive?: boolean; // true for TTY-attached sessions (do not send EOF)
 }
 

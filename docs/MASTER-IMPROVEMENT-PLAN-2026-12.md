@@ -228,15 +228,15 @@ Replace `WORKER_AGENTS` JSON-in-`.env` with validated declarative **`anyagent.ya
 
 ---
 
-### Phase 2: Protocol Dominance & Agent-First Ergonomics *(Target: Before March 30, 2027)*
+### Phase 2: Protocol Dominance & Agent-First Ergonomics *(Completed 2026-12-07)*
 *Makes AnyAgent the most spec-current, token-lean bridge in the ecosystem.*
 
-- **P2.1 Native MCP 2.0 Tasks & Token-Lean Modes:** Finish AR-7 native `io.modelcontextprotocol/tasks` (`tasks/get`, `tasks/update`, `tasks/cancel`); ship `compact` (4 static tools, O(1) tokens), `smart` (collision-only `_<alias>` + shared `$defs`), and `explicit` modes; cache `McpServer` tables by `(fleetRev, scopeHash)`; default blocking (`60s`, max `600s`, opt-in `async: true`); add `session_id` + scoped `cwd` + artifacts; replace substring router with 3-stage **Deterministic Hybrid Load-Aware + Optional Local Semantic Router**.
-- **P2.2 Discovery, MCP Apps, A2A v1.0+ & OAuth 2.1:** Ship AR-9 **MCP Server Cards (SEP-2127)**, **MCP Apps** inline interactive cards, **Ed25519 JWS-signed A2A v1.0 Agent Cards + `message/stream` SSE + signed push webhooks**, and first-class **OAuth 2.1 + PKCE**.
-- **Benchmark Targets:**
-  - `tools/list` payload (2 workers / 6 agents): **<1,500 tokens** in `smart` mode (down from 6,068 — **75%+ reduction**) and **<1,200 tokens constant** in `compact` mode at 50+ agents (**>90% reduction**).
-  - Hub RSS delta over 500× `tools/list`: **<+20 MB** (down from +146 MB).
-  - 100% conformance pass against `@modelcontextprotocol/client` v2, MCP Tasks, and `@a2a-js/sdk` v1.0 streaming.
+- **P2.1 Native MCP 2.0 Tasks & Token-Lean Modes:** Finished AR-7 native `io.modelcontextprotocol/tasks` (`tasks/get`, `tasks/list`, `tasks/update`, `tasks/cancel`, `tasks/result`); shipped `compact` (O(1) static tools), `smart` (default, collision-only `_<alias>`), and `explicit` modes; cached pre-encoded `tools/list` buffers by `(fleetRev, mode, scope)`; enabled default blocking (`60s`, max `600s`, opt-in `async: true`); added `session_id` isolation + fail-closed worker `allowedCwds` scoped `cwd`; replaced substring router with 3-stage **Deterministic Hybrid Load-Aware + Optional Local Semantic Router** (`hub/src/router.ts`).
+- **P2.2 Discovery, MCP Apps, A2A v1.0+ & OAuth 2.1:** Shipped AR-9 **MCP Server Cards (SEP-2127)** (`/.well-known/mcp/server-card.json`, `/mcp/server-card`, `/.well-known/ai-catalog.json`), **MCP Apps** inline interactive HTML cards (`ui://anyagent/task-card`, `ui://anyagent/fleet-overview`), **Ed25519 JWS-signed A2A v1.0+ Agent Cards + `/.well-known/jwks.json` + `SendStreamingMessage` SSE + `SubscribeToTask` + Ed25519-signed push webhooks**, and zero-dependency self-hosted **OAuth 2.1 + PKCE (`S256`)** (`hub/src/oauth.ts`).
+- **Verified Benchmark Results:**
+  - `tools/list` payload (2 workers / 6 agents): **`1,294` tokens** in `smart` mode (down from 6,068 — **78.7% reduction**, target `<1,500`) and **`538` tokens constant** in `compact` mode at 56 agents (**91.1% reduction**, target `<1,200`).
+  - Compiled Hub RSS delta over 500× `tools/list`: **`+5.20 MB` cold / `+0.25 MB` steady-state** (down from `+146 MB` — **96.4%–99.8% reduction**, target `<+20 MB`).
+  - **100% conformance pass** against `@modelcontextprotocol/client` v2 (`2026-07-28`), MCP Tasks (`SEP-2663`), SEP-2127 Server Cards, MCP Apps, OAuth 2.1 + PKCE, and `@a2a-js/sdk` v1.0 JWS signature verification & `SendStreamingMessage` SSE streaming.
 
 ---
 

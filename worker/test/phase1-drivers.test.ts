@@ -11,14 +11,14 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { generateKeyPairSync } from 'node:crypto';
-import { mkdtempSync, writeFileSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, symlinkSync, writeFileSync, readFileSync, rmSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { WebSocketServer } from 'ws';
 
 import { parseWorkerYaml, parseJoinUri, writeJoinEnv, type LocalAgentConfig } from '../src/config.js';
-import { spawnExecDriver, parseJsonStreamLine, MAX_CAPTURED_BYTES } from '../src/drivers/exec.js';
+import { spawnExecDriver, parseJsonStreamLine, resolveValidatedCwd, MAX_CAPTURED_BYTES } from '../src/drivers/exec.js';
 import { spawnHttpDriver, resolveLocalHttpHeaders } from '../src/drivers/http.js';
 import { McpProxyClient, buildMcpToolArguments } from '../src/drivers/mcp-proxy.js';
 import { buildBwrapArgs, buildMacosSeatbeltProfile, detectSandboxBackend } from '../src/sandbox.js';
@@ -408,5 +408,40 @@ agents:
     if (prevNodeId === undefined) delete process.env.NODE_ID; else process.env.NODE_ID = prevNodeId;
     if (prevPriv === undefined) delete process.env.PRIVATE_KEY_HEX; else process.env.PRIVATE_KEY_HEX = prevPriv;
     if (prevPair === undefined) delete process.env.PAIR_CODE; else process.env.PAIR_CODE = prevPair;
+  }
+});
+
+test('Phase 2 Scoped cwd: resolveValidatedCwd enforces allowedCwds, blocks ../ traversal and symlink escapes, fails closed', () => {
+  const root = mkdtempSync(join(tmpdir(), 'anyagent-cwd-test-'));
+  const allowedDir = join(root, 'workspace');
+  const subDir = join(allowedDir, 'subrepo');
+  const outsideDir = join(root, 'secret-outside');
+  const escapeLink = join(allowedDir, 'escape-link');
+  mkdirSync(subDir, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  symlinkSync(outsideDir, escapeLink);
+
+  try {
+    const agent = { name: 'codex', cwd: allowedDir, allowedCwds: [allowedDir] };
+
+    // Exact allowed root and nested subdir succeed
+    const okRoot = resolveValidatedCwd(agent, allowedDir);
+    assert.ok('cwd' in okRoot);
+    const okSub = resolveValidatedCwd(agent, subDir);
+    assert.ok('cwd' in okSub);
+
+    // Relative ../ traversal outside allowedDir fails closed
+    const badTrav = resolveValidatedCwd(agent, join(allowedDir, '..', 'secret-outside'));
+    assert.ok('error' in badTrav, '../ traversal outside allowedCwds must be rejected');
+
+    // Symlink inside allowedDir pointing outside allowedDir fails closed
+    const badSymlink = resolveValidatedCwd(agent, escapeLink);
+    assert.ok('error' in badSymlink, 'symlink escaping allowedCwds must be rejected');
+
+    // Agent with NO allowedCwds and NO cwd refuses caller-supplied cwd
+    const noConfig = resolveValidatedCwd({ name: 'bare' }, allowedDir);
+    assert.ok('error' in noConfig, 'agent without allowedCwds/cwd must fail closed on caller cwd');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });

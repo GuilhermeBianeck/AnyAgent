@@ -6,7 +6,7 @@
  * Hub signatures on every subsequent reconnect (true mutual Ed25519 auth).
  */
 
-import { createHash, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign as cryptoSign, verify as cryptoVerify } from 'crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, chmodSync } from 'fs';
 import { dirname, join } from 'path';
 import { dataDir } from './paths.js';
@@ -112,4 +112,87 @@ export function verifyHubSignature(
   } catch {
     return false;
   }
+}
+
+export interface HubPublicJwk {
+  kty: 'OKP';
+  crv: 'Ed25519';
+  x: string;
+  kid: string;
+  use: 'sig';
+  alg: 'EdDSA';
+}
+
+/** Export the Hub's Ed25519 public key as a standard RFC 8037 OKP JWK. */
+export function getHubPublicJwk(): HubPublicJwk {
+  const k = loadOrCreateHubKey();
+  const keyObj = createPublicKey({
+    key: Buffer.from(k.publicKeyHex, 'hex'),
+    format: 'der',
+    type: 'spki',
+  });
+  const jwk = keyObj.export({ format: 'jwk' }) as { x?: string };
+  return {
+    kty: 'OKP',
+    crv: 'Ed25519',
+    x: jwk.x ?? '',
+    kid: k.fingerprint.slice(0, 16),
+    use: 'sig',
+    alg: 'EdDSA',
+  };
+}
+
+export function getHubJwks(): { keys: HubPublicJwk[] } {
+  return { keys: [getHubPublicJwk()] };
+}
+
+/**
+ * Produce an RFC 7515 Flattened JWS detached signature (EdDSA / Ed25519) over
+ * a UTF-8 canonical payload, matching A2A v1.0 AgentCardSignature §8.4.1.
+ */
+export function signJwsDetached(
+  canonicalPayload: string,
+  extraProtected?: Record<string, unknown>,
+): { protected: string; signature: string } {
+  const k = loadOrCreateHubKey();
+  const protectedHeader = {
+    alg: 'EdDSA',
+    kid: k.fingerprint.slice(0, 16),
+    typ: 'JOSE',
+    ...extraProtected,
+  };
+  const protectedB64 = Buffer.from(JSON.stringify(protectedHeader), 'utf-8').toString('base64url');
+  const payloadB64 = Buffer.from(canonicalPayload, 'utf-8').toString('base64url');
+  const signingInput = Buffer.from(`${protectedB64}.${payloadB64}`, 'ascii');
+  const sig = cryptoSign(null, signingInput, {
+    key: Buffer.from(k.privateKeyHex, 'hex'),
+    format: 'der',
+    type: 'pkcs8',
+  });
+  return {
+    protected: protectedB64,
+    signature: sig.toString('base64url'),
+  };
+}
+
+/**
+ * Produce an RFC 7515 Compact JWS (EdDSA) over arbitrary payload bytes (used
+ * for signed A2A push webhook notifications).
+ */
+export function signJwsCompact(payload: string | Buffer): string {
+  const k = loadOrCreateHubKey();
+  const protectedHeader = {
+    alg: 'EdDSA',
+    kid: k.fingerprint.slice(0, 16),
+    typ: 'JOSE',
+  };
+  const protectedB64 = Buffer.from(JSON.stringify(protectedHeader), 'utf-8').toString('base64url');
+  const payloadB64 = (Buffer.isBuffer(payload) ? payload : Buffer.from(payload, 'utf-8')).toString('base64url');
+  const signingInput = Buffer.from(`${protectedB64}.${payloadB64}`, 'ascii');
+  const sig = cryptoSign(null, signingInput, {
+    key: Buffer.from(k.privateKeyHex, 'hex'),
+    format: 'der',
+    type: 'pkcs8',
+  }).toString('base64url');
+  return `${protectedB64}.${payloadB64}.${sig}`;
 }
