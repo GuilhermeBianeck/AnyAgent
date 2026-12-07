@@ -1,0 +1,291 @@
+/**
+ * Declarative `anyagent.yaml` config loader + single-URI Join parser (Phase 1 — P1.2).
+ *
+ * Precedence:
+ *   1. Explicit `--config <path>` or `ANYAGENT_CONFIG`
+ *   2. `./anyagent.yaml` or `./anyagent.yml` in cwd
+ *   3. Legacy `--agents` / `WORKER_AGENTS` JSON in `.env` (backward compatible)
+ *
+ * Always fails closed on malformed YAML or schema errors — never silently
+ * connects with `agents: []` and wipes Hub registrations.
+ */
+
+import { existsSync, readFileSync, writeFileSync, chmodSync } from 'fs';
+import { join, resolve } from 'path';
+import YAML from 'yaml';
+import type { AgentDef, AgentDriver, SandboxLevel } from '@anyagent/sdk';
+
+export interface HttpDriverConfig {
+  url: string;
+  method?: string;
+  format?: 'ollama' | 'openai' | 'comfyui' | 'raw';
+  model?: string;
+  headers?: Record<string, string>;
+  /** Map of HTTP header name -> worker-local env var name (secrets never leave worker). */
+  headersEnv?: Record<string, string>;
+  stream?: boolean;
+}
+
+export interface McpProxyConfig {
+  /** Local stdio MCP server command (mutually exclusive with `url`). */
+  command?: string;
+  args?: string[];
+  cwd?: string;
+  envAllowlist?: string[];
+  /** Local Streamable HTTP MCP server URL (e.g. http://127.0.0.1:8787/mcp). */
+  url?: string;
+  headersEnv?: Record<string, string>;
+  /** Tool name prefix exposed to Hub (defaults to entry `name`). */
+  prefix?: string;
+}
+
+export interface LocalAgentConfig extends AgentDef {
+  driver: AgentDriver;
+  concurrency: number;
+  resourceLock?: string;
+  timeoutMs?: number;
+  sandbox: SandboxLevel;
+  cwd?: string;
+  allowedCwds?: string[];
+  envAllowlist?: string[];
+  parser?: 'auto' | 'claude-stream-json' | 'codex-json' | 'plain';
+  http?: HttpDriverConfig;
+  mcp?: McpProxyConfig;
+  /** Internal mapping populated when a tool is discovered via an mcp-proxy entry. */
+  mcpProxyKey?: string;
+  mcpToolName?: string;
+}
+
+export interface LoadedWorkerSettings {
+  hubUrl?: string;
+  hubFingerprint?: string;
+  wsSecret?: string;
+  requireTls?: boolean;
+  name?: string;
+  description?: string;
+  maxConcurrency: number;
+  agents: LocalAgentConfig[];
+  mcpProxies: Array<{ key: string; config: McpProxyConfig; concurrency: number; timeoutMs?: number; sandbox: SandboxLevel }>;
+  sourcePath?: string;
+}
+
+export interface ParsedJoinUri {
+  url: string;
+  code: string;
+  hubFingerprint: string;
+  wsSecret?: string;
+}
+
+const VALID_DRIVERS = new Set<AgentDriver>(['exec', 'pty', 'http', 'mcp-proxy']);
+const VALID_SANDBOXES = new Set<SandboxLevel>(['none', 'standard', 'strict', 'container']);
+const JOIN_PREFIX = 'anyagent://join/';
+
+export function parseJoinUri(uri: string): ParsedJoinUri {
+  const trimmed = uri.trim();
+  if (!trimmed.startsWith(JOIN_PREFIX)) {
+    throw new Error(`Invalid join URI: must start with "${JOIN_PREFIX}"`);
+  }
+  const token = trimmed.slice(JOIN_PREFIX.length);
+  if (!token) throw new Error('Invalid join URI: missing token payload');
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(Buffer.from(token, 'base64url').toString('utf-8'));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not object');
+    }
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    throw new Error('Invalid join URI: malformed payload encoding');
+  }
+  if (obj.v !== 1 || typeof obj.url !== 'string' || typeof obj.code !== 'string' || typeof obj.fp !== 'string') {
+    throw new Error('Invalid join URI: missing required fields (v, url, code, fp)');
+  }
+  const u = new URL(obj.url);
+  if (u.protocol !== 'ws:' && u.protocol !== 'wss:') {
+    throw new Error(`Invalid join URI: unsupported protocol "${u.protocol}"`);
+  }
+  if (!/^[a-fA-F0-9]{64}$/.test(obj.fp)) {
+    throw new Error('Invalid join URI: malformed Hub fingerprint');
+  }
+  return {
+    url: obj.url,
+    code: obj.code,
+    hubFingerprint: obj.fp.toLowerCase(),
+    ...(typeof obj.s === 'string' && obj.s ? { wsSecret: obj.s } : {}),
+  };
+}
+
+/**
+ * Write single-URI join credentials (`HUB_URL`, `PAIR_CODE`, `HUB_FINGERPRINT`,
+ * optional `WS_SECRET`) to `.env` (mode 0600) cleanly without clobbering other vars.
+ */
+export function writeJoinEnv(parsed: ParsedJoinUri, targetDir = process.cwd()): string {
+  const envPath = join(targetDir, '.env');
+  let content = existsSync(envPath) ? readFileSync(envPath, 'utf-8') : '';
+  const upsert = (key: string, val: string): void => {
+    const re = new RegExp(`^${key}=.*$`, 'm');
+    content = re.test(content) ? content.replace(re, `${key}=${val}`) : `${content.replace(/\n*$/, '')}\n${key}=${val}`;
+  };
+  upsert('HUB_URL', parsed.url);
+  upsert('PAIR_CODE', parsed.code);
+  upsert('HUB_FINGERPRINT', parsed.hubFingerprint);
+  if (parsed.wsSecret) upsert('WS_SECRET', parsed.wsSecret);
+  // Remove stale NODE_ID/PRIVATE_KEY_HEX when explicitly joining a new hub
+  content = content.replace(/^NODE_ID=.*\n?/gm, '').replace(/^PRIVATE_KEY_HEX=.*\n?/gm, '');
+  writeFileSync(envPath, content.replace(/^\n+/, '') + '\n', { mode: 0o600 });
+  try { chmodSync(envPath, 0o600); } catch { /* ignore on non-POSIX */ }
+  return envPath;
+}
+
+function asStringArray(val: unknown, field: string, ctx: string): string[] {
+  if (val === undefined) return [];
+  if (!Array.isArray(val) || !val.every(x => typeof x === 'string')) {
+    throw new Error(`Invalid agent "${ctx}": "${field}" must be an array of strings`);
+  }
+  return val as string[];
+}
+
+export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: AgentDriver = 'exec'): LocalAgentConfig {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`Invalid agent entry at index ${idx}: expected an object`);
+  }
+  const a = entry as Record<string, unknown>;
+  if (typeof a.name !== 'string' || !a.name.trim()) {
+    throw new Error(`Invalid agent entry at index ${idx}: missing non-empty "name"`);
+  }
+  const name = a.name.trim();
+  const driverRaw = a.driver === undefined ? defaultDriver : a.driver;
+  if (typeof driverRaw !== 'string' || !VALID_DRIVERS.has(driverRaw as AgentDriver)) {
+    throw new Error(`Invalid agent "${name}": unsupported driver "${String(driverRaw)}" (use exec | pty | http | mcp-proxy)`);
+  }
+  const driver = driverRaw as AgentDriver;
+
+  const sandboxRaw = a.sandbox === undefined ? 'standard' : a.sandbox;
+  if (typeof sandboxRaw !== 'string' || !VALID_SANDBOXES.has(sandboxRaw as SandboxLevel)) {
+    throw new Error(`Invalid agent "${name}": invalid sandbox "${String(sandboxRaw)}"`);
+  }
+  const sandbox = sandboxRaw as SandboxLevel;
+
+  let binary = typeof a.binary === 'string' ? a.binary.trim() : '';
+  if (driver === 'exec' || driver === 'pty') {
+    if (!binary) throw new Error(`Invalid agent "${name}": missing non-empty "binary"`);
+  } else if (driver === 'http') {
+    if (!a.http || typeof a.http !== 'object' || typeof (a.http as Record<string, unknown>).url !== 'string') {
+      throw new Error(`Invalid http agent "${name}": missing "http.url"`);
+    }
+    binary = binary || 'http';
+  } else if (driver === 'mcp-proxy') {
+    const mcp = a.mcp as Record<string, unknown> | undefined;
+    if (!mcp || typeof mcp !== 'object' || (!mcp.command && !mcp.url)) {
+      throw new Error(`Invalid mcp-proxy agent "${name}": requires "mcp.command" or "mcp.url"`);
+    }
+    binary = binary || 'mcp-proxy';
+  }
+
+  const concurrency = a.concurrency === undefined ? 1 : Number(a.concurrency);
+  if (!Number.isFinite(concurrency) || concurrency < 1) {
+    throw new Error(`Invalid agent "${name}": "concurrency" must be >= 1`);
+  }
+
+  const timeoutMs = a.timeoutMs === undefined ? undefined : Number(a.timeoutMs);
+  if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 100)) {
+    throw new Error(`Invalid agent "${name}": "timeoutMs" must be >= 100`);
+  }
+
+  return {
+    name,
+    driver,
+    binary,
+    args: asStringArray(a.args, 'args', name),
+    description: typeof a.description === 'string' ? a.description : '',
+    capabilities: asStringArray(a.capabilities, 'capabilities', name),
+    contextAware: typeof a.contextAware === 'boolean' ? a.contextAware : undefined,
+    concurrency: Math.min(32, Math.floor(concurrency)),
+    resourceLock: typeof a.resourceLock === 'string' && a.resourceLock.trim() ? a.resourceLock.trim() : undefined,
+    timeoutMs,
+    sandbox,
+    cwd: typeof a.cwd === 'string' && a.cwd.trim() ? a.cwd.trim() : undefined,
+    allowedCwds: a.allowedCwds !== undefined ? asStringArray(a.allowedCwds, 'allowedCwds', name) : undefined,
+    envAllowlist: a.envAllowlist !== undefined ? asStringArray(a.envAllowlist, 'envAllowlist', name) : undefined,
+    parser: typeof a.parser === 'string' ? (a.parser as LocalAgentConfig['parser']) : 'auto',
+    http: driver === 'http' ? (a.http as HttpDriverConfig) : undefined,
+    mcp: driver === 'mcp-proxy' ? (a.mcp as McpProxyConfig) : undefined,
+    inputSchema: a.inputSchema && typeof a.inputSchema === 'object' ? (a.inputSchema as Record<string, unknown>) : undefined,
+  };
+}
+
+export function parseWorkerYaml(yamlText: string): LoadedWorkerSettings {
+  let raw: unknown;
+  try {
+    raw = YAML.parse(yamlText);
+  } catch (err) {
+    throw new Error(`Failed to parse anyagent.yaml: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Invalid anyagent.yaml: root must be a YAML mapping/object');
+  }
+  const doc = raw as Record<string, unknown>;
+  const hub = (doc.hub && typeof doc.hub === 'object' ? doc.hub : {}) as Record<string, unknown>;
+  const worker = (doc.worker && typeof doc.worker === 'object' ? doc.worker : {}) as Record<string, unknown>;
+
+  const maxConcRaw = worker.maxConcurrency ?? doc.maxConcurrency ?? 4;
+  const maxConcurrency = Number(maxConcRaw);
+  if (!Number.isFinite(maxConcurrency) || maxConcurrency < 1) {
+    throw new Error('Invalid anyagent.yaml: worker.maxConcurrency must be >= 1');
+  }
+
+  const rawAgents = doc.agents ?? [];
+  if (!Array.isArray(rawAgents)) {
+    throw new Error('Invalid anyagent.yaml: "agents" must be a YAML sequence/array');
+  }
+
+  const agents: LocalAgentConfig[] = [];
+  const mcpProxies: LoadedWorkerSettings['mcpProxies'] = [];
+
+  for (let i = 0; i < rawAgents.length; i++) {
+    const normalized = normalizeAgentEntry(rawAgents[i], i, 'exec');
+    if (normalized.driver === 'mcp-proxy' && normalized.mcp) {
+      mcpProxies.push({
+        key: normalized.name,
+        config: { ...normalized.mcp, prefix: normalized.mcp.prefix ?? normalized.name },
+        concurrency: normalized.concurrency,
+        timeoutMs: normalized.timeoutMs,
+        sandbox: normalized.sandbox,
+      });
+    } else {
+      agents.push(normalized);
+    }
+  }
+
+  return {
+    hubUrl: typeof hub.url === 'string' ? hub.url.trim() : undefined,
+    hubFingerprint: typeof hub.fingerprint === 'string' ? hub.fingerprint.trim() : undefined,
+    wsSecret: typeof hub.secret === 'string' ? hub.secret.trim() : undefined,
+    requireTls: typeof hub.requireTls === 'boolean' ? hub.requireTls : undefined,
+    name: typeof worker.name === 'string' ? worker.name.trim() : undefined,
+    description: typeof worker.description === 'string' ? worker.description.trim() : undefined,
+    maxConcurrency: Math.min(64, Math.floor(maxConcurrency)),
+    agents,
+    mcpProxies,
+  };
+}
+
+export function loadWorkerYamlIfPresent(explicitPath?: string, cwd = process.cwd()): LoadedWorkerSettings | null {
+  const candidates = explicitPath
+    ? [resolve(explicitPath)]
+    : process.env.ANYAGENT_CONFIG?.trim()
+      ? [resolve(process.env.ANYAGENT_CONFIG.trim())]
+      : [join(cwd, 'anyagent.yaml'), join(cwd, 'anyagent.yml')];
+
+  for (const p of candidates) {
+    if (existsSync(p)) {
+      const settings = parseWorkerYaml(readFileSync(p, 'utf-8'));
+      settings.sourcePath = p;
+      return settings;
+    }
+  }
+  if (explicitPath) {
+    throw new Error(`Worker config file not found: ${resolve(explicitPath)}`);
+  }
+  return null;
+}

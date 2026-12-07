@@ -6,7 +6,7 @@
 | **Empirical Basis** | [`PRODUCT-INVESTIGATION-2026-12.md`](PRODUCT-INVESTIGATION-2026-12.md) (Codebase `main` @ `683a167`) |
 | **Non-Negotiable Pillars** | **Self-hosted** · **Privacy-first** · **Model-agnostic** |
 | **Owner Decision (2026-12-07)** | **APPROVED: Cut-Line 2 (Phases 0–4)** · Override PRD-v3 `NG-01` & HTTPS-only LAN lockout · **`mcp-proxy`** confirmed as Worker Driver #4 |
-| **Execution Status** | **Phase 0: COMPLETE & VERIFIED** (`103/103` tests passing across `hub`, `worker`, `sdk`, `cli`; `0` prod audit vulns) · Ready for **Phase 1** |
+| **Execution Status** | **Phase 0: COMPLETE** · **Phase 1: COMPLETE & VERIFIED** (`116/116` tests passing across `hub`, `worker`, `sdk`, `cli`; EventBus `<30 ms` p50 verified; `0` prod audit vulns) · Ready for **Phase 2** |
 
 ---
 

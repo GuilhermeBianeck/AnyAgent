@@ -13,26 +13,40 @@ export interface JsonRpcResponse {
   id?: string | number;
 }
 
+// Worker agent driver & sandbox types (Phase 1)
+export type AgentDriver = 'exec' | 'pty' | 'http' | 'mcp-proxy';
+export type SandboxLevel = 'none' | 'standard' | 'strict' | 'container';
+export type PolicyAction = 'allow' | 'require_approval' | 'deny';
+
 // Control message param types
 export interface PairParams {
   code: string;
   publicKey: string; // hex-encoded Ed25519 public key (SPKI DER)
   name?: string;
   description?: string;
+  /** Optional worker nonce signed by the Hub's Ed25519 key for mutual auth. */
+  clientNonce?: string;
 }
 
 export interface PairResult {
   nodeId: string;
   success: boolean;
   error?: string;
+  hubPublicKey?: string;
+  hubFingerprint?: string;
+  hubSignature?: string;
 }
 
 export interface AuthRequestParams {
   nodeId: string;
+  clientNonce?: string;
 }
 
 export interface AuthChallengeParams {
   challenge: string; // hex-encoded random bytes
+  hubPublicKey?: string;
+  hubFingerprint?: string;
+  hubSignature?: string;
 }
 
 export interface AuthResponseParams {
@@ -41,6 +55,8 @@ export interface AuthResponseParams {
   signature: string; // hex-encoded signature
   /** Task IDs still running on this worker at reconnect time (empty if fresh/restarted). */
   activeTaskIds?: string[];
+  /** Execution UUIDs still running on this worker at reconnect time (Phase 1 multi-slot). */
+  activeExecutions?: string[];
 }
 
 export interface AuthResult {
@@ -51,10 +67,14 @@ export interface AuthResult {
 export interface SpawnParams {
   binary: string;
   args?: string[];
-  /** Declared agent name so workers resolve (binary, args) locally rather than trusting hub-supplied args. */
+  /** Declared agent name so workers resolve (binary, args, driver) locally. */
   agentName?: string;
   taskId?: string;
+  /** Unique execution lease ID correlated across spawn/chunk/output/exit/kill (Phase 1). */
+  executionId?: string;
   context?: string;
+  /** Optional structured JSON arguments (used by mcp-proxy / typed tools). */
+  toolArgs?: Record<string, unknown>;
   /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
   interactive?: boolean;
 }
@@ -63,21 +83,33 @@ export interface SpawnResult {
   success: boolean;
   pid?: number;
   error?: string;
+  taskId?: string;
+  executionId?: string;
 }
 
 export interface ResizeParams {
   cols: number;
   rows: number;
+  executionId?: string;
 }
 
 export interface ExitParams {
   code: number;
   taskId?: string;
+  executionId?: string;
 }
 
-// Structured output (v2, worker → hub)
+export interface ChunkParams {
+  taskId: string;
+  executionId?: string;
+  stream: 'stdout' | 'stderr' | 'tty';
+  text: string;
+}
+
+// Structured output (v2/v3, worker → hub)
 export interface OutputParams {
   taskId: string;
+  executionId?: string;
   type: 'status' | 'progress' | 'result' | 'error';
   payload: Record<string, unknown>;
 }
@@ -91,6 +123,7 @@ export interface NodeRow {
   description: string;
   alias: string; // human-friendly short handle, derived from name on pair/rename (v2.1)
   approved: number; // 0 or 1
+  max_concurrency?: number; // Phase 1 multi-slot host limit (default 1)
   created_at: string;
 }
 
@@ -118,6 +151,23 @@ export interface AgentRow {
   definition_hash: string;
   approved_hash: string;
   approved_json: string; // JSON of the last approved definition, for review diffs
+  // Phase 1 multi-driver & scheduling metadata
+  driver?: AgentDriver;
+  concurrency?: number;
+  resource_lock?: string;
+  sandbox?: SandboxLevel;
+  input_schema_json?: string;
+}
+
+export interface ApprovalPolicyRow {
+  id: number;
+  priority: number;
+  surface: string;
+  agent_pattern: string;
+  principal_pattern: string;
+  action: PolicyAction;
+  description: string;
+  created_at: string;
 }
 
 // Task row (v2)
@@ -128,7 +178,7 @@ export const TERMINAL_TASK_STATUSES: readonly TaskStatus[] = ['complete', 'faile
 export function isTerminalStatus(status: string): boolean {
   return (TERMINAL_TASK_STATUSES as readonly string[]).includes(status);
 }
-export type TaskSource = 'telegram' | 'mcp' | 'cli' | 'a2a';
+export type TaskSource = 'telegram' | 'mcp' | 'cli' | 'a2a' | 'ctl' | 'discord' | 'slack' | 'console';
 export type RoutingMethod = 'default' | 'single' | 'matched' | 'explicit' | 'user_selected';
 
 export interface TaskRow {
@@ -144,6 +194,11 @@ export interface TaskRow {
   error: string | null;
   retry_count: number;
   token_label?: string | null;
+  principal_id?: string | null;
+  surface?: string | null;
+  conversation_session_id?: string | null;
+  execution_id?: string | null;
+  slot_index?: number | null;
   approval_expires_at?: string | null;
   created_at: string;
   updated_at: string;
@@ -163,6 +218,7 @@ export interface PendingPair {
   publicKey: string;
   name?: string;
   description?: string;
+  clientNonce?: string;
 }
 
 // Session persistence
@@ -180,11 +236,12 @@ export interface DefaultAgentRow {
   agent_name: string;
 }
 
-// Worker self-declaration payload (v2: with capabilities + protocolVersion)
+// Worker self-declaration payload (v2/v3: multi-driver + concurrency + capabilities)
 export interface DeclareParams {
   name: string;
   description: string;
-  protocolVersion?: number; // 1 = v1, 2 = v2 (optional for backward compat)
+  protocolVersion?: number; // 1 = v1 (TTY), 2 = v2 (structured), 3 = v3 (multi-slot + 4-driver)
+  maxConcurrency?: number; // host-level slot limit (default 1)
   agents: Array<{
     name: string;
     binary: string;
@@ -192,5 +249,10 @@ export interface DeclareParams {
     description: string;
     capabilities?: string[]; // v2
     contextAware?: boolean; // v2, default true
+    driver?: AgentDriver; // v3: exec | pty | http | mcp-proxy
+    concurrency?: number; // v3: per-agent concurrent slot limit
+    resourceLock?: string; // v3: optional exclusive lock (e.g. 'gpu0')
+    sandbox?: SandboxLevel; // v3: none | standard | strict | container
+    inputSchema?: Record<string, unknown>; // v3: JSON schema for mcp-proxy tools
   }>;
 }

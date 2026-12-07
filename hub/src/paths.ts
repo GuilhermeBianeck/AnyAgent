@@ -54,3 +54,8 @@ export function hubRoot(): string {
 
 export function dataDir(): string { return join(hubRoot(), 'data'); }
 export function logsDir(): string { return join(hubRoot(), 'logs'); }
+export function runDir(): string { return join(hubRoot(), 'run'); }
+export function adminSocketPath(): string {
+  const override = process.env.ANYAGENT_ADMIN_SOCK?.trim();
+  return override ? resolve(override) : join(runDir(), 'admin.sock');
+}

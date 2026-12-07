@@ -1,24 +1,34 @@
 /**
- * runWorker() — the worker's actual lifecycle, as an importable function.
+ * runWorker() — Universal 4-Driver Worker Lifecycle (Phase 1 — P1.2).
  *
- * Split from index.ts so the unified SEA binary (`anyagent worker`) can call
- * into the same code without triggering top-level side effects at import time.
+ * Configuration precedence:
+ *   CLI args  >  anyagent.yaml (if present)  >  env vars (.env)  >  defaults
  *
- * Configuration precedence is unchanged from the original index.ts:
- *   CLI args  >  env vars  >  defaults
- *
- * Args can come from process.argv (default) or an explicit argv passed in —
- * the latter is useful if a subcommand wants to strip its own flag first.
+ * Drivers:
+ *   - exec (default for anyagent.yaml): child_process.spawn + OS sandbox + JSON-stream progress
+ *   - pty  (default for legacy WORKER_AGENTS JSON so existing raw-TTY flows keep working seamlessly):
+ *          node-pty + resize + interactive sessions
+ *   - http: native streaming Ollama / OpenAI-compat / ComfyUI / REST
+ *   - mcp-proxy: outbound remote stdio / localhost HTTP MCP tool federation
  */
 
 import 'dotenv/config';
 import { createWorker } from '@anyagent/sdk';
-import type { AgentDef, WorkerConfig, SpawnParams } from '@anyagent/sdk';
-import { spawnTerminal, TerminalSession } from './terminal.js';
+import type { WorkerConfig, SpawnParams, AgentDriver } from '@anyagent/sdk';
+import {
+  loadWorkerYamlIfPresent,
+  normalizeAgentEntry,
+  parseJoinUri,
+  writeJoinEnv,
+  type LocalAgentConfig,
+} from './config.js';
+import { spawnExecDriver } from './drivers/exec.js';
+import { spawnPtyDriver } from './drivers/pty.js';
+import { spawnHttpDriver } from './drivers/http.js';
+import { McpProxyClient } from './drivers/mcp-proxy.js';
+import type { DriverCallbacks, DriverHandle } from './drivers/types.js';
 
-export interface LocalAgentConfig extends AgentDef {
-  envAllowlist?: string[];
-}
+export type { LocalAgentConfig };
 
 export interface RunWorkerOptions {
   /** argv slice to parse flags from. Defaults to process.argv. */
@@ -29,7 +39,13 @@ export interface RunWorkerOptions {
   signal?: AbortSignal;
 }
 
-export function parseWorkerAgents(raw: string): LocalAgentConfig[] {
+/**
+ * Parse legacy `WORKER_AGENTS` / `--agents` JSON array (fail-closed, UX-14).
+ * Defaults legacy entries without an explicit `driver` field to `'pty'` so
+ * existing raw-TTY deployments & tests stay 100% backward compatible, while
+ * `anyagent.yaml` entries default to `'exec'`.
+ */
+export function parseWorkerAgents(raw: string, defaultDriver: AgentDriver = 'pty'): LocalAgentConfig[] {
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
@@ -39,36 +55,7 @@ export function parseWorkerAgents(raw: string): LocalAgentConfig[] {
   if (!Array.isArray(parsed)) {
     throw new Error('Invalid WORKER_AGENTS / --agents: expected a JSON array');
   }
-  return parsed.map((entry, idx) => {
-    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
-      throw new Error(`Invalid agent entry at index ${idx}: expected an object`);
-    }
-    const a = entry as Record<string, unknown>;
-    if (typeof a.name !== 'string' || !a.name.trim()) {
-      throw new Error(`Invalid agent entry at index ${idx}: missing non-empty "name"`);
-    }
-    if (typeof a.binary !== 'string' || !a.binary.trim()) {
-      throw new Error(`Invalid agent entry "${a.name}": missing non-empty "binary"`);
-    }
-    if (a.args !== undefined && (!Array.isArray(a.args) || !a.args.every(x => typeof x === 'string'))) {
-      throw new Error(`Invalid agent entry "${a.name}": "args" must be an array of strings`);
-    }
-    if (a.capabilities !== undefined && (!Array.isArray(a.capabilities) || !a.capabilities.every(x => typeof x === 'string'))) {
-      throw new Error(`Invalid agent entry "${a.name}": "capabilities" must be an array of strings`);
-    }
-    if (a.envAllowlist !== undefined && (!Array.isArray(a.envAllowlist) || !a.envAllowlist.every(x => typeof x === 'string'))) {
-      throw new Error(`Invalid agent entry "${a.name}": "envAllowlist" must be an array of strings`);
-    }
-    return {
-      name: a.name.trim(),
-      binary: a.binary.trim(),
-      args: (a.args as string[] | undefined) ?? [],
-      description: typeof a.description === 'string' ? a.description : '',
-      capabilities: (a.capabilities as string[] | undefined) ?? [],
-      contextAware: typeof a.contextAware === 'boolean' ? a.contextAware : undefined,
-      envAllowlist: a.envAllowlist as string[] | undefined,
-    };
-  });
+  return parsed.map((entry, idx) => normalizeAgentEntry(entry, idx, defaultDriver));
 }
 
 function sameStringArray(a: string[], b: string[]): boolean {
@@ -118,7 +105,22 @@ export async function runWorker(opts: RunWorkerOptions = {}): Promise<void> {
   const argv = opts.argv ?? process.argv;
   const allowHelp = opts.allowHelp !== false;
 
-  // --doctor is handled upstream (worker/src/index.ts) or via `anyagent doctor`.
+  // Handle `worker join anyagent://join/<token>` (single-URI onboarding, P1.2)
+  const joinIdx = argv.indexOf('join');
+  if (joinIdx >= 0 && argv[joinIdx + 1]?.startsWith('anyagent://join/')) {
+    const uri = argv[joinIdx + 1];
+    const parsed = parseJoinUri(uri);
+    const envPath = writeJoinEnv(parsed);
+    process.env.HUB_URL = parsed.url;
+    process.env.PAIR_CODE = parsed.code;
+    process.env.HUB_FINGERPRINT = parsed.hubFingerprint;
+    if (parsed.wsSecret) process.env.WS_SECRET = parsed.wsSecret;
+    delete process.env.NODE_ID;
+    delete process.env.PRIVATE_KEY_HEX;
+    console.log(`[worker] Configured join offer from ${parsed.url} (fingerprint ${parsed.hubFingerprint.slice(0, 12)}…) in ${envPath}`);
+    if (argv.includes('--no-start')) return;
+  }
+
   // Help flag
   if (allowHelp && (argv.includes('--help') || argv.includes('-h'))) {
     console.log(`
@@ -126,120 +128,205 @@ AnyAgent Worker — connect this machine to your hub
 
 Usage:
   anyagent worker [options]                 (single-binary form)
+  anyagent worker join anyagent://join/...  (single-URI pairing + start)
   node worker/dist/index.js [options]       (source form)
 
 Options:
+  --config <path>   Path to declarative anyagent.yaml (default: ./anyagent.yaml)
   --hub <url>       Hub WebSocket URL (default: ws://localhost:8080)
-  --pair <code>     Pairing code from /pair command (first-time only)
+  --pair <code>     Pairing code from hub (first-time only)
   --secret <token>  WS_SECRET to match hub (if hub requires it)
   --name <name>     Worker display name
   --desc <text>     Worker description
-  --agents <json>   Agent declarations as JSON array
-  --doctor          Self-check: validate env, agents, hub DNS, and exit
+  --agents <json>   Legacy agent declarations as JSON array
+  --doctor          Self-check: validate config, sandbox, agents, hub DNS, and exit
   -h, --help        Show this help
 
-Environment variables (overridden by CLI args):
-  HUB_URL, PAIR_CODE, WS_SECRET, WORKER_NAME, WORKER_DESCRIPTION, WORKER_AGENTS
-
-Example:
-  anyagent worker --hub ws://192.168.1.5:8080 --pair ABC123 --name my-server \\
-    --agents '[{"name":"claude","binary":"claude","args":[],"capabilities":["coding"]}]'
+Environment variables:
+  ANYAGENT_CONFIG, HUB_URL, HUB_FINGERPRINT, PAIR_CODE, WS_SECRET, REQUIRE_TLS,
+  WORKER_NAME, WORKER_DESCRIPTION, WORKER_AGENTS, WORKER_ENV_ALLOWLIST
 `);
     return;
   }
 
-  const HUB_URL = getArg(argv, '--hub') ?? process.env.HUB_URL ?? 'ws://localhost:8080';
+  const configPathArg = getArg(argv, '--config');
+  const yamlSettings = loadWorkerYamlIfPresent(configPathArg);
+
+  const HUB_URL = getArg(argv, '--hub') ?? process.env.HUB_URL ?? yamlSettings?.hubUrl ?? 'ws://localhost:8080';
   const PAIR_CODE = getArg(argv, '--pair') ?? process.env.PAIR_CODE;
-  const WS_SECRET = getArg(argv, '--secret') ?? process.env.WS_SECRET;
-  const WORKER_NAME = getArg(argv, '--name') ?? process.env.WORKER_NAME ?? '';
-  const WORKER_DESC = getArg(argv, '--desc') ?? process.env.WORKER_DESCRIPTION ?? '';
+  const WS_SECRET = getArg(argv, '--secret') ?? process.env.WS_SECRET ?? yamlSettings?.wsSecret;
+  const WORKER_NAME = getArg(argv, '--name') ?? process.env.WORKER_NAME ?? yamlSettings?.name ?? '';
+  const WORKER_DESC = getArg(argv, '--desc') ?? process.env.WORKER_DESCRIPTION ?? yamlSettings?.description ?? '';
   const WORKER_AGENTS_RAW = getArg(argv, '--agents') ?? process.env.WORKER_AGENTS;
 
   if (PAIR_CODE) process.env.PAIR_CODE = PAIR_CODE;
   if (WS_SECRET) process.env.WS_SECRET = WS_SECRET;
 
   let localAgents: LocalAgentConfig[] = [];
-  if (WORKER_AGENTS_RAW) {
-    // Fail closed on malformed JSON instead of connecting with agents: [] and
-    // wiping registered agents on the hub (UX-14).
-    localAgents = parseWorkerAgents(WORKER_AGENTS_RAW);
+  const mcpProxies = new Map<string, McpProxyClient>();
+
+  if (yamlSettings) {
+    console.log(`[worker] Loaded declarative config: ${yamlSettings.sourcePath}`);
+    localAgents = [...yamlSettings.agents];
+    // Initialize any mcp-proxy entries and discover their local MCP tools
+    for (const proxySpec of yamlSettings.mcpProxies) {
+      const proxy = new McpProxyClient(proxySpec);
+      mcpProxies.set(proxySpec.key, proxy);
+      const discovered = await proxy.discoverAgents();
+      console.log(`[worker] mcp-proxy "${proxySpec.key}" discovered ${discovered.length} tool(s): ${discovered.map(d => d.name).join(', ') || '(none)'}`);
+      localAgents.push(...discovered);
+    }
+  } else if (WORKER_AGENTS_RAW) {
+    // Fail closed on malformed JSON instead of connecting with agents: [] (UX-14).
+    localAgents = parseWorkerAgents(WORKER_AGENTS_RAW, 'pty');
   }
 
-  // Strip worker-local envAllowlist before declaring to the hub.
+  // Strip worker-local fields (envAllowlist, http secrets, mcp command, cwd) before declaring to Hub.
+  const toWireAgents = (list: LocalAgentConfig[]): WorkerConfig['agents'] =>
+    list.map((a) => ({
+      name: a.name,
+      binary: a.binary,
+      args: a.args,
+      description: a.description,
+      capabilities: a.capabilities,
+      contextAware: a.contextAware,
+      driver: a.driver,
+      concurrency: a.concurrency,
+      resourceLock: a.resourceLock,
+      sandbox: a.sandbox,
+      inputSchema: a.inputSchema,
+    }));
+
   const config: WorkerConfig = {
     name: WORKER_NAME,
     description: WORKER_DESC,
-    agents: localAgents.map(({ envAllowlist: _envAllowlist, ...wireAgent }) => wireAgent),
+    maxConcurrency: yamlSettings?.maxConcurrency ?? 1,
+    hubFingerprint: process.env.HUB_FINGERPRINT ?? yamlSettings?.hubFingerprint,
+    requireTls: yamlSettings?.requireTls,
+    agents: toWireAgents(localAgents),
   };
 
-  let activeTerminal: TerminalSession | null = null;
+  // Multi-slot active executions map (key = executionId || taskId || 'default')
+  const activeHandles = new Map<string, DriverHandle>();
 
-  console.log(`[worker] Connecting to hub: ${HUB_URL}`);
-  console.log(`[worker] Declared agents: ${localAgents.map(a => `${a.name}(${a.binary})`).join(', ') || '(none)'}`);
+  console.log(`[worker] Connecting to hub: ${HUB_URL} (maxConcurrency=${config.maxConcurrency})`);
+  console.log(`[worker] Declared agents: ${localAgents.map(a => `${a.name}[${a.driver}]`).join(', ') || '(none)'}`);
 
   const worker = createWorker(HUB_URL, config, {
     onSpawn(params: SpawnParams) {
       const resolved = resolveSpawnSpec(localAgents, params);
       if ('error' in resolved) {
         console.warn(`[worker] ${resolved.error}`);
-        worker.sendSpawnResult(false, undefined, resolved.error);
+        worker.sendSpawnResult(false, undefined, resolved.error, params.taskId, params.executionId);
         return;
       }
 
+      const { agent } = resolved;
       const spawnedTaskId = params.taskId;
-      try {
-        const session = spawnTerminal(
-          resolved.binary,
-          resolved.args,
-          (data: Buffer) => worker.sendRawOutput(data),
-          (code: number) => {
-            if (activeTerminal === session) {
-              activeTerminal = null;
-            }
-            worker.sendExit(code, spawnedTaskId);
-          },
-          { envAllowlist: resolved.agent.envAllowlist },
-        );
-        activeTerminal = session;
-        worker.sendSpawnResult(true, session.pid);
-        if (params.context) {
-          session.write(params.context + '\n');
-          // One-shot MCP/A2A tasks expect stdin EOF (Ctrl+D) so CLIs like
-          // `claude -p` and `codex exec -` start processing. Interactive TTY
-          // sessions (`params.interactive === true`) stay open for follow-up input.
-          if (!params.interactive) {
-            session.write('\x04');
+      const spawnedExecId = params.executionId;
+      const handleKey = spawnedExecId ?? spawnedTaskId ?? 'default';
+
+      let exited = false;
+      const callbacks: DriverCallbacks = {
+        onSpawned(pid) {
+          worker.sendSpawnResult(true, pid, undefined, spawnedTaskId, spawnedExecId);
+        },
+        onChunk(stream, text) {
+          if (spawnedTaskId && agent.driver !== 'pty') {
+            worker.sendChunk(spawnedTaskId, stream, text, spawnedExecId);
           }
+        },
+        onRawOutput(buf) {
+          worker.sendRawOutput(buf);
+        },
+        onStatus(text) {
+          worker.sendStatus(text, spawnedTaskId, spawnedExecId);
+        },
+        onProgress(current, total, label) {
+          worker.sendProgress(current, total, label, spawnedTaskId, spawnedExecId);
+        },
+        onResult(markdown) {
+          worker.sendResult(markdown, spawnedTaskId, spawnedExecId);
+        },
+        onError(message) {
+          worker.sendError(message, spawnedTaskId, spawnedExecId);
+        },
+        onExit(code) {
+          if (exited) return;
+          exited = true;
+          activeHandles.delete(handleKey);
+          worker.sendExit(code, spawnedTaskId, spawnedExecId);
+        },
+      };
+
+      try {
+        let handle: DriverHandle;
+        if (agent.driver === 'exec') {
+          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context }, callbacks);
+        } else if (agent.driver === 'pty') {
+          handle = spawnPtyDriver(
+            { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, interactive: params.interactive },
+            callbacks,
+          );
+        } else if (agent.driver === 'http') {
+          handle = spawnHttpDriver(
+            { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, toolArgs: params.toolArgs },
+            callbacks,
+          );
+        } else if (agent.driver === 'mcp-proxy') {
+          const proxy = agent.mcpProxyKey ? mcpProxies.get(agent.mcpProxyKey) : undefined;
+          if (!proxy) throw new Error(`No mcp-proxy server initialized for "${agent.name}"`);
+          handle = proxy.invokeTool(
+            agent,
+            { taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, toolArgs: params.toolArgs },
+            callbacks,
+          );
+        } else {
+          throw new Error(`Unsupported driver: ${String(agent.driver)}`);
         }
+        activeHandles.set(handleKey, handle);
       } catch (err: unknown) {
-        // Surface the real error so SEA-asset-load / binary-missing failures
-        // don't look like generic "Spawn failed" in the hub. Report once via
-        // spawn_result (hub marks the task failed and drains the queue).
         const msg = err instanceof Error ? err.message : String(err);
         console.error('[worker] spawn error:', msg);
         if (err instanceof Error && err.stack) console.error(err.stack);
-        worker.sendSpawnResult(false, undefined, msg);
+        worker.sendSpawnResult(false, undefined, msg, spawnedTaskId, spawnedExecId);
       }
     },
 
-    onKill() {
-      if (activeTerminal) {
-        activeTerminal.kill();
-        activeTerminal = null;
+    onKill(executionId?: string) {
+      if (executionId) {
+        const h = activeHandles.get(executionId);
+        if (h) {
+          activeHandles.delete(executionId);
+          h.kill();
+        }
+        return;
+      }
+      for (const [k, h] of [...activeHandles]) {
+        activeHandles.delete(k);
+        h.kill();
       }
     },
 
-    onResize(cols: number, rows: number) {
-      activeTerminal?.resize(cols, rows);
+    onResize(cols: number, rows: number, executionId?: string) {
+      if (executionId) {
+        activeHandles.get(executionId)?.resize?.(cols, rows);
+        return;
+      }
+      for (const h of activeHandles.values()) {
+        h.resize?.(cols, rows);
+      }
     },
 
     onInput(data: string) {
-      activeTerminal?.write(data);
+      for (const h of activeHandles.values()) {
+        h.write?.(data);
+      }
     },
   });
 
-  // Resolve cleanly on SIGINT/SIGTERM (or opts.signal) and tear down both
-  // the active child PTY and WebSocket client so the process exits promptly (RT-06).
+  // Resolve cleanly on SIGINT/SIGTERM (or opts.signal) and tear down all active
+  // executions, MCP proxy children, and WebSocket client promptly (RT-06).
   await new Promise<void>((resolvePromise) => {
     let settled = false;
     const shutdown = (): void => {
@@ -248,9 +335,12 @@ Example:
       process.off('SIGINT', shutdown);
       process.off('SIGTERM', shutdown);
       opts.signal?.removeEventListener('abort', shutdown);
-      if (activeTerminal) {
-        activeTerminal.kill();
-        activeTerminal = null;
+      for (const [k, h] of [...activeHandles]) {
+        activeHandles.delete(k);
+        h.kill();
+      }
+      for (const proxy of mcpProxies.values()) {
+        proxy.close();
       }
       worker.close();
       resolvePromise();

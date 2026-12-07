@@ -10,10 +10,14 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync, chmodSync, existsSync } from 'fs';
 import { join } from 'path';
 import { createHash } from 'crypto';
-import type { NodeRow, PairCodeRow, AgentRow, SessionRow, DefaultAgentRow, TaskRow, TaskStatus, TaskSource, RoutingMethod } from './types.js';
+import type {
+  NodeRow, PairCodeRow, AgentRow, SessionRow, DefaultAgentRow, TaskRow, TaskStatus, TaskSource, RoutingMethod,
+  AgentDriver, SandboxLevel, ApprovalPolicyRow, PolicyAction,
+} from './types.js';
 import { TERMINAL_TASK_STATUSES } from './types.js';
 import { incTask } from './metrics.js';
 import { emit as emitEvent } from './events.js';
+import { eventBus } from './event-bus.js';
 import { dataDir as resolveDataDir } from './paths.js';
 
 const resolvedDataDir = resolveDataDir();
@@ -37,7 +41,7 @@ try { if (existsSync(dbPath)) chmodSync(dbPath, 0o600); } catch { /* best effort
 // Centralizing the `as unknown` casts + BigInt→number narrowing here keeps the
 // rest of the file readable.
 interface PreparedStmt {
-  run(...args: unknown[]): { changes: number };
+  run(...args: unknown[]): { changes: number; lastInsertRowid: number };
   get<T>(...args: unknown[]): T | undefined;
   all<T>(...args: unknown[]): T[];
 }
@@ -50,7 +54,7 @@ const db = {
         // node:sqlite accepts null|number|bigint|string|Uint8Array for binds; all
         // our call sites pass those, so the cast is sound.
         const r = stmt.run(...(args as (null | number | bigint | string | Uint8Array)[]));
-        return { changes: Number(r.changes) };
+        return { changes: Number(r.changes), lastInsertRowid: Number(r.lastInsertRowid) };
       },
       get<T>(...args: unknown[]): T | undefined {
         const row = stmt.get(...(args as (null | number | bigint | string | Uint8Array)[]));
@@ -147,6 +151,13 @@ db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_name_node ON agents(name, 
 try { db.exec(`ALTER TABLE agents ADD COLUMN definition_hash TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE agents ADD COLUMN approved_hash TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE agents ADD COLUMN approved_json TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
+// Phase 1 multi-driver, concurrency, resourceLock & sandbox columns
+try { db.exec(`ALTER TABLE agents ADD COLUMN driver TEXT NOT NULL DEFAULT 'exec'`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE agents ADD COLUMN concurrency INTEGER NOT NULL DEFAULT 1`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE agents ADD COLUMN resource_lock TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE agents ADD COLUMN sandbox TEXT NOT NULL DEFAULT 'standard'`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE agents ADD COLUMN input_schema_json TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE nodes ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1`); } catch { /* already exists */ }
 
 // Durable definition pins (SEC-01). Survives agent removal from a `declare`
 // payload so a compromised worker cannot bypass AR-3 in 2 frames by declaring
@@ -209,12 +220,34 @@ db.exec(`
 try { db.exec(`ALTER TABLE tasks ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE tasks ADD COLUMN token_label TEXT`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE tasks ADD COLUMN approval_expires_at TEXT`); } catch { /* already exists */ }
+// Phase 1 principal/surface/execution correlation columns
+try { db.exec(`ALTER TABLE tasks ADD COLUMN principal_id TEXT`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN surface TEXT`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN conversation_session_id TEXT`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN execution_id TEXT`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN slot_index INTEGER`); } catch { /* already exists */ }
 
-// Secondary indexes for hot queries (Phase 0 / storage hardening)
+// Declarative approval policy rules (Phase 1 — P1.1)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS approval_policies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    priority INTEGER NOT NULL DEFAULT 100,
+    surface TEXT NOT NULL DEFAULT '*',
+    agent_pattern TEXT NOT NULL DEFAULT '*',
+    principal_pattern TEXT NOT NULL DEFAULT '*',
+    action TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`);
+
+// Secondary indexes for hot queries (Phase 0 & Phase 1)
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tasks_node_status ON tasks(node_id, status);
   CREATE INDEX IF NOT EXISTS idx_tasks_chat_created ON tasks(chat_id, created_at DESC);
   CREATE INDEX IF NOT EXISTS idx_tasks_token_status ON tasks(token_label, status, updated_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_tasks_principal_created ON tasks(principal_id, created_at DESC);
+  CREATE INDEX IF NOT EXISTS idx_tasks_execution_id ON tasks(execution_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
 `);
 
@@ -363,6 +396,11 @@ export function updateNodeDescription(nodeId: string, description: string): void
   db.prepare(`UPDATE nodes SET description = ? WHERE node_id = ?`).run(description, nodeId);
 }
 
+export function updateNodeMaxConcurrency(nodeId: string, maxConcurrency: number): void {
+  const clamped = Math.max(1, Math.min(64, Math.floor(Number.isFinite(maxConcurrency) ? maxConcurrency : 1)));
+  db.prepare(`UPDATE nodes SET max_concurrency = ? WHERE node_id = ?`).run(clamped, nodeId);
+}
+
 export function getNodeById(nodeId: string): NodeRow | undefined {
   return db.prepare(`SELECT * FROM nodes WHERE node_id = ?`).get(nodeId) as NodeRow | undefined;
 }
@@ -425,17 +463,29 @@ export interface AgentDefinition {
   description: string;
   capabilities: string[];
   contextAware: boolean;
+  driver?: AgentDriver;
+  concurrency?: number;
+  resourceLock?: string;
+  sandbox?: SandboxLevel;
+  inputSchemaJson?: string;
 }
 
 export function definitionJson(def: AgentDefinition): string {
-  // Fixed key order so the hash is stable across runs.
-  return JSON.stringify({
+  // Fixed key order so the hash is stable across runs. Only serialize optional
+  // Phase 1 fields when non-default so legacy/v2 definitions keep identical hashes.
+  const base: Record<string, unknown> = {
     binary: def.binary,
     args: def.args,
     description: def.description,
     capabilities: def.capabilities,
     contextAware: def.contextAware,
-  });
+  };
+  if (def.driver && def.driver !== 'exec') base.driver = def.driver;
+  if (def.concurrency !== undefined && def.concurrency !== 1) base.concurrency = def.concurrency;
+  if (def.resourceLock) base.resourceLock = def.resourceLock;
+  if (def.sandbox && def.sandbox !== 'standard') base.sandbox = def.sandbox;
+  if (def.inputSchemaJson) base.inputSchemaJson = def.inputSchemaJson;
+  return JSON.stringify(base);
 }
 
 export function definitionHash(def: AgentDefinition): string {
@@ -443,13 +493,19 @@ export function definitionHash(def: AgentDefinition): string {
 }
 
 export function rowDefinition(row: AgentRow): AgentDefinition {
-  return {
+  const def: AgentDefinition = {
     binary: row.binary,
     args: JSON.parse(row.args_json || '[]'),
     description: row.description,
     capabilities: JSON.parse(row.capabilities || '[]'),
     contextAware: row.context_aware !== 0,
   };
+  if (row.driver && row.driver !== 'exec') def.driver = row.driver;
+  if (row.concurrency !== undefined && row.concurrency !== 1) def.concurrency = row.concurrency;
+  if (row.resource_lock) def.resourceLock = row.resource_lock;
+  if (row.sandbox && row.sandbox !== 'standard') def.sandbox = row.sandbox;
+  if (row.input_schema_json) def.inputSchemaJson = row.input_schema_json;
+  return def;
 }
 
 /**
@@ -499,11 +555,15 @@ export function insertDeclaredAgent(
   const approvedHash = approved ? hash : (priorPin?.approved_hash ?? '');
   const approvedJson = approved ? defJson : (priorPin?.approved_json ?? '');
   db.prepare(
-    `INSERT INTO agents (name, node_id, binary, args_json, description, capabilities, context_aware, definition_hash, approved_hash, approved_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    `INSERT INTO agents (
+       name, node_id, binary, args_json, description, capabilities, context_aware,
+       definition_hash, approved_hash, approved_json,
+       driver, concurrency, resource_lock, sandbox, input_schema_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     name, nodeId, def.binary, JSON.stringify(def.args), def.description, JSON.stringify(def.capabilities),
     def.contextAware ? 1 : 0, hash, approvedHash, approvedJson,
+    def.driver ?? 'exec', def.concurrency ?? 1, def.resourceLock ?? '', def.sandbox ?? 'standard', def.inputSchemaJson ?? '',
   );
   if (approved) upsertAgentPin(nodeId, name, hash, defJson);
 }
@@ -519,8 +579,12 @@ export function updateDeclaredAgent(id: number, def: AgentDefinition, opts: { ap
   const defJson = definitionJson(def);
   const sets = [
     'binary = ?', 'args_json = ?', 'description = ?', 'capabilities = ?', 'context_aware = ?', 'definition_hash = ?',
+    'driver = ?', 'concurrency = ?', 'resource_lock = ?', 'sandbox = ?', 'input_schema_json = ?',
   ];
-  const values: unknown[] = [def.binary, JSON.stringify(def.args), def.description, JSON.stringify(def.capabilities), def.contextAware ? 1 : 0, hash];
+  const values: unknown[] = [
+    def.binary, JSON.stringify(def.args), def.description, JSON.stringify(def.capabilities), def.contextAware ? 1 : 0, hash,
+    def.driver ?? 'exec', def.concurrency ?? 1, def.resourceLock ?? '', def.sandbox ?? 'standard', def.inputSchemaJson ?? '',
+  ];
   if (opts.approve) { sets.push('approved_hash = ?', 'approved_json = ?'); values.push(hash, defJson); }
   if (opts.resetTrust) sets.push('trusted = 0');
   values.push(id);
@@ -692,6 +756,13 @@ export function deleteDefaultAgentByChatId(chatId: number): void {
 }
 
 // Task operations
+export function derivePrincipalId(source: TaskSource, chatId?: number | null, tokenLabel?: string | null): string {
+  if (tokenLabel) return `token:${tokenLabel}`;
+  if (source === 'telegram' && chatId && chatId > 0) return `tg:${chatId}`;
+  if (source === 'ctl' || source === 'console') return `admin:${source}`;
+  return `${source}:local`;
+}
+
 export function insertTask(
   taskId: string,
   source: TaskSource,
@@ -699,14 +770,25 @@ export function insertTask(
   chatId?: number,
   retryCount?: number,
   tokenLabel?: string,
+  meta?: { principalId?: string; surface?: string; conversationSessionId?: string },
 ): void {
+  const principalId = meta?.principalId ?? derivePrincipalId(source, chatId, tokenLabel);
+  const surface = meta?.surface ?? source;
   db.prepare(
-    `INSERT INTO tasks (task_id, source, chat_id, intent, status, retry_count, token_label) VALUES (?, ?, ?, ?, 'submitted', ?, ?)`
-  ).run(taskId, source, chatId ?? null, intent, retryCount ?? 0, tokenLabel ?? null);
+    `INSERT INTO tasks (task_id, source, chat_id, intent, status, retry_count, token_label, principal_id, surface, conversation_session_id)
+     VALUES (?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?)`
+  ).run(
+    taskId, source, chatId ?? null, intent, retryCount ?? 0,
+    tokenLabel ?? null, principalId, surface, meta?.conversationSessionId ?? null,
+  );
 }
 
 export function getTask(taskId: string): TaskRow | undefined {
   return db.prepare(`SELECT * FROM tasks WHERE task_id = ?`).get(taskId) as TaskRow | undefined;
+}
+
+export function getTaskByExecutionId(executionId: string): TaskRow | undefined {
+  return db.prepare(`SELECT * FROM tasks WHERE execution_id = ?`).get(executionId) as TaskRow | undefined;
 }
 
 const TERMINAL_STATUSES = TERMINAL_TASK_STATUSES;
@@ -721,9 +803,16 @@ export function updateTaskStatus(
     result_summary?: string;
     error?: string;
     approval_expires_at?: string | null;
+    execution_id?: string | null;
+    slot_index?: number | null;
   },
 ): void {
-  const prev = db.prepare(`SELECT status, source FROM tasks WHERE task_id = ?`).get(taskId) as { status?: string; source?: string } | undefined;
+  const prev = db.prepare(
+    `SELECT status, source, node_id, agent_name, principal_id, surface, intent, execution_id FROM tasks WHERE task_id = ?`
+  ).get(taskId) as {
+    status?: string; source?: string; node_id?: string | null; agent_name?: string | null;
+    principal_id?: string | null; surface?: string | null; intent?: string; execution_id?: string | null;
+  } | undefined;
   const sets = [`status = ?`, `updated_at = datetime('now')`];
   const values: unknown[] = [status];
   if (extra?.agent_name !== undefined) { sets.push('agent_name = ?'); values.push(extra.agent_name); }
@@ -732,8 +821,48 @@ export function updateTaskStatus(
   if (extra?.result_summary !== undefined) { sets.push('result_summary = ?'); values.push(extra.result_summary); }
   if (extra?.error !== undefined) { sets.push('error = ?'); values.push(extra.error); }
   if (extra?.approval_expires_at !== undefined) { sets.push('approval_expires_at = ?'); values.push(extra.approval_expires_at); }
+  if (extra?.execution_id !== undefined) { sets.push('execution_id = ?'); values.push(extra.execution_id); }
+  if (extra?.slot_index !== undefined) { sets.push('slot_index = ?'); values.push(extra.slot_index); }
   values.push(taskId);
   db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE task_id = ?`).run(...values);
+
+  // Push immediate EventBus notification so blocking MCP/A2A callers wake in <1ms (P1.1).
+  eventBus.emit('task.state_changed', {
+    taskId,
+    status,
+    prevStatus: prev?.status as TaskStatus | undefined,
+    nodeId: extra?.node_id ?? prev?.node_id ?? null,
+    agentName: extra?.agent_name ?? prev?.agent_name ?? null,
+    principalId: prev?.principal_id ?? null,
+    surface: prev?.surface ?? prev?.source ?? null,
+    executionId: extra?.execution_id !== undefined ? extra.execution_id : (prev?.execution_id ?? null),
+    resultSummary: extra?.result_summary,
+    error: extra?.error,
+  });
+
+  if (status === 'pending_approval') {
+    eventBus.emit('approval.changed', {
+      taskId,
+      status: 'pending',
+      agentName: extra?.agent_name ?? prev?.agent_name ?? null,
+      nodeId: extra?.node_id ?? prev?.node_id ?? null,
+      intent: prev?.intent,
+      expiresAt: extra?.approval_expires_at ?? null,
+    });
+  } else if (prev?.status === 'pending_approval') {
+    const approvalOutcome =
+      status === 'submitted' || status === 'running' || status === 'queued'
+        ? 'approved'
+        : extra?.error?.toLowerCase().includes('timed out')
+          ? 'expired'
+          : 'denied';
+    eventBus.emit('approval.changed', {
+      taskId,
+      status: approvalOutcome,
+      agentName: extra?.agent_name ?? prev?.agent_name ?? null,
+      nodeId: extra?.node_id ?? prev?.node_id ?? null,
+    });
+  }
 
   // Emit terminal-state metrics + event log ONCE per task (fixes RT-10 double-counting).
   const wasAlreadyTerminal = prev?.status !== undefined && TERMINAL_STATUSES.includes(prev.status as TaskStatus);
@@ -897,4 +1026,35 @@ export function isAgentTrusted(agentName: string, nodeId: string): boolean {
 
 export function setAgentTrusted(agentName: string, nodeId: string, trusted: boolean): void {
   db.prepare(`UPDATE agents SET trusted = ? WHERE name = ? AND node_id = ?`).run(trusted ? 1 : 0, agentName, nodeId);
+}
+
+// Declarative approval policy CRUD (Phase 1 — P1.1)
+export function listApprovalPolicies(): ApprovalPolicyRow[] {
+  return db.prepare(`SELECT * FROM approval_policies ORDER BY priority ASC, id ASC`).all() as ApprovalPolicyRow[];
+}
+
+export function insertApprovalPolicy(rule: {
+  priority?: number;
+  surface?: string;
+  agentPattern?: string;
+  principalPattern?: string;
+  action: PolicyAction;
+  description?: string;
+}): ApprovalPolicyRow {
+  const res = db.prepare(
+    `INSERT INTO approval_policies (priority, surface, agent_pattern, principal_pattern, action, description)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(
+    rule.priority ?? 100,
+    rule.surface ?? '*',
+    rule.agentPattern ?? '*',
+    rule.principalPattern ?? '*',
+    rule.action,
+    rule.description ?? '',
+  );
+  return db.prepare(`SELECT * FROM approval_policies WHERE id = ?`).get(Number(res.lastInsertRowid)) as ApprovalPolicyRow;
+}
+
+export function deleteApprovalPolicy(id: number): boolean {
+  return db.prepare(`DELETE FROM approval_policies WHERE id = ?`).run(id).changes > 0;
 }

@@ -14,6 +14,8 @@ import {
   purgeTasksByChatId, purgeAllTasks, revokeNode as dbRevokeNode,
   getApprovalMode as dbGetApprovalMode, setApprovalMode as dbSetApprovalMode,
   isAgentTrusted as dbIsAgentTrusted, setAgentTrusted as dbSetAgentTrusted,
+  listApprovalPolicies, insertApprovalPolicy, deleteApprovalPolicy,
+  derivePrincipalId,
 } from './db.js';
 import {
   isNodeOnline,
@@ -33,6 +35,9 @@ import {
 } from './gateway.js';
 import { isTerminalStatus } from './types.js';
 import { buildSpawnContext } from './context.js';
+import { waitForTaskTerminalEvent, eventBus } from './event-bus.js';
+import { scheduler } from './scheduler.js';
+import { evaluateApprovalPolicy } from './policy.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
 const MAX_QUEUE_DEPTH = parseInt(process.env.MAX_QUEUE_DEPTH ?? '3', 10);
@@ -173,6 +178,8 @@ export interface StartTaskOptions {
   allowContext?: boolean;
   interactive?: boolean;
   source?: TaskSource;
+  principalId?: string;
+  toolArgs?: Record<string, unknown>;
 }
 
 export function startAgentForTask(
@@ -193,42 +200,81 @@ export function startAgentForTask(
     return result;
   }
 
-  // Approval gate (V3, V4, V5):
-  // - Global hub-wide approval mode (set from either CLI or Telegram).
-  // - Mode 'mcp' gates ALL MCP and A2A calls (both routed and explicit per-agent tools).
-  // - Mode 'always' gates every task across all surfaces.
+  // Global declarative Approval Policy Engine + global approval mode (V3, V4, V5, P1.1).
   const currentTask = getTask(taskId);
   const source = opts?.source ?? currentTask?.source ?? 'cli';
+  const surface = currentTask?.surface ?? source;
   const tokenLabel = opts?.tokenLabel !== undefined ? opts.tokenLabel : (currentTask?.token_label ?? null);
+  const principalId = opts?.principalId ?? currentTask?.principal_id ?? derivePrincipalId(source, chatId, tokenLabel);
   const wasAlreadyApproved = currentTask?.status === 'submitted' && currentTask?.routing_method !== null;
-  const approvalMode = dbGetApprovalMode(chatId);
-  const isRemoteApi = source === 'mcp' || source === 'a2a';
-  const needsApproval =
-    !wasAlreadyApproved &&
-    (approvalMode === 'always' || (approvalMode === 'mcp' && isRemoteApi));
 
-  if (needsApproval && !dbIsAgentTrusted(agent.name, agent.node_id)) {
-    const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS).toISOString();
-    updateTaskStatus(taskId, 'pending_approval', {
-      agent_name: agent.name,
-      node_id: agent.node_id,
-      routing_method: routingMethod,
-      approval_expires_at: expiresAt,
+  if (!wasAlreadyApproved) {
+    const decision = evaluateApprovalPolicy({
+      surface,
+      agentName: agent.name,
+      nodeAlias,
+      principalId,
+      isTrusted: dbIsAgentTrusted(agent.name, agent.node_id),
+      globalMode: dbGetApprovalMode(chatId),
+      policies: listApprovalPolicies(),
     });
-    const timer = setTimeout(() => {
-      const t = getTask(taskId);
-      if (t && t.status === 'pending_approval') {
-        updateTaskStatus(taskId, 'failed', { error: 'Approval timed out' });
-      }
-    }, APPROVAL_TIMEOUT_MS);
-    timer.unref();
-    result.outcome = 'pending_approval';
-    return result;
+
+    if (decision.action === 'deny') {
+      updateTaskStatus(taskId, 'failed', {
+        error: `Denied by policy: ${decision.reason}`,
+        agent_name: agent.name,
+        node_id: agent.node_id,
+        routing_method: routingMethod,
+      });
+      result.outcome = 'failed';
+      result.error = decision.reason;
+      return result;
+    }
+
+    if (decision.action === 'require_approval') {
+      const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS).toISOString();
+      updateTaskStatus(taskId, 'pending_approval', {
+        agent_name: agent.name,
+        node_id: agent.node_id,
+        routing_method: routingMethod,
+        approval_expires_at: expiresAt,
+      });
+      const timer = setTimeout(() => {
+        const t = getTask(taskId);
+        if (t && t.status === 'pending_approval') {
+          updateTaskStatus(taskId, 'failed', { error: 'Approval timed out' });
+        }
+      }, APPROVAL_TIMEOUT_MS);
+      timer.unref();
+      result.outcome = 'pending_approval';
+      return result;
+    }
   }
 
-  // Queue check
-  const existingSession = getActiveSession(agent.node_id);
-  if (existingSession) {
+  // Sync persisted node max_concurrency into scheduler (if declared > 1).
+  if (node?.max_concurrency && node.max_concurrency > 1 && scheduler.getNodeMaxConcurrency(agent.node_id) === 1) {
+    scheduler.setNodeMaxConcurrency(agent.node_id, node.max_concurrency);
+  }
+
+  // Multi-slot & global pause check (P1.1).
+  // Respect legacy direct setActiveSession() when node has maxConcurrency=1 and no scheduler lease.
+  const legacyBusy =
+    scheduler.getNodeMaxConcurrency(agent.node_id) <= 1 &&
+    scheduler.getActiveSlotCount(agent.node_id) === 0 &&
+    Boolean(getActiveSession(agent.node_id));
+
+  const lease = (scheduler.isPaused() || legacyBusy)
+    ? null
+    : scheduler.tryAcquireSlot({
+        taskId,
+        nodeId: agent.node_id,
+        agentName: agent.name,
+        chatId,
+        agentConcurrency: agent.concurrency ?? 1,
+        resourceLock: agent.resource_lock || undefined,
+      });
+
+  if (!lease) {
     const queued = getQueuedTasksByNodeId(agent.node_id);
     if (queued.length >= MAX_QUEUE_DEPTH) {
       updateTaskStatus(taskId, 'failed', { error: `Queue full (${MAX_QUEUE_DEPTH})`, agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
@@ -241,10 +287,9 @@ export function startAgentForTask(
     return result;
   }
 
-  // Spawn
+  // Spawn with unique executionId correlation
   const agentArgs: string[] = JSON.parse(agent.args_json);
   const isContextAware = agent.context_aware !== 0;
-  // Interactive sessions (`call`/`switch`) don't inject a one-shot task prompt.
   const spawnContext = opts?.interactive
     ? undefined
     : isContextAware
@@ -253,16 +298,27 @@ export function startAgentForTask(
   const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
     agentName: agent.name,
     interactive: opts?.interactive,
+    executionId: lease.executionId,
+    toolArgs: opts?.toolArgs,
   });
   if (!ok) {
+    scheduler.releaseByExecutionId(lease.executionId);
     updateTaskStatus(taskId, 'failed', { error: 'Failed to spawn', agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
     result.outcome = 'failed';
     result.error = 'Failed to spawn';
     return result;
   }
 
-  setActiveSession(agent.node_id, chatId, agent.name);
-  updateTaskStatus(taskId, 'running', { agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
+  if (scheduler.getActiveSlotCount(agent.node_id) === 1) {
+    setActiveSession(agent.node_id, chatId, agent.name);
+  }
+  updateTaskStatus(taskId, 'running', {
+    agent_name: agent.name,
+    node_id: agent.node_id,
+    routing_method: routingMethod,
+    execution_id: lease.executionId,
+    slot_index: lease.slotIndex,
+  });
   result.outcome = 'started';
   return result;
 }
@@ -282,18 +338,33 @@ export function resolveTaskAgent(task: Pick<TaskRow, 'agent_name' | 'node_id'>):
 // --- Queue processing ---
 
 export function processNextQueued(nodeId: string): QueueProcessResult {
-  // Single-slot concurrency guard: never double-spawn onto an already-busy worker.
-  if (getActiveSession(nodeId)) return { outcome: 'empty' };
+  if (scheduler.isPaused()) return { outcome: 'empty' };
   if (!isNodeOnline(nodeId)) return { outcome: 'empty' };
+  const legacyBusy =
+    scheduler.getNodeMaxConcurrency(nodeId) <= 1 &&
+    scheduler.getActiveSlotCount(nodeId) === 0 &&
+    Boolean(getActiveSession(nodeId));
+  if (legacyBusy) return { outcome: 'empty' };
 
-  while (true) {
-    const queued = getQueuedTasksByNodeId(nodeId);
-    if (queued.length === 0) return { outcome: 'empty' };
-
-    const next = queued[0];
+  let firstStarted: QueueProcessResult | null = null;
+  const queued = getQueuedTasksByNodeId(nodeId);
+  for (const next of queued) {
     const agent = resolveTaskAgent({ agent_name: next.agent_name, node_id: nodeId });
     if (!agent) {
       updateTaskStatus(next.task_id, 'failed', { error: 'Agent no longer available' });
+      continue;
+    }
+
+    const lease = scheduler.tryAcquireSlot({
+      taskId: next.task_id,
+      nodeId: agent.node_id,
+      agentName: agent.name,
+      chatId: next.chat_id ?? 0,
+      agentConcurrency: agent.concurrency ?? 1,
+      resourceLock: agent.resource_lock || undefined,
+    });
+    if (!lease) {
+      // Slot or resourceLock busy for this agent; check if another queued task can run.
       continue;
     }
 
@@ -305,16 +376,26 @@ export function processNextQueued(nodeId: string): QueueProcessResult {
       : next.intent;
     const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, next.task_id, spawnIntent, {
       agentName: agent.name,
+      executionId: lease.executionId,
     });
     if (!ok) {
+      scheduler.releaseByExecutionId(lease.executionId);
       updateTaskStatus(next.task_id, 'failed', { error: 'Failed to spawn from queue' });
       continue;
     }
 
-    setActiveSession(agent.node_id, next.chat_id ?? 0, agent.name);
-    updateTaskStatus(next.task_id, 'running');
-    return { outcome: 'started', taskId: next.task_id, agentName: agent.name, chatId: next.chat_id ?? undefined };
+    if (scheduler.getActiveSlotCount(agent.node_id) === 1) {
+      setActiveSession(agent.node_id, next.chat_id ?? 0, agent.name);
+    }
+    updateTaskStatus(next.task_id, 'running', {
+      execution_id: lease.executionId,
+      slot_index: lease.slotIndex,
+    });
+    if (!firstStarted) {
+      firstStarted = { outcome: 'started', taskId: next.task_id, agentName: agent.name, chatId: next.chat_id ?? undefined };
+    }
   }
+  return firstStarted ?? { outcome: 'empty' };
 }
 
 /**
@@ -330,21 +411,56 @@ export function stopActiveSession(nodeId: string, by: string = 'operator'): { ki
   }
   if (!killed) {
     killed = killForCancel(nodeId);
-    if (!killed) clearActiveSession(nodeId);
+    if (!killed) {
+      scheduler.releaseAllForNode(nodeId);
+      clearActiveSession(nodeId);
+    }
   }
   return { killed };
 }
 
-/** Poll until a task reaches a terminal state, or null on timeout. */
-export async function waitForTerminal(taskId: string, timeoutMs: number, pollMs = 250): Promise<TaskRow | null> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const task = getTask(taskId);
-    if (task && isTerminalStatus(task.status)) return task;
-    await new Promise(resolve => setTimeout(resolve, pollMs));
-  }
-  return null;
+/**
+ * Wait until a task reaches a terminal state via EventBus push wakeup (<1ms
+ * latency instead of 250ms SQLite busy-polling, P1.1), or return null on timeout.
+ */
+export async function waitForTerminal(taskId: string, timeoutMs: number): Promise<TaskRow | null> {
+  return waitForTaskTerminalEvent(taskId, timeoutMs, getTask);
 }
+
+/** Pause/resume task dispatching globally (used by admin.sock / ctl / Console). */
+export function isHubPaused(): boolean {
+  return scheduler.isPaused();
+}
+
+export function setHubPaused(paused: boolean): void {
+  scheduler.setPaused(paused);
+  if (!paused) {
+    for (const node of getAllNodes()) {
+      if (isNodeOnline(node.node_id)) {
+        processNextQueued(node.node_id);
+      }
+    }
+  }
+}
+
+/** Emergency panic stop: pause dispatching and cancel/kill every running task. */
+export function panicStopAll(by: string = 'operator'): { cancelled: number; killed: number } {
+  scheduler.setPaused(true);
+  let cancelled = 0;
+  let killed = 0;
+  for (const node of getAllNodes()) {
+    const running = getRunningTasksByNodeId(node.node_id);
+    for (const t of running) {
+      const res = cancelTask(t.task_id, `panic:${by}`);
+      if (res.ok) cancelled++;
+      if (res.killed) killed++;
+    }
+  }
+  return { cancelled, killed };
+}
+
+// Re-export declarative policy helpers for Admin API / CLI / Chat Plugins
+export { listApprovalPolicies, insertApprovalPolicy, deleteApprovalPolicy };
 
 // --- Cancellation (AR-6) ---
 
@@ -370,9 +486,14 @@ export function cancelTask(taskId: string, by: string = 'user'): CancelResult {
   updateTaskStatus(taskId, 'cancelled', { error: `Cancelled by ${by}` });
   let killed = false;
   if (wasRunning && task.node_id) {
-    killed = killForCancel(task.node_id);
-    // Worker offline: nothing to kill. Free the node; its queue resumes on reconnect.
-    if (!killed) clearActiveSession(task.node_id);
+    killed = killForCancel(task.node_id, task.execution_id ?? undefined);
+    // Worker offline: nothing to kill. Free the lease/slot; queue resumes on reconnect.
+    if (!killed) {
+      scheduler.releaseByTaskId(taskId);
+      if (scheduler.getActiveSlotCount(task.node_id) === 0) {
+        clearActiveSession(task.node_id);
+      }
+    }
   }
   return { ok: true, task: getTask(taskId), killed };
 }

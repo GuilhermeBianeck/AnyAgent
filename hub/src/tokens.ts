@@ -104,7 +104,11 @@ export function createToken(
 }
 
 export function listTokens(): Array<TokenScope & { createdAt: string; lastUsedAt: string | null }> {
-  return listMcpTokens().map(r => ({ ...rowScope(r), createdAt: r.created_at, lastUsedAt: r.last_used_at }));
+  return listMcpTokens().map(r => ({
+    ...rowScope(r),
+    createdAt: r.created_at,
+    lastUsedAt: pendingTokenTouches.get(r.id) ?? r.last_used_at,
+  }));
 }
 
 export function revokeToken(label: string): boolean {
@@ -113,6 +117,31 @@ export function revokeToken(label: string): boolean {
 
 export function hasScopedTokens(): boolean {
   return listMcpTokens().length > 0;
+}
+
+// Debounce mcp_tokens.last_used_at updates (60s RAM flush) so read-only MCP
+// traffic doesn't issue a synchronous SQLite write on every HTTP request (P1.1).
+const pendingTokenTouches = new Map<number, string>();
+let touchFlushTimer: ReturnType<typeof setTimeout> | null = null;
+
+export function flushTokenTouches(): void {
+  if (touchFlushTimer) {
+    clearTimeout(touchFlushTimer);
+    touchFlushTimer = null;
+  }
+  if (pendingTokenTouches.size === 0) return;
+  for (const [id] of [...pendingTokenTouches]) {
+    pendingTokenTouches.delete(id);
+    try { touchMcpToken(id); } catch { /* token may have been revoked */ }
+  }
+}
+
+function scheduleTokenTouch(id: number): void {
+  pendingTokenTouches.set(id, new Date().toISOString().replace('T', ' ').slice(0, 19));
+  if (!touchFlushTimer) {
+    touchFlushTimer = setTimeout(flushTokenTouches, 60_000);
+    touchFlushTimer.unref?.();
+  }
 }
 
 /**
@@ -127,7 +156,7 @@ export function resolveBearer(header: string | undefined, adminToken?: string): 
   if (adminToken && safeTokenEqual(presented, adminToken)) return ADMIN_SCOPE;
   const row = getMcpTokenByHash(sha256(presented));
   if (!row) return null;
-  touchMcpToken(row.id);
+  scheduleTokenTouch(row.id);
   return rowScope(row);
 }
 

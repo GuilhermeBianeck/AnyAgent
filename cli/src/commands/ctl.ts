@@ -1,0 +1,360 @@
+/**
+ * `anyagent ctl` — Headless CLI client over `$ANYAGENT_HUB_DIR/run/admin.sock` (Phase 1 — P1.1).
+ *
+ * Works cleanly when the Hub runs headless under systemd, launchd, or Docker
+ * without fighting for stdin/TTY. Supports `--json` and `--socket <path>`.
+ */
+
+import { request } from 'http';
+import { join, resolve } from 'path';
+
+interface GlobalOpts {
+  socketPath: string;
+  json: boolean;
+}
+
+function defaultSocketPath(): string {
+  if (process.env.ANYAGENT_ADMIN_SOCK?.trim()) {
+    return resolve(process.env.ANYAGENT_ADMIN_SOCK.trim());
+  }
+  const hubDir = process.env.ANYAGENT_HUB_DIR?.trim()
+    ? resolve(process.env.ANYAGENT_HUB_DIR.trim())
+    : resolve('./hub');
+  return join(hubDir, 'run', 'admin.sock');
+}
+
+function parseGlobalFlags(argv: string[]): { opts: GlobalOpts; rest: string[] } {
+  const opts: GlobalOpts = { socketPath: defaultSocketPath(), json: false };
+  const rest: string[] = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--json') {
+      opts.json = true;
+    } else if (a === '--socket' && i + 1 < argv.length) {
+      opts.socketPath = resolve(argv[++i]);
+    } else {
+      rest.push(a);
+    }
+  }
+  return { opts, rest };
+}
+
+export async function adminRequest<T = unknown>(
+  socketPath: string,
+  method: string,
+  path: string,
+  body?: unknown,
+): Promise<{ status: number; data: T }> {
+  return new Promise((resolvePromise, reject) => {
+    const payload = body !== undefined ? JSON.stringify(body) : undefined;
+    const req = request(
+      {
+        socketPath,
+        path,
+        method,
+        headers: payload
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
+          : undefined,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf-8');
+          let data: unknown = text;
+          try { data = text ? JSON.parse(text) : {}; } catch { /* leave as text */ }
+          resolvePromise({ status: res.statusCode ?? 0, data: data as T });
+        });
+      },
+    );
+    req.on('error', (err) => {
+      reject(new Error(`Cannot connect to Hub admin socket (${socketPath}): ${err.message}`));
+    });
+    if (payload) req.write(payload);
+    req.end();
+  });
+}
+
+function streamEvents(socketPath: string, jsonMode: boolean): Promise<number> {
+  return new Promise((resolvePromise, reject) => {
+    const req = request({ socketPath, path: '/v1/events', method: 'GET' }, (res) => {
+      if ((res.statusCode ?? 0) !== 200) {
+        reject(new Error(`SSE stream failed with status ${res.statusCode}`));
+        return;
+      }
+      let buf = '';
+      res.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf-8');
+        let idx: number;
+        while ((idx = buf.indexOf('\n\n')) >= 0) {
+          const block = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const dataLine = block.split('\n').find(l => l.startsWith('data: '));
+          if (!dataLine) continue;
+          const raw = dataLine.slice(6);
+          if (jsonMode) {
+            process.stdout.write(raw + '\n');
+          } else {
+            try {
+              const env = JSON.parse(raw) as { timestamp?: string; event?: string; data?: unknown };
+              process.stdout.write(`${env.timestamp ?? ''} [${env.event ?? 'event'}] ${JSON.stringify(env.data ?? env)}\n`);
+            } catch {
+              process.stdout.write(raw + '\n');
+            }
+          }
+        }
+      });
+      res.on('end', () => resolvePromise(0));
+    });
+    req.on('error', (err) => reject(new Error(`Cannot connect to Hub admin socket (${socketPath}): ${err.message}`)));
+    const stop = (): void => { req.destroy(); resolvePromise(0); };
+    process.once('SIGINT', stop);
+    process.once('SIGTERM', stop);
+    req.end();
+  });
+}
+
+function printCtlHelp(): void {
+  process.stdout.write(`anyagent ctl — control a running AnyAgent Hub over admin.sock
+
+USAGE
+  anyagent ctl [--socket PATH] [--json] <subcommand> [args...]
+
+SUBCOMMANDS
+  status                             Hub status, fleet summary, active slots
+  workers                            List paired workers and concurrency slots
+  agents                             List approved agents with drivers and sandboxes
+  run <agent|route> <intent...>      Dispatch a task (--wait <ms> to block for result)
+  tasks [--limit N]                  List recent tasks
+  task <task_id>                     Show a single task
+  cancel <task_id>                   Cancel a queued, pending, or running task
+  approvals                          List pending approval tasks + global mode
+  approve <task_id> [approve|deny|trust]
+  policy [list|add|delete]           Manage declarative approval policies
+  review [list|approve|reject]       Inspect and approve/reject quarantined agents
+  pair [--hub-url ws://...]          Generate a single-use anyagent://join/<token> URI
+  token [list|create|revoke]         Manage scoped MCP/A2A bearer tokens
+  revoke <node_id>                   Revoke and disconnect a worker
+  audit [--limit N]                  Show recent MCP/A2A audit records
+  logs [-f]                          Stream live EventBus events (SSE)
+  pause | resume | panic             Pause/resume dispatch or panic-kill all tasks
+`);
+}
+
+function getFlag(args: string[], flag: string): string | undefined {
+  const i = args.indexOf(flag);
+  return i >= 0 && i + 1 < args.length ? args[i + 1] : undefined;
+}
+
+export async function runCtl(argv: string[]): Promise<number> {
+  const { opts, rest } = parseGlobalFlags(argv);
+  const cmd = rest[0];
+  const args = rest.slice(1);
+
+  if (!cmd || cmd === '--help' || cmd === '-h' || cmd === 'help') {
+    printCtlHelp();
+    return 0;
+  }
+
+  const out = (data: unknown, status = 200): number => {
+    if (opts.json) {
+      process.stdout.write(JSON.stringify(data, null, 2) + '\n');
+    } else {
+      process.stdout.write(typeof data === 'string' ? data + '\n' : JSON.stringify(data, null, 2) + '\n');
+    }
+    return status >= 400 ? 1 : 0;
+  };
+
+  switch (cmd) {
+    case 'status': {
+      const r = await adminRequest<Record<string, unknown>>(opts.socketPath, 'GET', '/v1/status');
+      return out(r.data, r.status);
+    }
+
+    case 'workers': {
+      const r = await adminRequest<{ workers: Array<Record<string, unknown>> }>(opts.socketPath, 'GET', '/v1/workers');
+      if (opts.json || r.status >= 400) return out(r.data, r.status);
+      if (r.data.workers.length === 0) return out('No workers paired.');
+      const lines = r.data.workers.map(w =>
+        `${w.online ? '●' : '○'} ${w.alias} (${w.nodeId}) slots=${w.activeSlots}/${w.maxConcurrency} ${w.name ? `— ${w.name}` : ''}`.trim()
+      );
+      return out(lines.join('\n'));
+    }
+
+    case 'agents': {
+      const r = await adminRequest<{ agents: Array<Record<string, unknown>> }>(opts.socketPath, 'GET', '/v1/agents');
+      if (opts.json || r.status >= 400) return out(r.data, r.status);
+      if (r.data.agents.length === 0) return out('No approved agents.');
+      const lines = r.data.agents.map(a =>
+        `${a.online ? '●' : '○'} ${a.name}@${a.nodeAlias} [${a.driver}/${a.sandbox}] conc=${a.concurrency}${a.resourceLock ? ` lock=${a.resourceLock}` : ''} — ${a.description}`
+      );
+      return out(lines.join('\n'));
+    }
+
+    case 'run': {
+      const agent = args[0];
+      if (!agent) {
+        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>]');
+        return 1;
+      }
+      const waitStr = getFlag(args, '--wait');
+      const timeoutMs = waitStr ? parseInt(waitStr, 10) : 0;
+      const intentParts: string[] = [];
+      for (let i = 1; i < args.length; i++) {
+        if (args[i] === '--wait') { i++; continue; }
+        intentParts.push(args[i]);
+      }
+      const intent = intentParts.join(' ').trim();
+      if (!intent) {
+        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>]');
+        return 1;
+      }
+      const r = await adminRequest(opts.socketPath, 'POST', '/v1/tasks', { agent, intent, timeoutMs });
+      return out(r.data, r.status);
+    }
+
+    case 'tasks': {
+      const limit = getFlag(args, '--limit') ?? '20';
+      const r = await adminRequest(opts.socketPath, 'GET', `/v1/tasks?limit=${encodeURIComponent(limit)}`);
+      return out(r.data, r.status);
+    }
+
+    case 'task': {
+      if (!args[0]) { console.error('Usage: anyagent ctl task <task_id>'); return 1; }
+      const r = await adminRequest(opts.socketPath, 'GET', `/v1/tasks/${encodeURIComponent(args[0])}`);
+      return out(r.data, r.status);
+    }
+
+    case 'cancel': {
+      if (!args[0]) { console.error('Usage: anyagent ctl cancel <task_id>'); return 1; }
+      const r = await adminRequest(opts.socketPath, 'POST', `/v1/tasks/${encodeURIComponent(args[0])}/cancel`);
+      return out(r.data, r.status);
+    }
+
+    case 'approvals': {
+      const r = await adminRequest(opts.socketPath, 'GET', '/v1/approvals');
+      return out(r.data, r.status);
+    }
+
+    case 'approve': {
+      if (!args[0]) { console.error('Usage: anyagent ctl approve <task_id> [approve|deny|trust]'); return 1; }
+      const decision = args[1] ?? 'approve';
+      const r = await adminRequest(opts.socketPath, 'POST', `/v1/tasks/${encodeURIComponent(args[0])}/approve`, { decision });
+      return out(r.data, r.status);
+    }
+
+    case 'policy': {
+      const sub = args[0] ?? 'list';
+      if (sub === 'list') {
+        const r = await adminRequest(opts.socketPath, 'GET', '/v1/policies');
+        return out(r.data, r.status);
+      }
+      if (sub === 'add') {
+        const action = args[1];
+        if (action !== 'allow' && action !== 'require_approval' && action !== 'deny') {
+          console.error('Usage: anyagent ctl policy add <allow|require_approval|deny> [--surface S] [--agent A] [--principal P] [--priority N] [--desc D]');
+          return 1;
+        }
+        const r = await adminRequest(opts.socketPath, 'POST', '/v1/policies', {
+          action,
+          surface: getFlag(args, '--surface') ?? '*',
+          agentPattern: getFlag(args, '--agent') ?? '*',
+          principalPattern: getFlag(args, '--principal') ?? '*',
+          priority: parseInt(getFlag(args, '--priority') ?? '100', 10),
+          description: getFlag(args, '--desc') ?? '',
+        });
+        return out(r.data, r.status);
+      }
+      if (sub === 'delete' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'DELETE', `/v1/policies/${encodeURIComponent(args[1])}`);
+        return out(r.data, r.status);
+      }
+      console.error('Usage: anyagent ctl policy [list | add ... | delete <id>]');
+      return 1;
+    }
+
+    case 'review': {
+      const sub = args[0] ?? 'list';
+      if (sub === 'list') {
+        const r = await adminRequest(opts.socketPath, 'GET', '/v1/reviews');
+        return out(r.data, r.status);
+      }
+      if ((sub === 'approve' || sub === 'reject') && args[1]) {
+        const r = await adminRequest(
+          opts.socketPath,
+          'POST',
+          `/v1/reviews/${encodeURIComponent(args[1])}/${sub}`,
+          args[2] ? { definitionHash: args[2] } : {},
+        );
+        return out(r.data, r.status);
+      }
+      console.error('Usage: anyagent ctl review [list | approve <id> [hash] | reject <id> [hash]]');
+      return 1;
+    }
+
+    case 'pair': {
+      const hubUrl = getFlag(args, '--hub-url');
+      const r = await adminRequest<{ code: string; uri: string; hubFingerprint: string; expiresAt: string }>(
+        opts.socketPath,
+        'POST',
+        '/v1/pair',
+        hubUrl ? { hubUrl } : {},
+      );
+      if (opts.json || r.status >= 400) return out(r.data, r.status);
+      return out(
+        `Pair code:   ${r.data.code}\nJoin URI:    ${r.data.uri}\nFingerprint: ${r.data.hubFingerprint}\nExpires:     ${r.data.expiresAt}\n\nOn worker:\n  anyagent worker join ${r.data.uri}`
+      );
+    }
+
+    case 'token': {
+      const sub = args[0] ?? 'list';
+      if (sub === 'list') {
+        const r = await adminRequest(opts.socketPath, 'GET', '/v1/tokens');
+        return out(r.data, r.status);
+      }
+      if (sub === 'create' && args[1]) {
+        const agentsRaw = getFlag(args, '--agents');
+        const r = await adminRequest(opts.socketPath, 'POST', '/v1/tokens', {
+          label: args[1],
+          agents: agentsRaw ? agentsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined,
+          readonly: args.includes('--readonly'),
+          allowContext: args.includes('--allow-context'),
+        });
+        return out(r.data, r.status);
+      }
+      if (sub === 'revoke' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'DELETE', `/v1/tokens/${encodeURIComponent(args[1])}`);
+        return out(r.data, r.status);
+      }
+      console.error('Usage: anyagent ctl token [list | create <label> [--agents a,b] [--readonly] [--allow-context] | revoke <label>]');
+      return 1;
+    }
+
+    case 'revoke': {
+      if (!args[0]) { console.error('Usage: anyagent ctl revoke <node_id>'); return 1; }
+      const r = await adminRequest(opts.socketPath, 'POST', `/v1/workers/${encodeURIComponent(args[0])}/revoke`);
+      return out(r.data, r.status);
+    }
+
+    case 'audit': {
+      const limit = getFlag(args, '--limit') ?? '50';
+      const r = await adminRequest(opts.socketPath, 'GET', `/v1/audit?limit=${encodeURIComponent(limit)}`);
+      return out(r.data, r.status);
+    }
+
+    case 'logs': {
+      return await streamEvents(opts.socketPath, opts.json);
+    }
+
+    case 'pause':
+    case 'resume':
+    case 'panic': {
+      const r = await adminRequest(opts.socketPath, 'POST', `/v1/${cmd}`);
+      return out(r.data, r.status);
+    }
+
+    default:
+      console.error(`[ctl] Unknown subcommand "${cmd}". Run "anyagent ctl --help".`);
+      return 1;
+  }
+}

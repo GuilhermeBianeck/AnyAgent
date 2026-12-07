@@ -75,11 +75,13 @@ When it's done, reopen Claude Code. Ctrl+C stops both processes.
 Available subcommands:
 
 ```bash
-anyagent hub             # run a hub only (uses ./.env or $ANYAGENT_HUB_DIR)
-anyagent worker          # run a worker (reads ./.env — HUB_URL, PAIR_CODE, WORKER_AGENTS)
+anyagent hub             # run a hub (ws :8080, MCP :3000, headless admin.sock)
+anyagent worker          # run a worker (reads anyagent.yaml or ./.env)
+anyagent worker join URI # pair in one step via anyagent://join/<token>
+anyagent ctl status      # headless control over admin.sock (workers, agents, run, logs -f, pair, policy, pause/panic)
 anyagent pair            # print a fresh pair code
 anyagent wire-mcp ...    # inject the anyagent entry into an MCP config
-anyagent doctor PATH     # validate a worker .env
+anyagent doctor PATH     # validate a worker .env / anyagent.yaml + OS sandbox
 anyagent --help
 ```
 
@@ -272,6 +274,11 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `A2A_PUBLIC_URL` | `http://127.0.0.1:<MCP_PORT>` | Base URL advertised in the Agent Card (set this behind a reverse proxy or LAN host; non-loopback `Host` headers are not reflected). |
 | `A2A_WAIT_MS` | `60000` | How long `SendMessage` waits for the agent before returning a working task (max 120000). |
 | `AGENT_REVIEW` | `changes` | Agent definition pinning. `changes`: an agent whose binary, args, description or capabilities change is hidden until you approve it with `review`. `all`: new agents need review too. `off`: accept changes automatically. |
+| `ANYAGENT_ADMIN_SOCK` | `<hub>/run/admin.sock` | Path to the `0600` Unix Admin Socket serving `/v1/*` + SSE `/v1/events` for `anyagent ctl` |
+| `ANYAGENT_HEADLESS` | — | Set `=1` to skip interactive stdin CLI even on a TTY (non-TTY daemons automatically run headless) |
+| `TLS_CERT_FILE` / `TLS_KEY_FILE` | — | Optional PEM cert + key enabling native `wss://` (gateway) and `https://` (MCP/A2A) |
+| `DISCORD_WEBHOOK_URL` | — | Optional Discord webhook for EventBus approval/quarantine/presence embeds |
+| `SLACK_WEBHOOK_URL` | — | Optional Slack webhook for EventBus Block Kit alerts |
 
 ### A2A (Agent2Agent), opt-in
 
@@ -313,10 +320,13 @@ Agent descriptions become MCP tool descriptions that every connected client feed
 | `PAIR_CODE` | — | One-time pairing code (first run only) |
 | `WS_SECRET` | — | Must match hub if set |
 | `WORKER_NAME` | hostname | Display name |
-| `WORKER_AGENTS` | *required* | JSON array of agent declarations (worker refuses malformed JSON and only spawns locally declared `(binary, args)`) |
+| `ANYAGENT_CONFIG` | `./anyagent.yaml` | Declarative YAML worker config supporting all 4 drivers (`exec`, `pty`, `http`, `mcp-proxy`), `maxConcurrency`, `resourceLock`, and OS `sandbox` (`standard`/`strict`). See [`anyagent.yaml.example`](anyagent.yaml.example). |
+| `HUB_FINGERPRINT` | — | Pinned Hub Ed25519 SHA-256 fingerprint (auto-populated by `anyagent worker join <uri>`) |
+| `REQUIRE_TLS` | `0` | Set `=1` to refuse plaintext `ws://` connections to non-loopback hubs |
+| `WORKER_AGENTS` | *fallback* | Legacy JSON array of agent declarations when `anyagent.yaml` is absent (fails closed on malformed JSON) |
 | `WORKER_ENV_ALLOWLIST` | — | Optional comma-separated extra env vars forwarded to child processes (host secrets are stripped by default) |
 
-Worker also accepts CLI flags: `--hub`, `--pair`, `--secret`, `--name`, `--agents`, `--help`.
+Worker also accepts CLI flags: `join <anyagent://join/...>`, `--config`, `--hub`, `--pair`, `--secret`, `--name`, `--agents`, `--doctor`, `--help`.
 
 ### Agent declaration
 

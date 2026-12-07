@@ -14,6 +14,8 @@
  * changing its story later.
  */
 
+import type { AgentDriver, SandboxLevel } from './types.js';
+
 export const LIMITS = {
   agentName: 64,
   description: 300,
@@ -24,7 +26,13 @@ export const LIMITS = {
   binary: 512,
   arg: 1024,
   args: 64,
+  resourceLock: 64,
+  inputSchemaBytes: 16_384,
 } as const;
+
+const VALID_DRIVERS = new Set<AgentDriver>(['exec', 'pty', 'http', 'mcp-proxy']);
+const VALID_SANDBOXES = new Set<SandboxLevel>(['none', 'standard', 'strict', 'container']);
+const RESOURCE_LOCK_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
 const AGENT_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 
@@ -105,6 +113,11 @@ export interface DeclaredAgentInput {
   description?: unknown;
   capabilities?: unknown;
   contextAware?: unknown;
+  driver?: unknown;
+  concurrency?: unknown;
+  resourceLock?: unknown;
+  sandbox?: unknown;
+  inputSchema?: unknown;
 }
 
 export interface CleanAgent {
@@ -114,6 +127,36 @@ export interface CleanAgent {
   description: string;
   capabilities: string[];
   contextAware: boolean;
+  driver: AgentDriver;
+  concurrency: number;
+  resourceLock: string;
+  sandbox: SandboxLevel;
+  inputSchemaJson: string;
+}
+
+function sanitizeSchemaStrings(node: unknown, depth = 0): unknown {
+  if (depth > 8 || node === null || node === undefined) return node;
+  if (typeof node === 'string') return sanitizeText(node, 512).value;
+  if (Array.isArray(node)) return node.slice(0, 64).map(v => sanitizeSchemaStrings(v, depth + 1));
+  if (typeof node === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node as Record<string, unknown>).slice(0, 64)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      out[k] = sanitizeSchemaStrings(v, depth + 1);
+    }
+    return out;
+  }
+  return node;
+}
+
+function sanitizeInputSchema(input: unknown): { json: string; changed: boolean } | null {
+  if (input === undefined || input === null) return { json: '', changed: false };
+  if (typeof input !== 'object' || Array.isArray(input)) return null;
+  const rawJson = JSON.stringify(input);
+  if (Buffer.byteLength(rawJson, 'utf-8') > LIMITS.inputSchemaBytes) return null;
+  const cleaned = sanitizeSchemaStrings(input);
+  const cleanJson = JSON.stringify(cleaned);
+  return { json: cleanJson, changed: cleanJson !== rawJson };
 }
 
 export interface SanitizeReport {
@@ -183,6 +226,51 @@ export function sanitizeAgents(input: unknown, maxAgents: number): SanitizeRepor
     const caps = sanitizeCapabilities(raw.capabilities);
     if (caps.changed) fields.push('capabilities');
 
+    // Optional Phase 1 multi-driver / concurrency / sandbox / schema fields
+    let driver: AgentDriver = 'exec';
+    if (raw.driver !== undefined) {
+      if (typeof raw.driver !== 'string' || !VALID_DRIVERS.has(raw.driver as AgentDriver)) {
+        report.rejected.push({ name: raw.name, reason: `invalid driver "${String(raw.driver)}"` });
+        continue;
+      }
+      driver = raw.driver as AgentDriver;
+    }
+
+    let sandbox: SandboxLevel = 'standard';
+    if (raw.sandbox !== undefined) {
+      if (typeof raw.sandbox !== 'string' || !VALID_SANDBOXES.has(raw.sandbox as SandboxLevel)) {
+        report.rejected.push({ name: raw.name, reason: `invalid sandbox "${String(raw.sandbox)}"` });
+        continue;
+      }
+      sandbox = raw.sandbox as SandboxLevel;
+    }
+
+    let concurrency = 1;
+    if (raw.concurrency !== undefined) {
+      const n = typeof raw.concurrency === 'number' ? raw.concurrency : Number(raw.concurrency);
+      if (!Number.isFinite(n) || n < 1) {
+        report.rejected.push({ name: raw.name, reason: 'invalid concurrency' });
+        continue;
+      }
+      concurrency = Math.min(32, Math.floor(n));
+    }
+
+    let resourceLock = '';
+    if (raw.resourceLock !== undefined && raw.resourceLock !== '') {
+      if (typeof raw.resourceLock !== 'string' || !RESOURCE_LOCK_RE.test(raw.resourceLock)) {
+        report.rejected.push({ name: raw.name, reason: 'invalid resourceLock' });
+        continue;
+      }
+      resourceLock = raw.resourceLock;
+    }
+
+    const schemaRes = sanitizeInputSchema(raw.inputSchema);
+    if (!schemaRes) {
+      report.rejected.push({ name: raw.name, reason: `invalid inputSchema (must be JSON object <= ${LIMITS.inputSchemaBytes} bytes)` });
+      continue;
+    }
+    if (schemaRes.changed) fields.push('inputSchema');
+
     seen.add(raw.name);
     report.agents.push({
       name: raw.name,
@@ -191,6 +279,11 @@ export function sanitizeAgents(input: unknown, maxAgents: number): SanitizeRepor
       description: desc.value,
       capabilities: caps.value,
       contextAware: raw.contextAware !== false,
+      driver,
+      concurrency,
+      resourceLock,
+      sandbox,
+      inputSchemaJson: schemaRes.json,
     });
     if (fields.length > 0) report.modified.push({ name: raw.name, fields });
   }

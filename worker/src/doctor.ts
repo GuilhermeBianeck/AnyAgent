@@ -17,6 +17,8 @@ import { createRequire } from 'module';
 import { spawnSync } from 'child_process';
 import { lookup } from 'dns';
 import { promisify } from 'util';
+import { loadWorkerYamlIfPresent } from './config.js';
+import { detectSandboxBackend } from './sandbox.js';
 
 const SAFE_BINARY_RE = /^[A-Za-z0-9._/@:+\\-]+$/;
 
@@ -119,67 +121,95 @@ export async function runDoctor(): Promise<number> {
     failed++;
   }
 
-  // 4. WORKER_AGENTS parses + each binary is on PATH
+  // 4. anyagent.yaml (preferred) OR legacy WORKER_AGENTS
+  let yamlCfg: ReturnType<typeof loadWorkerYamlIfPresent> = null;
+  try {
+    yamlCfg = loadWorkerYamlIfPresent();
+    if (yamlCfg) {
+      ok('anyagent.yaml parses', `${yamlCfg.sourcePath} (${yamlCfg.agents.length} agent(s), ${yamlCfg.mcpProxies.length} mcp-proxy, maxConcurrency=${yamlCfg.maxConcurrency})`);
+    }
+  } catch (err) {
+    fail('anyagent.yaml invalid', err instanceof Error ? err.message : String(err));
+    failed++;
+  }
+
   const rawAgents = process.env.WORKER_AGENTS;
-  let declaredAgents: Array<{ name: string; binary: string; args?: string[] }> = [];
-  if (!rawAgents) {
-    fail('WORKER_AGENTS not set', 'the worker has nothing to expose');
+  let declaredAgents: Array<{ name: string; binary: string; driver?: string; args?: string[] }> = [];
+  if (yamlCfg) {
+    declaredAgents = yamlCfg.agents.map(a => ({ name: a.name, binary: a.binary, driver: a.driver, args: a.args }));
+    for (const p of yamlCfg.mcpProxies) {
+      if (p.config.command) {
+        const found = resolveExecutableOnPath(p.config.command);
+        if (found) ok(`mcp-proxy:${p.key} → ${p.config.command}`, found);
+        else { fail(`mcp-proxy:${p.key} → ${p.config.command}`, 'NOT executable on PATH'); failed++; }
+      } else if (p.config.url) {
+        ok(`mcp-proxy:${p.key} → ${p.config.url}`, 'HTTP endpoint');
+      }
+    }
+  } else if (!rawAgents) {
+    fail('Neither anyagent.yaml nor WORKER_AGENTS set', 'the worker has nothing to expose');
     failed++;
   } else {
     try {
-      declaredAgents = JSON.parse(rawAgents) as Array<{ name: string; binary: string; args?: string[] }>;
+      declaredAgents = JSON.parse(rawAgents) as Array<{ name: string; binary: string; driver?: string; args?: string[] }>;
       ok('WORKER_AGENTS parses', `${declaredAgents.length} agent(s)`);
     } catch {
       fail('WORKER_AGENTS is not valid JSON');
       failed++;
       declaredAgents = [];
     }
-    for (const agent of declaredAgents) {
-      const resolved = resolveExecutableOnPath(agent.binary);
-      if (resolved) {
-        ok(`${agent.name} → ${agent.binary}`, resolved);
-      } else {
-        fail(`${agent.name} → ${agent.binary}`, 'NOT executable on PATH (or invalid binary name)');
-        failed++;
-      }
-    }
+  }
 
-    // 4b. If any agent uses ollama, the ollama server must be reachable.
-    // `ollama list` hits the daemon on 127.0.0.1:11434 and exits 0 when it
-    // can connect. Non-zero usually means `ollama serve` isn't running — very
-    // common failure mode where the binary is present but spawns time out.
-    const ollamaModels = declaredAgents
-      .filter(a => a.binary === 'ollama')
-      .map(a => (a.args && a.args.length > 1 ? a.args[1] : undefined))
-      .filter((m): m is string => !!m);
-    if (ollamaModels.length > 0) {
-      const probe = spawnSync('ollama', ['list'], { encoding: 'utf-8', timeout: 3000 });
-      if (probe.status === 0) {
-        const available = probe.stdout
-          .split('\n')
-          .slice(1)
-          .map(line => line.trim().split(/\s+/)[0])
-          .filter(Boolean);
-        ok('ollama server reachable', `${available.length} model(s) installed`);
-        // Cross-check every declared model is actually downloaded locally. A
-        // missing model means the first spawn will stall downloading gigabytes
-        // or fail outright — better to surface it up front.
-        for (const model of ollamaModels) {
-          if (available.includes(model)) {
-            ok(`  ollama model ready`, model);
-          } else {
-            warn(`  ollama model not downloaded`, `run: ollama pull ${model}`);
-          }
+  for (const agent of declaredAgents) {
+    if (agent.driver === 'http' || agent.driver === 'mcp-proxy') {
+      ok(`${agent.name} → [${agent.driver}]`, agent.binary);
+      continue;
+    }
+    const resolved = resolveExecutableOnPath(agent.binary);
+    if (resolved) {
+      ok(`${agent.name} → ${agent.binary}`, resolved);
+    } else {
+      fail(`${agent.name} → ${agent.binary}`, 'NOT executable on PATH (or invalid binary name)');
+      failed++;
+    }
+  }
+
+  // 4b. OS Sandbox capability check (Phase 1)
+  const sbBackend = detectSandboxBackend();
+  if (sbBackend !== 'none') {
+    ok('OS sandbox available', sbBackend);
+  } else {
+    warn('OS sandbox backend unavailable', process.platform === 'linux' ? 'install bubblewrap (bwrap) for standard/strict isolation' : 'unsupported platform');
+  }
+
+  // 4c. If any agent uses ollama CLI, verify daemon reachability.
+  const ollamaModels = declaredAgents
+    .filter(a => a.binary === 'ollama')
+    .map(a => (a.args && a.args.length > 1 ? a.args[1] : undefined))
+    .filter((m): m is string => !!m);
+  if (ollamaModels.length > 0) {
+    const probe = spawnSync('ollama', ['list'], { encoding: 'utf-8', timeout: 3000 });
+    if (probe.status === 0) {
+      const available = probe.stdout
+        .split('\n')
+        .slice(1)
+        .map(line => line.trim().split(/\s+/)[0])
+        .filter(Boolean);
+      ok('ollama server reachable', `${available.length} model(s) installed`);
+      for (const model of ollamaModels) {
+        if (available.includes(model)) {
+          ok(`  ollama model ready`, model);
+        } else {
+          warn(`  ollama model not downloaded`, `run: ollama pull ${model}`);
         }
-      } else {
-        // spawnSync's error.code is not in the base Error typings
-        const errCode = (probe.error as NodeJS.ErrnoException | undefined)?.code;
-        const hint = errCode === 'ENOENT'
-          ? 'ollama binary missing'
-          : 'is `ollama serve` running? (brew services start ollama, or `ollama serve &`)';
-        fail('ollama server unreachable', hint);
-        failed++;
       }
+    } else {
+      const errCode = (probe.error as NodeJS.ErrnoException | undefined)?.code;
+      const hint = errCode === 'ENOENT'
+        ? 'ollama binary missing'
+        : 'is `ollama serve` running? (brew services start ollama, or `ollama serve &`)';
+      fail('ollama server unreachable', hint);
+      failed++;
     }
   }
 

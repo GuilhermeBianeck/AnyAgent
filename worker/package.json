@@ -13,7 +13,8 @@
     "@anyagent/sdk": "file:../sdk",
     "dotenv": "^16.4.5",
     "node-pty": "^1.0.0",
-    "ws": "^8.16.0"
+    "ws": "^8.16.0",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^20.11.5",

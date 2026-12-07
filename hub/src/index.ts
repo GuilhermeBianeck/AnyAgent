@@ -7,8 +7,10 @@ initNetlog();
 import { createBot, sendApprovalPrompt } from './bot.js';
 import { createGateway, onWorkerOnline, onSessionEnd } from './gateway.js';
 import { createMcpServer, onMcpTask, onApprovalPending } from './mcp.js';
-import { hasScopedTokens } from './tokens.js';
+import { hasScopedTokens, flushTokenTouches } from './tokens.js';
 import { startCli } from './cli.js';
+import { startAdminSocket, type AdminSocketHandle } from './admin-socket.js';
+import { startChatPlugins } from './plugins/index.js';
 import { failStaleTasks, clearAllSessions, cleanOldTasks, expireStaleApprovals } from './db.js';
 import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
@@ -37,12 +39,37 @@ const buildInfo = getBuildInfo();
 console.log(`[hub] AnyAgent v${buildInfo.version} on ${buildInfo.node}`);
 emitEvent('hub.started', { detail: `v${buildInfo.version}` });
 
-// Graceful shutdown — let ongoing requests finish
+// Headless Unix Admin Socket (`$ANYAGENT_HUB_DIR/run/admin.sock`, mode 0600) — V1/V2/V14
+let adminHandle: AdminSocketHandle | null = null;
+const useTls = Boolean(process.env.TLS_CERT_FILE && process.env.TLS_KEY_FILE);
+startAdminSocket({ wsPort: WS_PORT, wsSecret: WS_SECRET, useTls })
+  .then((handle) => {
+    adminHandle = handle;
+    console.log(`[hub] Admin socket listening on ${handle.socketPath}`);
+  })
+  .catch((err) => {
+    console.error('[hub] Failed to start admin socket:', err instanceof Error ? err.message : String(err));
+  });
+
+// Modular Chat Plugins (Discord, Slack) subscribed to EventBus (P1.3)
+const chatPluginsPromise = startChatPlugins();
+
+// Graceful shutdown — flush debounced token writes, stop chat plugins, unlink admin.sock
+let shuttingDown = false;
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
   process.on(sig, () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log(`[hub] Received ${sig}, shutting down...`);
+    flushTokenTouches();
     emitEvent('hub.stopped', { detail: sig });
-    setTimeout(() => process.exit(0), 500);
+    void Promise.allSettled([
+      chatPluginsPromise.then(p => p.stopAll()),
+      adminHandle?.close(),
+    ]).finally(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 500).unref();
   });
 }
 
@@ -121,8 +148,13 @@ if (bot) {
   console.log('[hub] Telegram bot disabled (set BOT_TOKEN to enable)');
 }
 
-// CLI always available
-startCli();
+// Interactive stdin CLI only when attached to a real TTY (V1/V2/V14).
+// Headless daemons (systemd/launchd/Docker) are controlled cleanly via `anyagent ctl` over admin.sock.
+if (process.stdin.isTTY && process.env.ANYAGENT_HEADLESS !== '1') {
+  startCli();
+} else {
+  console.log('[hub] Headless mode (no TTY) — control via `anyagent ctl` over admin.sock');
+}
 
 // Daily cleanup
 setInterval(() => cleanOldTasks(30), 24 * 60 * 60 * 1000);

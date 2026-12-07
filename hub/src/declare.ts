@@ -16,13 +16,15 @@
  */
 
 import {
-  updateNodeName, updateNodeDescription, getAllAgents, getNodeById, nodeDisplayAlias,
+  updateNodeName, updateNodeDescription, updateNodeMaxConcurrency, getAllAgents, getNodeById, nodeDisplayAlias,
   getAgentsByNodeIdAnyState, insertDeclaredAgent, updateDeclaredAgent, deleteAgentById,
   definitionHash, rowDefinition, getPendingAgents, getPendingAgentById, approveAgentDefinition,
   rejectAgentDefinition, getAgentPin,
   type AgentDefinition,
 } from './db.js';
 import { emit as emitEvent } from './events.js';
+import { eventBus } from './event-bus.js';
+import { scheduler } from './scheduler.js';
 import { sanitizeAgents, sanitizeText, LIMITS, type SanitizeReport } from './sanitize.js';
 import type { DeclareParams } from './types.js';
 
@@ -45,7 +47,10 @@ export interface DeclareOutcome {
   collisions: Array<{ name: string; otherNodes: string[] }>;
 }
 
-const DEFINITION_FIELDS: Array<keyof AgentDefinition> = ['binary', 'args', 'description', 'capabilities', 'contextAware'];
+const DEFINITION_FIELDS: Array<keyof AgentDefinition> = [
+  'binary', 'args', 'description', 'capabilities', 'contextAware',
+  'driver', 'concurrency', 'resourceLock', 'sandbox', 'inputSchemaJson',
+];
 
 function parseApproved(json: string): AgentDefinition | null {
   if (!json) return null;
@@ -72,6 +77,11 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
     const def: AgentDefinition = {
       binary: a.binary, args: a.args, description: a.description,
       capabilities: a.capabilities, contextAware: a.contextAware,
+      ...(a.driver !== 'exec' ? { driver: a.driver } : {}),
+      ...(a.concurrency !== 1 ? { concurrency: a.concurrency } : {}),
+      ...(a.resourceLock ? { resourceLock: a.resourceLock } : {}),
+      ...(a.sandbox !== 'standard' ? { sandbox: a.sandbox } : {}),
+      ...(a.inputSchemaJson ? { inputSchemaJson: a.inputSchemaJson } : {}),
     };
     const hash = definitionHash(def);
     const row = existing.get(a.name);
@@ -96,6 +106,12 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
             : 're-added agent (AGENT_REVIEW=all)';
           console.warn(`[declare] Agent "${a.name}" on node ${nodeId} quarantined (${detail}). Approve with: review`);
           emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail });
+          eventBus.emit('agent.quarantined', {
+            nodeId,
+            name: a.name,
+            definitionHash: hash,
+            changed: changedAfterRemoval ? changedFields(parseApproved(pin.approved_json), def).map(String) : undefined,
+          });
         }
         continue;
       }
@@ -105,6 +121,7 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
       if (!approve) {
         pending.push(a.name);
         emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail: 'new agent (AGENT_REVIEW=all)' });
+        eventBus.emit('agent.quarantined', { nodeId, name: a.name, definitionHash: hash });
       }
       continue;
     }
@@ -133,6 +150,12 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
       const detail = row.approved_hash === '' ? 'new agent awaiting review' : `changed: ${fields.join(', ') || 'definition'}`;
       console.warn(`[declare] Agent "${a.name}" on node ${nodeId} quarantined (${detail}). Approve with: review`);
       emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail });
+      eventBus.emit('agent.quarantined', {
+        nodeId,
+        name: a.name,
+        definitionHash: hash,
+        changed: fields.map(String),
+      });
     }
   }
 
@@ -188,6 +211,7 @@ export function approvePendingAgent(id: number, expectedHash?: string): PendingR
   const review = getPendingReview(id);
   if (!review || !approveAgentDefinition(id, expectedHash)) return undefined;
   emitEvent('agent.approved', { node_id: review.nodeId, name: review.name, detail: review.changed.join(',') });
+  eventBus.bumpFleetRevision('agent.approved');
   return review;
 }
 
@@ -196,6 +220,7 @@ export function rejectPendingAgent(id: number, expectedHash?: string): PendingRe
   const review = getPendingReview(id);
   if (!review || !rejectAgentDefinition(id, expectedHash)) return undefined;
   emitEvent('agent.rejected', { node_id: review.nodeId, name: review.name, detail: review.changed.join(',') });
+  eventBus.bumpFleetRevision('agent.rejected');
   return review;
 }
 
@@ -210,6 +235,10 @@ export function processDeclaration(nodeId: string, params: DeclareParams): Decla
     const d = sanitizeText(params.description, LIMITS.nodeDescription);
     if (d.changed) emitEvent('worker.metadata_sanitized', { node_id: nodeId, detail: 'node description' });
     if (d.value) updateNodeDescription(nodeId, d.value);
+  }
+  if (typeof params.maxConcurrency === 'number' && Number.isFinite(params.maxConcurrency)) {
+    updateNodeMaxConcurrency(nodeId, params.maxConcurrency);
+    scheduler.setNodeMaxConcurrency(nodeId, params.maxConcurrency);
   }
 
   // ---- Agents ----
@@ -236,6 +265,7 @@ export function processDeclaration(nodeId: string, params: DeclareParams): Decla
   }
 
   const pendingReview = applyAgents(nodeId, report.agents);
+  eventBus.bumpFleetRevision('declare');
 
   const collisions: DeclareOutcome['collisions'] = [];
   for (const a of report.agents) {

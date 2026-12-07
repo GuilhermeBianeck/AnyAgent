@@ -1,7 +1,10 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import { IncomingMessage } from 'http';
+import { createServer as createHttpsServer } from 'https';
+import { readFileSync } from 'fs';
 import { createHash, createPublicKey, randomBytes, verify as cryptoVerify, timingSafeEqual } from 'crypto';
 import { Bot } from 'grammy';
+import { getHubIdentity, signHubNonce } from './hub-identity.js';
 import {
   getPairCode,
   deletePairCode,
@@ -20,9 +23,13 @@ import {
   updateTaskStatus,
   getRunningTasksByNodeId,
   getTask,
+  getTaskByExecutionId,
+  nodeDisplayAlias,
 } from './db.js';
 import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
+import { eventBus } from './event-bus.js';
+import { scheduler } from './scheduler.js';
 import { processDeclaration, MAX_AGENTS_PER_NODE } from './declare.js';
 import { incReconnect, incAuthFailure, setWorkersOnline } from './metrics.js';
 import { cleanTerminalOutput, MAX_RESULT_BYTES } from './output.js';
@@ -37,6 +44,7 @@ import type {
   SpawnResult,
   ExitParams,
   OutputParams,
+  ChunkParams,
   PendingPair,
   ActiveSession,
   DeclareParams,
@@ -132,12 +140,16 @@ function markCompletedByOutput(taskId: string): void {
   }
 }
 
-function appendTtyCapture(nodeId: string, chunk: Buffer): void {
-  const taskId = activeTaskByNode.get(nodeId);
+function appendTtyCapture(nodeId: string, chunk: Buffer, explicitTaskId?: string, stream: 'stdout' | 'stderr' | 'tty' = 'tty', executionId?: string): void {
+  const taskId = explicitTaskId ?? activeTaskByNode.get(nodeId);
   if (!taskId) return;
+  const text = chunk.toString('utf-8');
+  if (text) {
+    eventBus.emit('task.chunk', { taskId, executionId, nodeId, stream, text });
+  }
   const prev = taskTtyCapture.get(taskId) ?? '';
   if (prev.length >= MAX_RAW_TTY_CAPTURE) return;
-  const next = prev + chunk.toString('utf-8');
+  const next = prev + text;
   taskTtyCapture.set(taskId, next.length > MAX_RAW_TTY_CAPTURE ? next.slice(0, MAX_RAW_TTY_CAPTURE) : next);
 }
 
@@ -232,7 +244,7 @@ export function sendSpawn(
   args: string[] = [],
   taskId?: string,
   context?: string,
-  opts?: { agentName?: string; interactive?: boolean },
+  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown> },
 ): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
@@ -247,7 +259,9 @@ export function sendSpawn(
     args,
     agentName: opts?.agentName,
     taskId,
+    executionId: opts?.executionId,
     context,
+    toolArgs: opts?.toolArgs,
     interactive: opts?.interactive,
   };
   sendJson(session.ws, makeRpc('spawn', msg));
@@ -262,6 +276,11 @@ export function disconnectNode(nodeId: string, reason = 'Node revoked'): boolean
   const wsId = nodeMap.get(nodeId);
   nodeMap.delete(nodeId);
   activeTaskByNode.delete(nodeId);
+  const released = scheduler.releaseAllForNode(nodeId);
+  for (const l of released) {
+    const t = pendingKills.get(l.executionId);
+    if (t) { clearTimeout(t); pendingKills.delete(l.executionId); }
+  }
   const killTimer = pendingKills.get(nodeId);
   if (killTimer) {
     clearTimeout(killTimer);
@@ -280,6 +299,8 @@ export function disconnectNode(nodeId: string, reason = 'Node revoked'): boolean
     session.ws.terminate();
   } catch { /* already closed */ }
   refreshWorkerCount();
+  eventBus.emit('worker.presence', { nodeId, online: false, activeSlots: 0 });
+  eventBus.bumpFleetRevision('worker.revoked');
   for (const cb of agentChangeCallbacks) {
     try { cb(); } catch { /* isolate */ }
   }
@@ -356,33 +377,49 @@ export function onStructuredOutput(callback: StructuredOutputCallback): () => vo
 const pendingKills = new Map<string, ReturnType<typeof setTimeout>>();
 const KILL_EXIT_GRACE_MS = 30_000;
 
-/** End a node's active session and let listeners advance its queue. */
-function endActiveSession(nodeId: string, exitCode: number): void {
-  activeTaskByNode.delete(nodeId);
-  clearActiveSession(nodeId);
+/** End an execution slot (or node's single active session) and advance its queue. */
+function endActiveSession(nodeId: string, exitCode: number, opts?: { executionId?: string; taskId?: string }): void {
+  if (opts?.executionId) {
+    scheduler.releaseByExecutionId(opts.executionId);
+  } else if (opts?.taskId) {
+    scheduler.releaseByTaskId(opts.taskId);
+  } else {
+    scheduler.releaseAllForNode(nodeId);
+  }
+
+  const remaining = scheduler.getNodeLeases(nodeId);
+  if (remaining.length === 0) {
+    activeTaskByNode.delete(nodeId);
+    clearActiveSession(nodeId);
+  } else {
+    activeTaskByNode.set(nodeId, remaining[remaining.length - 1].taskId);
+  }
+
   for (const cb of sessionEndCallbacks) {
     try { cb(nodeId, exitCode); } catch { /* isolate */ }
   }
 }
 
 /**
- * Ask a node to kill its running process because its task was cancelled.
+ * Ask a node to kill a running process because its task was cancelled.
+ * When `executionId` is provided, only that slot's execution is targeted.
  * Returns false if the node is not connected.
  */
-export function killForCancel(nodeId: string): boolean {
+export function killForCancel(nodeId: string, executionId?: string): boolean {
   const wsId = nodeMap.get(nodeId);
   const session = wsId ? sessions.get(wsId) : undefined;
   if (!session?.authenticated) return false;
-  sendJson(session.ws, makeRpc('kill', {}));
-  const prev = pendingKills.get(nodeId);
+  sendJson(session.ws, makeRpc('kill', executionId ? { executionId } : {}));
+  const killKey = executionId ?? nodeId;
+  const prev = pendingKills.get(killKey);
   if (prev) clearTimeout(prev);
   const fallback = setTimeout(() => {
-    if (!pendingKills.delete(nodeId)) return;
+    if (!pendingKills.delete(killKey)) return;
     console.warn(`[gateway] No exit from ${nodeId} ${KILL_EXIT_GRACE_MS / 1000}s after kill — ending session`);
-    endActiveSession(nodeId, 137);
+    endActiveSession(nodeId, 137, { executionId });
   }, KILL_EXIT_GRACE_MS);
   fallback.unref();
-  pendingKills.set(nodeId, fallback);
+  pendingKills.set(killKey, fallback);
   return true;
 }
 
@@ -406,21 +443,34 @@ export function createGateway(
   port: number,
   bot: Bot | null,
   allowedUserId: number,
-  wsSecret?: string
+  wsSecret?: string,
+  opts?: { tlsCertFile?: string; tlsKeyFile?: string },
 ): WebSocketServer {
-  const wss = new WebSocketServer({
-    port,
-    maxPayload: 1_048_576, // 1MB max per message
-    verifyClient: ({ origin, req }, done) => {
-      // Reject browser-originated WebSocket upgrades before handshake completes (CSWSH, SEC-14).
-      if (origin || req.headers.origin) {
-        console.warn(`[gateway] Upgrade rejected: unexpected Origin header from ${req.socket.remoteAddress}`);
-        done(false, 403, 'Browser origins are not allowed');
-        return;
-      }
-      done(true);
-    },
-  });
+  const tlsCertFile = opts?.tlsCertFile ?? process.env.TLS_CERT_FILE;
+  const tlsKeyFile = opts?.tlsKeyFile ?? process.env.TLS_KEY_FILE;
+  const verifyClient: NonNullable<ConstructorParameters<typeof WebSocketServer>[0]>['verifyClient'] = ({ origin, req }, done) => {
+    // Reject browser-originated WebSocket upgrades before handshake completes (CSWSH, SEC-14).
+    if (origin || req.headers.origin) {
+      console.warn(`[gateway] Upgrade rejected: unexpected Origin header from ${req.socket.remoteAddress}`);
+      done(false, 403, 'Browser origins are not allowed');
+      return;
+    }
+    done(true);
+  };
+
+  let tlsServer: ReturnType<typeof createHttpsServer> | null = null;
+  let wss: WebSocketServer;
+  if (tlsCertFile && tlsKeyFile) {
+    tlsServer = createHttpsServer({
+      cert: readFileSync(tlsCertFile),
+      key: readFileSync(tlsKeyFile),
+    });
+    wss = new WebSocketServer({ server: tlsServer, maxPayload: 1_048_576, verifyClient });
+    tlsServer.listen(port);
+    wss.on('close', () => { tlsServer?.close(); });
+  } else {
+    wss = new WebSocketServer({ port, maxPayload: 1_048_576, verifyClient });
+  }
 
   wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
     // Reject browser-originated WebSocket upgrades (CSWSH protection, SEC-14).
@@ -525,6 +575,13 @@ export function createGateway(
           if (session.authenticated) {
             const n = getNodeById(disconnectedNodeId);
             emitEvent('worker.offline', { node_id: disconnectedNodeId, name: n?.name });
+            eventBus.emit('worker.presence', {
+              nodeId: disconnectedNodeId,
+              alias: n ? nodeDisplayAlias(n) : undefined,
+              online: false,
+              activeSlots: scheduler.getActiveSlotCount(disconnectedNodeId),
+            });
+            eventBus.bumpFleetRevision('worker.offline');
           }
           refreshWorkerCount();
           for (const cb of agentChangeCallbacks) {
@@ -643,6 +700,7 @@ async function handleMessage(
         publicKey: params.publicKey,
         name: cleanName,
         description: cleanDesc,
+        clientNonce: typeof params.clientNonce === 'string' && params.clientNonce.length <= 128 ? params.clientNonce : undefined,
       });
       deletePairCode(params.code);
 
@@ -685,7 +743,16 @@ async function handleMessage(
       const challenge = randomBytes(32).toString('hex');
       session.challenge = challenge;
       session.nodeId = params.nodeId;
-      sendJson(session.ws, makeRpc('auth_challenge', { challenge }));
+      const hubId = getHubIdentity();
+      const hubSignature = typeof params.clientNonce === 'string' && params.clientNonce.length > 0 && params.clientNonce.length <= 128
+        ? signHubNonce(params.clientNonce)
+        : undefined;
+      sendJson(session.ws, makeRpc('auth_challenge', {
+        challenge,
+        hubPublicKey: hubId.publicKeyHex,
+        hubFingerprint: hubId.fingerprint,
+        ...(hubSignature ? { hubSignature } : {}),
+      }));
       break;
     }
 
@@ -744,20 +811,36 @@ async function handleMessage(
         startHeartbeat(session);
         sendJson(session.ws, makeResult(req.id, { success: true }));
 
-        // Reconcile orphaned running tasks when a worker reconnects after killing
-        // its child process on disconnect — prevents permanent worker wedge (RT-05).
-        const reportedActive = new Set(Array.isArray(params.activeTaskIds) ? params.activeTaskIds : []);
-        const staleRunning = getRunningTasksByNodeId(params.nodeId).filter(t => !reportedActive.has(t.task_id));
+        // Reconcile orphaned running tasks & leases when a worker reconnects (RT-05 / P1.1).
+        const reportedTasks = new Set(Array.isArray(params.activeTaskIds) ? params.activeTaskIds : []);
+        const reportedExecs = new Set(Array.isArray(params.activeExecutions) ? params.activeExecutions : []);
+        scheduler.reconcileNode(params.nodeId, reportedExecs, reportedTasks);
+        const staleRunning = getRunningTasksByNodeId(params.nodeId).filter(
+          t => !reportedTasks.has(t.task_id) && !(t.execution_id && reportedExecs.has(t.execution_id)),
+        );
         if (staleRunning.length > 0) {
           for (const t of staleRunning) {
             taskTtyCapture.delete(t.task_id);
             updateTaskStatus(t.task_id, 'failed', { error: 'Worker disconnected before task completed' });
           }
-          activeTaskByNode.delete(params.nodeId);
-          clearActiveSession(params.nodeId);
+          if (scheduler.getActiveSlotCount(params.nodeId) === 0) {
+            activeTaskByNode.delete(params.nodeId);
+            clearActiveSession(params.nodeId);
+          }
         }
 
+        if (node.max_concurrency && node.max_concurrency > 1) {
+          scheduler.setNodeMaxConcurrency(params.nodeId, node.max_concurrency);
+        }
         emitEvent('worker.online', { node_id: params.nodeId, name: node.name });
+        eventBus.emit('worker.presence', {
+          nodeId: params.nodeId,
+          alias: nodeDisplayAlias(node),
+          online: true,
+          maxConcurrency: scheduler.getNodeMaxConcurrency(params.nodeId),
+          activeSlots: scheduler.getActiveSlotCount(params.nodeId),
+        });
+        eventBus.bumpFleetRevision('worker.online');
         incReconnect();
         refreshWorkerCount();
         for (const cb of workerOnlineCallbacks) {
@@ -779,8 +862,11 @@ async function handleMessage(
       const params = req.params as SpawnResult;
       console.log(`[gateway] spawn_result from node ${session.nodeId}: success=${params.success}`);
       if (!params.success && session.nodeId) {
-        // Mark running tasks as failed
-        const runningTasks = getRunningTasksByNodeId(session.nodeId);
+        const execLease = params.executionId ? scheduler.getLeaseByExecutionId(params.executionId) : undefined;
+        const targetTaskId = params.taskId ?? execLease?.taskId;
+        const runningTasks = targetTaskId
+          ? [getTask(targetTaskId)].filter((t): t is NonNullable<typeof t> => Boolean(t && t.node_id === session.nodeId && t.status === 'running'))
+          : getRunningTasksByNodeId(session.nodeId);
         for (const task of runningTasks) {
           taskTtyCapture.delete(task.task_id);
           updateTaskStatus(task.task_id, 'failed', { error: params.error ?? 'Spawn failed' });
@@ -791,9 +877,21 @@ async function handleMessage(
           const reason = params.error ? `: ${escapeHtml(params.error)}` : '';
           bot?.api.sendMessage(active.chatId, `❌ ${label} failed to start${reason}`, { parse_mode: 'HTML' }).catch(() => {});
         }
-        // Always end active session & notify listeners so queued tasks drain (RT-07).
-        endActiveSession(session.nodeId, 1);
+        // Always end execution slot & notify listeners so queued tasks drain (RT-07).
+        endActiveSession(session.nodeId, 1, { executionId: params.executionId, taskId: targetTaskId });
       }
+      break;
+    }
+
+    case 'chunk': {
+      if (!session.authenticated || !session.nodeId) return;
+      const params = req.params as ChunkParams;
+      if (!params?.taskId || typeof params.text !== 'string') break;
+      const taskForChunk = params.executionId ? getTaskByExecutionId(params.executionId) : getTask(params.taskId);
+      if (!taskForChunk || taskForChunk.node_id !== session.nodeId || taskForChunk.status !== 'running') break;
+      const stream = params.stream === 'stderr' || params.stream === 'tty' ? params.stream : 'stdout';
+      appendTtyCapture(session.nodeId, Buffer.from(params.text, 'utf-8'), taskForChunk.task_id, stream, params.executionId);
+      touchSession(session.nodeId);
       break;
     }
 
@@ -802,30 +900,36 @@ async function handleMessage(
       const params = req.params as ExitParams;
       console.log(`[gateway] exit from node ${session.nodeId}: code=${params.code}`);
       if (session.nodeId) {
-        // Exit of a process we killed because its task was cancelled: the task
-        // is already 'cancelled'; just end the session so the queue advances.
-        const killTimer = pendingKills.get(session.nodeId);
-        if (killTimer) {
-          clearTimeout(killTimer);
-          pendingKills.delete(session.nodeId);
-          endActiveSession(session.nodeId, params.code);
+        const execLease = params.executionId ? scheduler.getLeaseByExecutionId(params.executionId) : undefined;
+        const resolvedTaskId = params.taskId ?? execLease?.taskId;
+        const killKey = params.executionId && pendingKills.has(params.executionId)
+          ? params.executionId
+          : (pendingKills.has(session.nodeId) ? session.nodeId : undefined);
+        if (killKey) {
+          const killTimer = pendingKills.get(killKey);
+          if (killTimer) clearTimeout(killTimer);
+          pendingKills.delete(killKey);
+          endActiveSession(session.nodeId, params.code, { executionId: params.executionId, taskId: resolvedTaskId });
           break;
         }
         // SDK exit-race guard: if a worker sends `exit` with a taskId that
         // already finished via structured `output(result/error)`, OR if the
-        // node currently has a DIFFERENT active task running, ignore the stale exit.
+        // node currently has a DIFFERENT active task running on the single slot,
+        // ignore the stale exit.
+        if (resolvedTaskId && recentlyCompletedByOutput.has(resolvedTaskId)) {
+          recentlyCompletedByOutput.delete(resolvedTaskId);
+          // Still release the lease if somehow lingering
+          if (params.executionId) scheduler.releaseByExecutionId(params.executionId);
+          break;
+        }
         const currentTaskId = activeTaskByNode.get(session.nodeId);
-        if (params.taskId && recentlyCompletedByOutput.has(params.taskId)) {
-          recentlyCompletedByOutput.delete(params.taskId);
+        if (resolvedTaskId && !execLease && currentTaskId && resolvedTaskId !== currentTaskId && scheduler.getNodeMaxConcurrency(session.nodeId) <= 1) {
           break;
         }
-        if (params.taskId && currentTaskId && params.taskId !== currentTaskId) {
-          break;
-        }
-        // Also guard legacy workers omitting params.taskId: if no running tasks
-        // exist on this node, do not touch anything.
-        const runningTasks = getRunningTasksByNodeId(session.nodeId);
-        if (runningTasks.length === 0 && !getActiveSession(session.nodeId)) {
+        const runningTasks = resolvedTaskId
+          ? [getTask(resolvedTaskId)].filter((t): t is NonNullable<typeof t> => Boolean(t && t.node_id === session.nodeId && t.status === 'running'))
+          : getRunningTasksByNodeId(session.nodeId);
+        if (runningTasks.length === 0 && !getActiveSession(session.nodeId) && !execLease) {
           break;
         }
 
@@ -835,10 +939,8 @@ async function handleMessage(
           const codeStr = params.code === 0 ? 'normally' : `with code ${params.code}`;
           bot?.api.sendMessage(active.chatId, `${label} exited ${codeStr}.`, { parse_mode: 'HTML' }).catch(() => {});
         }
-        // Mark running tasks on this node as complete/failed, saving captured
-        // cleaned PTY output so stock workers return real results to MCP/A2A (V13).
+        // Mark matching running task(s) on this node as complete/failed, saving captured output (V13).
         for (const task of runningTasks) {
-          if (params.taskId && task.task_id !== params.taskId) continue;
           const captured = consumeTtyCapture(task.task_id);
           if (params.code === 0) {
             updateTaskStatus(task.task_id, 'complete', captured !== undefined ? { result_summary: captured } : undefined);
@@ -849,7 +951,7 @@ async function handleMessage(
             });
           }
         }
-        endActiveSession(session.nodeId, params.code);
+        endActiveSession(session.nodeId, params.code, { executionId: params.executionId, taskId: resolvedTaskId });
       }
       break;
     }
@@ -864,9 +966,9 @@ async function handleMessage(
       }
       // Strictly verify the task exists, belongs to this worker, AND is actively
       // running — blocks forging pending_approval/queued/historical tasks (SEC-12).
-      const taskForOutput = getTask(params.taskId);
-      if (!taskForOutput) {
-        console.warn(`[gateway] Node ${session.nodeId} sent output for unknown task ${params.taskId}, ignoring`);
+      const taskForOutput = params.executionId ? getTaskByExecutionId(params.executionId) : getTask(params.taskId);
+      if (!taskForOutput || taskForOutput.task_id !== params.taskId) {
+        console.warn(`[gateway] Node ${session.nodeId} sent output for unknown/mismatched task ${params.taskId}, ignoring`);
         break;
       }
       if (taskForOutput.node_id !== session.nodeId) {
@@ -889,14 +991,35 @@ async function handleMessage(
         taskTtyCapture.delete(params.taskId);
         markCompletedByOutput(params.taskId);
         updateTaskStatus(params.taskId, 'failed', { error: message });
+      } else if (params.type === 'status') {
+        const payload = params.payload as { text?: string };
+        eventBus.emit('task.progress', {
+          taskId: params.taskId,
+          executionId: params.executionId,
+          nodeId: session.nodeId,
+          statusText: typeof payload.text === 'string' ? payload.text : undefined,
+        });
+      } else if (params.type === 'progress') {
+        const payload = params.payload as { current?: number; total?: number; label?: string };
+        eventBus.emit('task.progress', {
+          taskId: params.taskId,
+          executionId: params.executionId,
+          nodeId: session.nodeId,
+          current: typeof payload.current === 'number' ? payload.current : undefined,
+          total: typeof payload.total === 'number' ? payload.total : undefined,
+          label: typeof payload.label === 'string' ? payload.label : undefined,
+        });
       }
       // Forward to callback (bot.ts / mcp progress / cli)
       for (const cb of structuredOutputCallbacks) {
         try { cb(session.nodeId, params); } catch { /* isolate */ }
       }
-      // Clear session and process queue on terminal output types
+      // Release execution slot and process queue on terminal output types
       if (params.type === 'result' || params.type === 'error') {
-        endActiveSession(session.nodeId, params.type === 'result' ? 0 : 1);
+        endActiveSession(session.nodeId, params.type === 'result' ? 0 : 1, {
+          executionId: params.executionId ?? taskForOutput.execution_id ?? undefined,
+          taskId: params.taskId,
+        });
       }
       break;
     }
@@ -953,8 +1076,18 @@ export function approvePair(connId: string): string | null {
     session.authenticated = true;
     nodeMap.set(nodeId, connId);
     startHeartbeat(session);
-    sendJson(session.ws, makeRpc('pair_result', { nodeId, success: true }));
+    const hubId = getHubIdentity();
+    const hubSignature = pending.clientNonce ? signHubNonce(pending.clientNonce) : undefined;
+    sendJson(session.ws, makeRpc('pair_result', {
+      nodeId,
+      success: true,
+      hubPublicKey: hubId.publicKeyHex,
+      hubFingerprint: hubId.fingerprint,
+      ...(hubSignature ? { hubSignature } : {}),
+    }));
     emitEvent('worker.online', { node_id: nodeId, name: pending.name, detail: 'paired' });
+    eventBus.emit('worker.presence', { nodeId, online: true, maxConcurrency: 1, activeSlots: 0 });
+    eventBus.bumpFleetRevision('worker.paired');
     refreshWorkerCount();
     for (const cb of workerOnlineCallbacks) {
       try { cb(nodeId); } catch { /* isolate */ }

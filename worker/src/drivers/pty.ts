@@ -1,0 +1,58 @@
+/**
+ * Driver 2: `pty` (Interactive Terminal Driver — Phase 1, P1.2).
+ *
+ * Wraps hardened `spawnTerminal()` (`node-pty`, `spawn-helper` +x repair,
+ * process-group `SIGTERM -> SIGKILL`), supports `resize`, and honors
+ * `interactive: true` (never sends premature Ctrl+D EOF on attached sessions).
+ */
+
+import { spawnTerminal } from '../terminal.js';
+import type { LocalAgentConfig } from '../config.js';
+import type { DriverCallbacks, DriverHandle } from './types.js';
+
+export interface PtySpawnOptions {
+  agent: LocalAgentConfig;
+  taskId?: string;
+  executionId?: string;
+  context?: string;
+  interactive?: boolean;
+  killGraceMs?: number;
+}
+
+export function spawnPtyDriver(opts: PtySpawnOptions, cb: DriverCallbacks): DriverHandle {
+  const { agent, taskId, executionId, context, interactive } = opts;
+  const session = spawnTerminal(
+    agent.binary,
+    [...agent.args],
+    (buf: Buffer) => {
+      cb.onRawOutput?.(buf);
+      cb.onChunk('tty', buf.toString('utf-8'));
+    },
+    (code: number) => {
+      cb.onExit(code);
+    },
+    {
+      envAllowlist: agent.envAllowlist,
+      cwd: agent.cwd,
+      killGraceMs: opts.killGraceMs,
+    },
+  );
+
+  cb.onSpawned(session.pid);
+
+  if (context) {
+    session.write(context + '\n');
+    if (!interactive) {
+      session.write('\x04');
+    }
+  }
+
+  return {
+    executionId,
+    taskId,
+    pid: session.pid,
+    kill: () => session.kill(),
+    write: (data: string) => session.write(data),
+    resize: (cols: number, rows: number) => session.resize(cols, rows),
+  };
+}

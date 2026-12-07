@@ -1,0 +1,484 @@
+/**
+ * Headless Unix Admin Socket Server (`$ANYAGENT_HUB_DIR/run/admin.sock`, mode 0600).
+ *
+ * Exposes a versioned `/v1/*` JSON Admin API + `/v1/events` SSE stream so:
+ *   1. `anyagent ctl` operates the Hub cleanly without stdin/TTY coupling (V1/V2/V14).
+ *   2. Modular Chat Plugins & Phase 4's Operator Console share one control plane.
+ */
+
+import { createServer, type IncomingMessage, type ServerResponse, type Server } from 'http';
+import { existsSync, mkdirSync, unlinkSync, chmodSync } from 'fs';
+import { dirname } from 'path';
+import { adminSocketPath } from './paths.js';
+import { getBuildInfo } from './build-info.js';
+import { getHubIdentity } from './hub-identity.js';
+import { createJoinOffer } from './join.js';
+import { eventBus } from './event-bus.js';
+import { scheduler } from './scheduler.js';
+import { recentAudit } from './audit.js';
+import {
+  getAllNodes, getNodeById, getAllAgents, getAgentByNameAndAlias, nodeDisplayAlias,
+  insertTask, getTask, getRecentTasks, getPendingApprovalTasks, getApprovalMode, setApprovalMode,
+} from './db.js';
+import {
+  createTaskId, findAgentByCapability, resolveShortFormAgent, startAgentForTask,
+  waitForTerminal, cancelTask, handleApprovalDecision, revokeWorker,
+  isHubPaused, setHubPaused, panicStopAll,
+  listApprovalPolicies, insertApprovalPolicy, deleteApprovalPolicy,
+} from './manager.js';
+import { isNodeOnline } from './gateway.js';
+import { listPendingReviews, approvePendingAgent, rejectPendingAgent } from './declare.js';
+import { createToken, listTokens, revokeToken, TokenError } from './tokens.js';
+import type { PolicyAction, TaskSource } from './types.js';
+
+const MAX_BODY_BYTES = 1_048_576;
+
+export interface AdminSocketOptions {
+  socketPath?: string;
+  wsPort?: number;
+  wsSecret?: string;
+  useTls?: boolean;
+}
+
+export interface AdminSocketHandle {
+  socketPath: string;
+  server: Server;
+  close(): Promise<void>;
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  if (res.headersSent || res.destroyed) return;
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk as Uint8Array);
+    total += buf.length;
+    if (total > MAX_BODY_BYTES) throw new Error('Body too large');
+    chunks.push(buf);
+  }
+  const raw = Buffer.concat(chunks).toString('utf-8').trim();
+  if (!raw) return {};
+  const parsed = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Expected JSON object body');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<AdminSocketHandle> {
+  const sockPath = opts.socketPath ?? adminSocketPath();
+  const wsPort = opts.wsPort ?? parseInt(process.env.WS_PORT ?? '8080', 10);
+  const wsSecret = opts.wsSecret ?? process.env.WS_SECRET;
+  const useTls = opts.useTls ?? Boolean(process.env.TLS_CERT_FILE && process.env.TLS_KEY_FILE);
+
+  mkdirSync(dirname(sockPath), { recursive: true, mode: 0o700 });
+  if (existsSync(sockPath)) {
+    try { unlinkSync(sockPath); } catch { /* ignore stale unlink race */ }
+  }
+
+  const sseClients = new Set<ServerResponse>();
+
+  const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+    const method = req.method ?? 'GET';
+    const urlObj = new URL(req.url ?? '/', 'http://localhost');
+    const pathname = urlObj.pathname;
+
+    try {
+      // --- SSE live event stream ---
+      if (method === 'GET' && pathname === '/v1/events') {
+        res.writeHead(200, {
+          'Content-Type': 'text/event-stream',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+        });
+        res.write(`event: connected\ndata: ${JSON.stringify({ fleetRevision: eventBus.getFleetRevision() })}\n\n`);
+        sseClients.add(res);
+        const unsub = eventBus.onAny((env) => {
+          if (res.destroyed) return;
+          res.write(`event: ${env.event}\ndata: ${JSON.stringify(env)}\n\n`);
+        });
+        const keepalive = setInterval(() => {
+          if (!res.destroyed) res.write(': keepalive\n\n');
+        }, 15_000);
+        keepalive.unref();
+        req.on('close', () => {
+          clearInterval(keepalive);
+          unsub();
+          sseClients.delete(res);
+        });
+        return;
+      }
+
+      // --- Health & Status ---
+      if (method === 'GET' && pathname === '/v1/health') {
+        const nodes = getAllNodes();
+        const onlineCount = nodes.filter(n => isNodeOnline(n.node_id)).length;
+        sendJson(res, 200, {
+          ok: true,
+          version: getBuildInfo().version,
+          paused: isHubPaused(),
+          fleetRevision: eventBus.getFleetRevision(),
+          hubFingerprint: getHubIdentity().fingerprint,
+          workersOnline: onlineCount,
+          workersTotal: nodes.length,
+          activeLeases: scheduler.getAllLeases().length,
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/status') {
+        const nodes = getAllNodes();
+        const workers = nodes.map(n => ({
+          nodeId: n.node_id,
+          alias: nodeDisplayAlias(n),
+          name: n.name,
+          description: n.description,
+          online: isNodeOnline(n.node_id),
+          maxConcurrency: scheduler.getNodeMaxConcurrency(n.node_id),
+          activeSlots: scheduler.getActiveSlotCount(n.node_id),
+        }));
+        sendJson(res, 200, {
+          version: getBuildInfo().version,
+          paused: isHubPaused(),
+          approvalMode: getApprovalMode(0),
+          fleetRevision: eventBus.getFleetRevision(),
+          hubFingerprint: getHubIdentity().fingerprint,
+          workers,
+          agentsCount: getAllAgents().length,
+          pendingApprovals: getPendingApprovalTasks(20).length,
+          pendingReviews: listPendingReviews().length,
+          activeLeases: scheduler.getAllLeases(),
+        });
+        return;
+      }
+
+      // --- Workers ---
+      if (method === 'GET' && pathname === '/v1/workers') {
+        const workers = getAllNodes().map(n => ({
+          nodeId: n.node_id,
+          alias: nodeDisplayAlias(n),
+          name: n.name,
+          description: n.description,
+          online: isNodeOnline(n.node_id),
+          maxConcurrency: scheduler.getNodeMaxConcurrency(n.node_id),
+          activeSlots: scheduler.getActiveSlotCount(n.node_id),
+          leases: scheduler.getNodeLeases(n.node_id),
+          createdAt: n.created_at,
+        }));
+        sendJson(res, 200, { workers });
+        return;
+      }
+
+      const revokeWorkerMatch = pathname.match(/^\/v1\/workers\/([^/]+)\/revoke$/);
+      if (method === 'POST' && revokeWorkerMatch) {
+        const nodeId = decodeURIComponent(revokeWorkerMatch[1]);
+        const ok = revokeWorker(nodeId);
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true, nodeId } : { error: 'Worker not found' });
+        return;
+      }
+
+      // --- Agents ---
+      if (method === 'GET' && pathname === '/v1/agents') {
+        const agents = getAllAgents().map(a => {
+          const node = getNodeById(a.node_id);
+          return {
+            id: a.id,
+            name: a.name,
+            nodeId: a.node_id,
+            nodeAlias: node ? nodeDisplayAlias(node) : a.node_id.slice(0, 12),
+            driver: a.driver ?? 'exec',
+            binary: a.binary,
+            description: a.description,
+            capabilities: JSON.parse(a.capabilities || '[]'),
+            concurrency: a.concurrency ?? 1,
+            resourceLock: a.resource_lock || undefined,
+            sandbox: a.sandbox ?? 'standard',
+            online: isNodeOnline(a.node_id),
+            trusted: a.trusted === 1,
+          };
+        });
+        sendJson(res, 200, { agents });
+        return;
+      }
+
+      // --- Tasks ---
+      if (method === 'GET' && pathname === '/v1/tasks') {
+        const limit = Math.max(1, Math.min(200, parseInt(urlObj.searchParams.get('limit') ?? '20', 10) || 20));
+        sendJson(res, 200, { tasks: getRecentTasks(limit) });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/tasks') {
+        const body = await readJsonBody(req);
+        const intent = typeof body.intent === 'string' ? body.intent.trim() : '';
+        if (!intent) {
+          sendJson(res, 400, { error: 'Missing required "intent" string' });
+          return;
+        }
+        const agentSpec = typeof body.agent === 'string' ? body.agent.trim() : '';
+        const surface = (typeof body.surface === 'string' ? body.surface : 'ctl') as TaskSource;
+        const timeoutMs = typeof body.timeoutMs === 'number' ? Math.max(0, Math.min(600_000, body.timeoutMs)) : 0;
+
+        let agent;
+        let routingMethod: 'explicit' | 'matched' | 'single' | 'user_selected' = 'explicit';
+        if (!agentSpec || agentSpec === 'route') {
+          const routed = findAgentByCapability(intent);
+          agent = routed.agent ?? routed.agents?.[0];
+          routingMethod = routed.method === 'single' ? 'single' : 'matched';
+          if (!agent) {
+            sendJson(res, 503, { error: 'No online agents available' });
+            return;
+          }
+        } else if (agentSpec.includes('@')) {
+          const at = agentSpec.lastIndexOf('@');
+          agent = getAgentByNameAndAlias(agentSpec.slice(0, at), agentSpec.slice(at + 1));
+          if (!agent) {
+            sendJson(res, 404, { error: `Agent "${agentSpec}" not found` });
+            return;
+          }
+        } else {
+          agent = resolveShortFormAgent(agentSpec);
+          if (!agent) {
+            sendJson(res, 404, { error: `Agent "${agentSpec}" not found` });
+            return;
+          }
+        }
+
+        const taskId = createTaskId();
+        insertTask(taskId, surface, intent, -1, 0, undefined, { principalId: `admin:${surface}`, surface });
+        const start = startAgentForTask(agent, taskId, intent, -1, routingMethod, {
+          source: surface,
+          principalId: `admin:${surface}`,
+          allowContext: true,
+        });
+
+        if (timeoutMs > 0 && (start.outcome === 'started' || start.outcome === 'queued')) {
+          const finished = await waitForTerminal(taskId, timeoutMs);
+          sendJson(res, 200, { ...start, task: finished ?? getTask(taskId) });
+          return;
+        }
+        sendJson(res, start.outcome === 'offline' || start.outcome === 'failed' || start.outcome === 'queue_full' ? 409 : 200, {
+          ...start,
+          task: getTask(taskId),
+        });
+        return;
+      }
+
+      const taskCancelMatch = pathname.match(/^\/v1\/tasks\/([^/]+)\/cancel$/);
+      if (method === 'POST' && taskCancelMatch) {
+        const id = decodeURIComponent(taskCancelMatch[1]);
+        const result = cancelTask(id, 'ctl');
+        sendJson(res, result.ok ? 200 : 400, result);
+        return;
+      }
+
+      const taskApproveMatch = pathname.match(/^\/v1\/tasks\/([^/]+)\/approve$/);
+      if (method === 'POST' && taskApproveMatch) {
+        const id = decodeURIComponent(taskApproveMatch[1]);
+        const body = await readJsonBody(req);
+        const decision = body.decision === 'deny' || body.decision === 'trust' ? body.decision : 'approve';
+        const resDec = handleApprovalDecision(id, decision);
+        if (!resDec.ok) {
+          sendJson(res, 404, { error: 'Pending approval task not found' });
+          return;
+        }
+        let started = null;
+        if ((decision === 'approve' || decision === 'trust') && resDec.agent && resDec.task) {
+          started = startAgentForTask(resDec.agent, resDec.task.task_id, resDec.task.intent, resDec.task.chat_id ?? 0, resDec.task.routing_method ?? 'explicit', {
+            source: resDec.task.source,
+            tokenLabel: resDec.task.token_label,
+          });
+        }
+        sendJson(res, 200, { ok: true, decision, taskId: id, started });
+        return;
+      }
+
+      const taskGetMatch = pathname.match(/^\/v1\/tasks\/([^/]+)$/);
+      if (method === 'GET' && taskGetMatch) {
+        const id = decodeURIComponent(taskGetMatch[1]);
+        const task = getTask(id);
+        sendJson(res, task ? 200 : 404, task ? { task } : { error: 'Task not found' });
+        return;
+      }
+
+      // --- Approvals & Declarative Policies ---
+      if (method === 'GET' && pathname === '/v1/approvals') {
+        sendJson(res, 200, {
+          mode: getApprovalMode(0),
+          pending: getPendingApprovalTasks(50),
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/approvals/mode') {
+        const body = await readJsonBody(req);
+        const mode = body.mode;
+        if (mode !== 'off' && mode !== 'mcp' && mode !== 'always') {
+          sendJson(res, 400, { error: 'mode must be off | mcp | always' });
+          return;
+        }
+        setApprovalMode(0, mode);
+        sendJson(res, 200, { ok: true, mode });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/policies') {
+        sendJson(res, 200, { policies: listApprovalPolicies() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/policies') {
+        const body = await readJsonBody(req);
+        const action = body.action as PolicyAction;
+        if (action !== 'allow' && action !== 'require_approval' && action !== 'deny') {
+          sendJson(res, 400, { error: 'action must be allow | require_approval | deny' });
+          return;
+        }
+        const created = insertApprovalPolicy({
+          priority: typeof body.priority === 'number' ? body.priority : 100,
+          surface: typeof body.surface === 'string' && body.surface ? body.surface : '*',
+          agentPattern: typeof body.agentPattern === 'string' && body.agentPattern ? body.agentPattern : '*',
+          principalPattern: typeof body.principalPattern === 'string' && body.principalPattern ? body.principalPattern : '*',
+          action,
+          description: typeof body.description === 'string' ? body.description : '',
+        });
+        sendJson(res, 201, { policy: created });
+        return;
+      }
+
+      const policyDeleteMatch = pathname.match(/^\/v1\/policies\/(\d+)$/);
+      if (method === 'DELETE' && policyDeleteMatch) {
+        const ok = deleteApprovalPolicy(parseInt(policyDeleteMatch[1], 10));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Policy not found' });
+        return;
+      }
+
+      // --- Quarantine Reviews ---
+      if (method === 'GET' && pathname === '/v1/reviews') {
+        sendJson(res, 200, { reviews: listPendingReviews() });
+        return;
+      }
+
+      const reviewActionMatch = pathname.match(/^\/v1\/reviews\/(\d+)\/(approve|reject)$/);
+      if (method === 'POST' && reviewActionMatch) {
+        const id = parseInt(reviewActionMatch[1], 10);
+        const action = reviewActionMatch[2];
+        const body = await readJsonBody(req);
+        const expectedHash = typeof body.definitionHash === 'string' ? body.definitionHash : undefined;
+        const result = action === 'approve'
+          ? approvePendingAgent(id, expectedHash)
+          : rejectPendingAgent(id, expectedHash);
+        sendJson(res, result ? 200 : 409, result ? { ok: true, review: result } : { error: 'Review not found or definition hash changed' });
+        return;
+      }
+
+      // --- Pairing / Single-URI Join ---
+      if (method === 'POST' && pathname === '/v1/pair') {
+        const body = await readJsonBody(req);
+        const defaultScheme = useTls ? 'wss' : 'ws';
+        const hubUrl = typeof body.hubUrl === 'string' && body.hubUrl.trim()
+          ? body.hubUrl.trim()
+          : `${defaultScheme}://127.0.0.1:${wsPort}`;
+        const offer = createJoinOffer(hubUrl, {
+          wsSecret: typeof body.wsSecret === 'string' ? body.wsSecret : wsSecret,
+          expiresMinutes: typeof body.expiresMinutes === 'number' ? body.expiresMinutes : 10,
+        });
+        sendJson(res, 200, {
+          code: offer.code,
+          uri: offer.uri,
+          hubFingerprint: offer.hubFingerprint,
+          expiresAt: offer.expiresAt.toISOString(),
+        });
+        return;
+      }
+
+      // --- Scoped MCP Tokens ---
+      if (method === 'GET' && pathname === '/v1/tokens') {
+        sendJson(res, 200, { tokens: listTokens() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/tokens') {
+        const body = await readJsonBody(req);
+        const label = typeof body.label === 'string' ? body.label.trim() : '';
+        const agents = Array.isArray(body.agents) ? body.agents.map(String) : undefined;
+        const readonly = body.readonly === true;
+        const allowContext = body.allowContext === true;
+        try {
+          const created = createToken(label, { agents, readonly, allowContext });
+          sendJson(res, 201, created);
+        } catch (err) {
+          sendJson(res, err instanceof TokenError ? 400 : 500, { error: err instanceof Error ? err.message : String(err) });
+        }
+        return;
+      }
+
+      const tokenDeleteMatch = pathname.match(/^\/v1\/tokens\/([^/]+)$/);
+      if (method === 'DELETE' && tokenDeleteMatch) {
+        const label = decodeURIComponent(tokenDeleteMatch[1]);
+        const ok = revokeToken(label);
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true, label } : { error: 'Token not found' });
+        return;
+      }
+
+      // --- Audit ---
+      if (method === 'GET' && pathname === '/v1/audit') {
+        const limit = Math.max(1, Math.min(500, parseInt(urlObj.searchParams.get('limit') ?? '50', 10) || 50));
+        sendJson(res, 200, { records: recentAudit(limit) });
+        return;
+      }
+
+      // --- Pause / Resume / Panic ---
+      if (method === 'POST' && pathname === '/v1/pause') {
+        setHubPaused(true);
+        sendJson(res, 200, { ok: true, paused: true });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/resume') {
+        setHubPaused(false);
+        sendJson(res, 200, { ok: true, paused: false });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/panic') {
+        const result = panicStopAll('admin-socket');
+        sendJson(res, 200, { ok: true, paused: true, ...result });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Unknown admin route: ${method} ${pathname}` });
+    } catch (err) {
+      sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, () => {
+      server.off('error', reject);
+      try { chmodSync(sockPath, 0o600); } catch { /* ignore on non-POSIX */ }
+      resolve();
+    });
+  });
+
+  return {
+    socketPath: sockPath,
+    server,
+    async close() {
+      for (const client of sseClients) {
+        try { client.end(); } catch { /* ignore */ }
+      }
+      sseClients.clear();
+      await new Promise<void>(r => server.close(() => r()));
+      if (existsSync(sockPath)) {
+        try { unlinkSync(sockPath); } catch { /* ignore */ }
+      }
+    },
+  };
+}

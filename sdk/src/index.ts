@@ -3,6 +3,8 @@ export type { WorkerClient, WorkerEvents, SpawnHandler, KillHandler, ResizeHandl
 export type {
   JsonRpcRequest,
   JsonRpcResponse,
+  AgentDriver,
+  SandboxLevel,
   AgentDef,
   WorkerConfig,
   DeclareParams,
@@ -14,6 +16,7 @@ export type {
   AuthResult,
   SpawnParams,
   SpawnResult,
+  ChunkParams,
   OutputParams,
   OutputType,
   StatusPayload,
@@ -21,6 +24,7 @@ export type {
   ResultPayload,
   ErrorPayload,
   ResizeParams,
+  KillParams,
   ExitParams,
 } from './types.js';
 export { PROTOCOL_VERSION } from './types.js';

@@ -62,6 +62,11 @@ async function main(): Promise<number> {
       return await runQuickstart(rest);
     }
 
+    case 'ctl': {
+      const { runCtl } = await import('./commands/ctl.js');
+      return await runCtl(rest);
+    }
+
     case 'doctor': {
       const { runDoctor } = await import('./commands/doctor.js');
       return await runDoctor(rest);
@@ -100,8 +105,9 @@ USAGE
   anyagent <command> [options]
 
 COMMANDS
-  hub                  Start the hub server (ws on :8080, MCP on :3000)
-  worker               Start the worker (connects to a hub)
+  hub                  Start the hub server (ws on :8080, MCP on :3000, admin.sock)
+  worker               Start the worker (connects to a hub; supports 'worker join <uri>')
+  ctl                  Control a running hub headlessly via admin.sock
   quickstart           Start hub + local worker + wire MCP client config
   pair                 Print a fresh pair code and exit
   wire-mcp             Inject the anyagent entry into ~/.claude.json (or --config <file>)

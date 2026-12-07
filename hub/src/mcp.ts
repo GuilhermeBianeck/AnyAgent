@@ -1,4 +1,6 @@
 import { createServer, IncomingMessage, ServerResponse, Server } from 'http';
+import { createServer as createHttpsServer } from 'https';
+import { readFileSync } from 'fs';
 // MCP SDK v2: serves 2026-07-28 (stateless core) clients natively and older
 // (2025-11-25 and earlier) clients through its stateless legacy fallback (AR-7).
 import { McpServer, createMcpHandler, type ToolAnnotations, type ServerContext, type AuthInfo } from '@modelcontextprotocol/server';
@@ -219,7 +221,7 @@ function aliasOf(agent: AgentRow): string {
 
 const taskOutOfScope = taskOutOfScopeFor;
 
-async function handleToolCall(scope: TokenScope, agentName: string, intent: string, timeoutMs: number | undefined, routingMethod: 'matched' | 'explicit', options?: { explicitAlias?: string; progress?: ProgressFn }): Promise<ToolResult> {
+async function handleToolCall(scope: TokenScope, agentName: string, intent: string, timeoutMs: number | undefined, routingMethod: 'matched' | 'explicit', options?: { explicitAlias?: string; progress?: ProgressFn; toolArgs?: Record<string, unknown> }): Promise<ToolResult> {
   const { getAgentByNameAndAlias } = await import('./db.js');
   // If the caller targeted a specific node via `anyagent_<name>_<alias>`, resolve
   // it that way — never collapse the collision to some other node.
@@ -246,6 +248,7 @@ async function handleToolCall(scope: TokenScope, agentName: string, intent: stri
     tokenLabel: scope.token,
     allowContext: scope.allowContext === true,
     source: 'mcp',
+    toolArgs: options?.toolArgs,
   });
 
   // Notify via callback
@@ -604,12 +607,13 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
         annotations: RUNS_AGENT,
         inputSchema: {
           intent: z.string().describe('What you want this agent to do'),
+          arguments: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON arguments (for mcp-proxy or http tools)'),
           timeout_ms: timeoutParam,
         },
         outputSchema: taskOutputShape,
       },
-      reg.handler(toolName, async ({ intent, timeout_ms }: { intent: string; timeout_ms?: number }, extra) => {
-        return handleToolCall(scope, name, intent, timeout_ms, 'explicit', { progress: progressReporter(extra) });
+      reg.handler(toolName, async ({ intent, arguments: toolArgs, timeout_ms }: { intent: string; arguments?: Record<string, unknown>; timeout_ms?: number }, extra) => {
+        return handleToolCall(scope, name, intent, timeout_ms, 'explicit', { progress: progressReporter(extra), toolArgs });
       })
     );
   }
@@ -633,12 +637,13 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
         annotations: RUNS_AGENT,
         inputSchema: {
           intent: z.string().describe('What you want this agent to do'),
+          arguments: z.record(z.string(), z.unknown()).optional().describe('Optional structured JSON arguments (for mcp-proxy or http tools)'),
           timeout_ms: timeoutParam,
         },
         outputSchema: taskOutputShape,
       },
-      reg.handler(toolName, async ({ intent, timeout_ms }: { intent: string; timeout_ms?: number }, extra) => {
-        return handleToolCall(scope, a.name, intent, timeout_ms, 'explicit', { explicitAlias: a.nodeAlias, progress: progressReporter(extra) });
+      reg.handler(toolName, async ({ intent, arguments: toolArgs, timeout_ms }: { intent: string; arguments?: Record<string, unknown>; timeout_ms?: number }, extra) => {
+        return handleToolCall(scope, a.name, intent, timeout_ms, 'explicit', { explicitAlias: a.nodeAlias, progress: progressReporter(extra), toolArgs });
       })
     );
   }
@@ -688,21 +693,29 @@ function isOriginAllowed(origin: string | undefined): boolean {
   return allowed.includes(origin);
 }
 
-function resolveA2aBaseUrl(req: IncomingMessage, boundPort: number): string {
+function resolveA2aBaseUrl(req: IncomingMessage, boundPort: number, useTls = false): string {
   const configured = process.env.A2A_PUBLIC_URL?.trim();
   if (configured) return configured.replace(/\/+$/, '');
+  const scheme = useTls ? 'https' : 'http';
   // Never reflect arbitrary attacker Host headers into the Agent Card (SEC-10).
   const host = req.headers.host?.trim();
   if (host && LOOPBACK_HOST_RE.test(host)) {
-    return `http://${host}`;
+    return `${scheme}://${host}`;
   }
-  return `http://127.0.0.1:${boundPort}`;
+  return `${scheme}://127.0.0.1:${boundPort}`;
 }
 
-export function createMcpServer(mcpPort: number, adminToken?: string): Server {
+export function createMcpServer(
+  mcpPort: number,
+  adminToken?: string,
+  opts?: { tlsCertFile?: string; tlsKeyFile?: string },
+): Server {
   const MAX_BODY_SIZE = 1_048_576;
   running = true;
   let actualPort = mcpPort;
+  const tlsCertFile = opts?.tlsCertFile ?? process.env.TLS_CERT_FILE;
+  const tlsKeyFile = opts?.tlsKeyFile ?? process.env.TLS_KEY_FILE;
+  const useTls = Boolean(tlsCertFile && tlsKeyFile);
 
   // One handler for the process. It speaks MCP 2026-07-28 (stateless core,
   // server/discover, per-request _meta) and, via `legacy: 'stateless'`, keeps
@@ -714,7 +727,7 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
   );
   const nodeHandler = toNodeHandler(mcpHandler, { maxRequestBodySize: MAX_BODY_SIZE });
 
-  const httpServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+  const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
     // Reject unexpected browser Origins to prevent cross-origin / DNS-rebinding reads (SEC-17).
     if (!isOriginAllowed(req.headers.origin)) {
       res.writeHead(403, { 'Content-Type': 'application/json' });
@@ -760,7 +773,7 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
     // design; never reflect unvalidated Host headers and prevent shared caching (SEC-10).
     const path = url.split('?')[0];
     if (a2aEnabled() && method === 'GET' && path === AGENT_CARD_PATH) {
-      const base = resolveA2aBaseUrl(req, actualPort);
+      const base = resolveA2aBaseUrl(req, actualPort, useTls);
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
       res.end(JSON.stringify(buildAgentCard(base)));
       return;
@@ -846,7 +859,14 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
     };
     (req as IncomingMessage & { auth?: AuthInfo }).auth = auth;
     await nodeHandler(req, res, parsed);
-  });
+  };
+
+  const httpServer: Server = useTls
+    ? (createHttpsServer(
+        { cert: readFileSync(tlsCertFile!), key: readFileSync(tlsKeyFile!) },
+        requestHandler,
+      ) as unknown as Server)
+    : createServer(requestHandler);
 
   // Bind loopback by default so local hubs are never accidentally exposed to LAN (SEC-17).
   // Operators serving remote MCP clients set MCP_HOST=0.0.0.0 (or a Tailscale IP).
@@ -854,7 +874,7 @@ export function createMcpServer(mcpPort: number, adminToken?: string): Server {
   httpServer.listen(mcpPort, bindHost, () => {
     const addr = httpServer.address();
     actualPort = typeof addr === 'object' && addr ? addr.port : mcpPort;
-    console.log(`[mcp] MCP server listening on ${bindHost}:${actualPort}`);
+    console.log(`[mcp] MCP server listening on ${useTls ? 'https' : 'http'}://${bindHost}:${actualPort}`);
   });
   return httpServer;
 }

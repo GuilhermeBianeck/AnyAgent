@@ -1,10 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { createRequire } from 'node:module';
 import { mkdtempSync, writeFileSync, readFileSync, rmSync, statSync, symlinkSync, existsSync, chmodSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { runWireMcp } from '../src/commands/wire-mcp.js';
+import { runCtl, adminRequest } from '../src/commands/ctl.js';
 
 const require = createRequire(import.meta.url);
 const ptyShim = require('../src/node-pty-shim.cjs') as {
@@ -102,6 +104,48 @@ test('SEC-04: node-pty-shim verifies SHA-256 on same-size tamper, rejects symlin
       assert.equal(statSync(cacheDir).mode & 0o077, 0);
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('P1.1 anyagent ctl talks over Unix admin.sock for status, pair, and pause', async () => {
+  if (process.platform === 'win32') return;
+  const dir = mkdtempSync(join(tmpdir(), 'anyagent-ctl-test-'));
+  const sockPath = join(dir, 'admin.sock');
+  const seen: string[] = [];
+
+  const server = http.createServer((req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status') {
+      res.end(JSON.stringify({ version: '1.0.0', paused: false, workers: [] }));
+    } else if (req.url === '/v1/pair') {
+      res.end(JSON.stringify({ code: 'ABC', uri: 'anyagent://join/xyz', hubFingerprint: 'f'.repeat(64), expiresAt: '2026-12-08T00:00:00Z' }));
+    } else if (req.url === '/v1/pause') {
+      res.end(JSON.stringify({ ok: true, paused: true }));
+    } else {
+      res.end(JSON.stringify({ ok: true }));
+    }
+  });
+
+  await new Promise<void>(r => server.listen(sockPath, () => r()));
+  try {
+    const rStatus = await adminRequest<{ version: string }>(sockPath, 'GET', '/v1/status');
+    assert.equal(rStatus.status, 200);
+    assert.equal(rStatus.data.version, '1.0.0');
+
+    const rc1 = await runCtl(['--socket', sockPath, '--json', 'status']);
+    assert.equal(rc1, 0);
+    const rc2 = await runCtl(['--socket', sockPath, 'pair']);
+    assert.equal(rc2, 0);
+    const rc3 = await runCtl(['--socket', sockPath, 'pause']);
+    assert.equal(rc3, 0);
+
+    assert.ok(seen.includes('GET /v1/status'));
+    assert.ok(seen.includes('POST /v1/pair'));
+    assert.ok(seen.includes('POST /v1/pause'));
+  } finally {
+    await new Promise<void>(r => server.close(() => r()));
     rmSync(dir, { recursive: true, force: true });
   }
 });

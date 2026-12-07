@@ -1,0 +1,68 @@
+# AnyAgent Worker — Declarative Configuration (Phase 1)
+# Place as `anyagent.yaml` in your worker directory (or pass `--config /path/to/anyagent.yaml`).
+# Pair with a Hub in one command:
+#   anyagent worker join anyagent://join/<token>
+
+hub:
+  url: ws://127.0.0.1:8080
+  # fingerprint: <64-hex Hub Ed25519 fingerprint, auto-populated by `worker join`>
+  # requireTls: true
+
+worker:
+  name: my-workstation
+  description: Local AI CLIs, GPU LLM API, and remote stdio MCP servers
+  maxConcurrency: 4
+
+agents:
+  # Driver 1: `exec` (default) — clean subprocess, OS sandbox, JSON-stream progress
+  - name: claude
+    driver: exec
+    binary: claude
+    args: ["-p", "--output-format", "stream-json", "--verbose"]
+    parser: claude-stream-json
+    description: Claude Code coding agent
+    capabilities: [coding, refactoring, testing]
+    concurrency: 2
+    sandbox: standard
+    timeoutMs: 300000
+
+  - name: codex
+    driver: exec
+    binary: codex
+    args: ["exec", "--json", "--skip-git-repo-check", "-"]
+    parser: codex-json
+    description: OpenAI Codex CLI
+    capabilities: [coding, review, refactoring]
+    concurrency: 2
+    sandbox: standard
+
+  # Driver 2: `pty` — interactive terminal sessions (attach/resize)
+  # - name: aider-interactive
+  #   driver: pty
+  #   binary: aider
+  #   args: []
+  #   description: Interactive Aider session
+  #   capabilities: [coding, git]
+
+  # Driver 3: `http` — native streaming Ollama / vLLM / ComfyUI / local REST
+  - name: llama3
+    driver: http
+    description: Local Ollama Llama 3.2 (streaming, zero subprocess overhead)
+    capabilities: [llm, chat, local]
+    concurrency: 1
+    resourceLock: gpu0
+    http:
+      url: http://127.0.0.1:11434/api/chat
+      format: ollama
+      model: llama3.2
+      stream: true
+
+  # Driver 4: `mcp-proxy` — federate any local stdio or localhost MCP server outbound
+  # Zero inbound ports; every discovered tool is sanitized & hash-pinned in Hub agent_pins.
+  # - name: local-sqlite
+  #   driver: mcp-proxy
+  #   concurrency: 4
+  #   mcp:
+  #     command: npx
+  #     args: ["-y", "@modelcontextprotocol/server-sqlite", "--db-path", "./app.db"]
+  #     prefix: sqlite

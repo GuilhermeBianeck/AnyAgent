@@ -1,0 +1,277 @@
+/**
+ * Driver 1: `exec` (Default Worker Driver — Phase 1, P1.2).
+ *
+ * Uses `child_process.spawn` (no node-pty / spawn-helper), separate stdout &
+ * stderr, clean `stdin.end()`, process-group `SIGTERM -> SIGKILL` escalation,
+ * OS sandboxing (`sandbox-exec` / `bwrap`), bounded 64 KiB head+tail capture
+ * with `0600` overflow artifact file, and built-in JSON-stream progress parsers
+ * for Claude Code (`--output-format stream-json`) and Codex (`exec --json`).
+ */
+
+import { spawn } from 'child_process';
+import { mkdirSync, writeFileSync, chmodSync } from 'fs';
+import { homedir } from 'os';
+import { join, resolve } from 'path';
+import { sanitizeEnv } from '../terminal.js';
+import { wrapWithSandbox } from '../sandbox.js';
+import type { LocalAgentConfig } from '../config.js';
+import type { DriverCallbacks, DriverHandle } from './types.js';
+
+export const MAX_CAPTURED_BYTES = 64 * 1024;
+const MAX_RAW_BUFFER_BYTES = 512 * 1024;
+
+export interface ExecSpawnOptions {
+  agent: LocalAgentConfig;
+  taskId?: string;
+  executionId?: string;
+  context?: string;
+  killGraceMs?: number;
+  artifactDir?: string;
+  extraDeniedReadPaths?: string[];
+}
+
+export function capHeadTail(text: string, maxBytes = MAX_CAPTURED_BYTES, artifactPath?: string): string {
+  const buf = Buffer.from(text, 'utf-8');
+  if (buf.length <= maxBytes) return text;
+  const note = artifactPath
+    ? `\n\n...[truncated ${buf.length - maxBytes} bytes; full output saved to ${artifactPath}]...\n\n`
+    : `\n\n...[truncated ${buf.length - maxBytes} bytes]...\n\n`;
+  const budget = Math.max(256, maxBytes - Buffer.byteLength(note, 'utf-8'));
+  const head = buf.subarray(0, Math.floor(budget / 2)).toString('utf-8');
+  const tail = buf.subarray(buf.length - Math.floor(budget / 2)).toString('utf-8');
+  return head + note + tail;
+}
+
+/**
+ * Parse one JSONL event from `claude -p --output-format stream-json` or
+ * `codex exec --json`. Returns extracted assistant text / status if recognized.
+ */
+export function parseJsonStreamLine(
+  line: string,
+  mode: 'auto' | 'claude-stream-json' | 'codex-json' | 'plain',
+): { status?: string; finalText?: string; deltaText?: string } | null {
+  if (mode === 'plain') return null;
+  const trimmed = line.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  let obj: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    obj = parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+
+  // Claude Code `--output-format stream-json`
+  if (mode === 'claude-stream-json' || mode === 'auto') {
+    if (obj.type === 'result' && typeof obj.result === 'string') {
+      return { finalText: obj.result };
+    }
+    if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
+      const content = (obj.message as Record<string, unknown>).content;
+      if (Array.isArray(content)) {
+        const texts = content
+          .filter((b): b is { type: string; text?: string; name?: string } => Boolean(b && typeof b === 'object'))
+          .map(b => (b.type === 'text' ? b.text : b.type === 'tool_use' && b.name ? `[tool: ${b.name}]` : ''))
+          .filter(Boolean);
+        if (texts.length > 0) return { status: texts[0]!.slice(0, 140), deltaText: texts.join('\n') };
+      }
+    }
+    if (obj.type === 'system' && typeof obj.subtype === 'string') {
+      return { status: `claude: ${obj.subtype}` };
+    }
+  }
+
+  // Codex `exec --json`
+  if (mode === 'codex-json' || mode === 'auto') {
+    if (obj.type === 'item.completed' && obj.item && typeof obj.item === 'object') {
+      const item = obj.item as Record<string, unknown>;
+      if (item.type === 'agent_message' && typeof item.text === 'string') {
+        return { finalText: item.text };
+      }
+      if (item.type === 'command_execution' && typeof item.command === 'string') {
+        return { status: `running: ${item.command.slice(0, 120)}` };
+      }
+    }
+    if (obj.type === 'turn.started') return { status: 'codex: thinking' };
+  }
+
+  return null;
+}
+
+function signalTree(pid: number | undefined, sig: NodeJS.Signals): void {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try { process.kill(pid, sig); } catch { /* ignore */ }
+    return;
+  }
+  try {
+    process.kill(-pid, sig);
+    return;
+  } catch {
+    // Fallback to direct PID
+  }
+  try { process.kill(pid, sig); } catch { /* ignore */ }
+}
+
+export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): DriverHandle {
+  const { agent, taskId, executionId, context } = opts;
+  const cwd = resolve(agent.cwd ?? process.env.HOME ?? homedir());
+  const wrapped = wrapWithSandbox({
+    binary: agent.binary,
+    args: [...agent.args],
+    level: agent.sandbox,
+    cwd,
+    allowedCwds: agent.allowedCwds,
+    extraDeniedReadPaths: opts.extraDeniedReadPaths,
+  });
+
+  const child = spawn(wrapped.command, wrapped.args, {
+    cwd,
+    env: sanitizeEnv(agent.envAllowlist),
+    stdio: ['pipe', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+  });
+
+  let settled = false;
+  let forceKillTimer: ReturnType<typeof setTimeout> | null = null;
+  let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  let timedOut = false;
+  const killGraceMs = opts.killGraceMs ?? 5000;
+
+  let rawStdout = '';
+  let rawStderr = '';
+  let stdoutLineBuf = '';
+  let parsedFinalText: string | undefined;
+  let parsedDeltaChunks: string[] = [];
+  const parserMode = agent.parser ?? 'auto';
+
+  const cleanupTimersAndSandbox = (): void => {
+    if (forceKillTimer) { clearTimeout(forceKillTimer); forceKillTimer = null; }
+    if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
+    wrapped.cleanup();
+  };
+
+  const killChild = (): void => {
+    if (settled) return;
+    signalTree(child.pid, 'SIGTERM');
+    if (!forceKillTimer) {
+      forceKillTimer = setTimeout(() => {
+        forceKillTimer = null;
+        if (!settled) signalTree(child.pid, 'SIGKILL');
+      }, killGraceMs);
+      forceKillTimer.unref?.();
+    }
+  };
+
+  if (agent.timeoutMs && agent.timeoutMs > 0) {
+    timeoutTimer = setTimeout(() => {
+      if (settled) return;
+      timedOut = true;
+      killChild();
+    }, agent.timeoutMs);
+    timeoutTimer.unref?.();
+  }
+
+  child.on('spawn', () => {
+    cb.onSpawned(child.pid);
+    if (context !== undefined) {
+      child.stdin?.write(context.endsWith('\n') ? context : context + '\n');
+    }
+    child.stdin?.end();
+  });
+
+  child.stdout?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf-8');
+    if (rawStdout.length < MAX_RAW_BUFFER_BYTES) {
+      rawStdout += text.slice(0, MAX_RAW_BUFFER_BYTES - rawStdout.length);
+    }
+    cb.onChunk('stdout', text);
+
+    if (parserMode !== 'plain') {
+      stdoutLineBuf += text;
+      let nl: number;
+      while ((nl = stdoutLineBuf.indexOf('\n')) >= 0) {
+        const line = stdoutLineBuf.slice(0, nl);
+        stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
+        const ev = parseJsonStreamLine(line, parserMode);
+        if (ev?.status) cb.onStatus(ev.status);
+        if (ev?.deltaText) parsedDeltaChunks.push(ev.deltaText);
+        if (ev?.finalText) parsedFinalText = ev.finalText;
+      }
+    }
+  });
+
+  child.stderr?.on('data', (chunk: Buffer) => {
+    const text = chunk.toString('utf-8');
+    if (rawStderr.length < MAX_RAW_BUFFER_BYTES) {
+      rawStderr += text.slice(0, MAX_RAW_BUFFER_BYTES - rawStderr.length);
+    }
+    cb.onChunk('stderr', text);
+  });
+
+  child.on('error', (err) => {
+    if (settled) return;
+    settled = true;
+    cleanupTimersAndSandbox();
+    cb.onError(err.message);
+    cb.onExit(1);
+  });
+
+  child.on('close', (code) => {
+    if (settled) return;
+    settled = true;
+    cleanupTimersAndSandbox();
+
+    // Flush trailing JSONL line if present
+    if (parserMode !== 'plain' && stdoutLineBuf.trim()) {
+      const ev = parseJsonStreamLine(stdoutLineBuf, parserMode);
+      if (ev?.finalText) parsedFinalText = ev.finalText;
+      else if (ev?.deltaText) parsedDeltaChunks.push(ev.deltaText);
+    }
+
+    const exitCode = code ?? (timedOut ? 124 : 1);
+    if (timedOut) {
+      cb.onError(`Process timed out after ${agent.timeoutMs}ms`);
+      cb.onExit(124);
+      return;
+    }
+
+    const primaryOutput = (parsedFinalText ?? (parsedDeltaChunks.length > 0 ? parsedDeltaChunks.join('\n') : rawStdout)).trim();
+    const combined = primaryOutput || rawStderr.trim();
+
+    let artifactPath: string | undefined;
+    if (Buffer.byteLength(combined, 'utf-8') > MAX_CAPTURED_BYTES && taskId) {
+      try {
+        const artDir = opts.artifactDir ?? join(process.cwd(), 'logs', 'artifacts');
+        mkdirSync(artDir, { recursive: true, mode: 0o700 });
+        const safeId = taskId.replace(/[^A-Za-z0-9_.-]/g, '_');
+        artifactPath = join(artDir, `${safeId}.log`);
+        writeFileSync(artifactPath, combined, { mode: 0o600 });
+        try { chmodSync(artifactPath, 0o600); } catch { /* ignore */ }
+      } catch {
+        artifactPath = undefined;
+      }
+    }
+
+    const bounded = capHeadTail(combined, MAX_CAPTURED_BYTES, artifactPath);
+    if (exitCode === 0) {
+      cb.onResult(bounded);
+    } else {
+      cb.onError(bounded ? `Exit ${exitCode}: ${bounded.slice(0, 2048)}` : `Process exited with code ${exitCode}`);
+    }
+    cb.onExit(exitCode);
+  });
+
+  return {
+    executionId,
+    taskId,
+    pid: child.pid,
+    kill: killChild,
+    write: (data: string) => {
+      if (!settled && child.stdin && !child.stdin.writableEnded) {
+        child.stdin.write(data);
+      }
+    },
+  };
+}
