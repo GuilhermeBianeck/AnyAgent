@@ -1,0 +1,19 @@
+# Recipe: Local vLLM / OpenAI-compatible SSE server
+name: vllm
+driver: http
+description: Local vLLM OpenAI-compatible inference server
+capabilities: [llm, local, coding, vllm]
+agents:
+  - name: vllm
+    driver: http
+    description: Local vLLM server (OpenAI-compat SSE)
+    capabilities: [llm, local, coding, vllm]
+    concurrency: 4
+    sandbox: none
+    http:
+      url: http://127.0.0.1:8000/v1/chat/completions
+      format: openai
+      model: Qwen/Qwen2.5-Coder-32B-Instruct
+      headersEnv:
+        Authorization: VLLM_API_KEY
+      timeoutMs: 300000

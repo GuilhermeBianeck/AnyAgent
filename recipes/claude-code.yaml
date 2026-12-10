@@ -1,0 +1,16 @@
+# Recipe: Claude Code (headless stream-json via exec driver)
+name: claude-code
+driver: exec
+description: Claude Code coding agent (stream-json progress)
+capabilities: [coding, refactoring, debugging, git, review]
+agents:
+  - name: claude
+    driver: exec
+    binary: claude
+    args: ["-p", "--output-format", "stream-json", "--verbose"]
+    parser: claude-stream-json
+    description: Claude Code CLI coding assistant
+    capabilities: [coding, refactoring, debugging, git, review]
+    concurrency: 2
+    sandbox: standard
+    envAllowlist: [ANTHROPIC_API_KEY]

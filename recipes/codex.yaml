@@ -1,0 +1,16 @@
+# Recipe: OpenAI Codex CLI (JSON stream via exec driver)
+name: codex
+driver: exec
+description: OpenAI Codex CLI coding agent
+capabilities: [coding, testing, refactoring, patch]
+agents:
+  - name: codex
+    driver: exec
+    binary: codex
+    args: ["exec", "--json"]
+    parser: codex-json
+    description: OpenAI Codex CLI coding assistant
+    capabilities: [coding, testing, refactoring, patch]
+    concurrency: 2
+    sandbox: standard
+    envAllowlist: [OPENAI_API_KEY]

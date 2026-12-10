@@ -72,6 +72,16 @@ async function main(): Promise<number> {
       return await runDoctor(rest);
     }
 
+    case 'service': {
+      const { runService } = await import('./commands/service.js');
+      return await runService(rest);
+    }
+
+    case 'recipes': {
+      const { runRecipes } = await import('./commands/recipes.js');
+      return await runRecipes(rest);
+    }
+
     case 'version':
     case '--version':
     case '-v':
@@ -111,7 +121,9 @@ COMMANDS
   quickstart           Start hub + local worker + wire MCP client config
   pair                 Print a fresh pair code and exit
   wire-mcp             Inject the anyagent entry into ~/.claude.json (or --config <file>)
-  doctor               Check a worker .env for common problems
+  doctor               Check a worker .env / anyagent.yaml + OS sandbox
+  service              Install/uninstall/inspect SEA-aware launchd or systemd service
+  recipes              List, inspect, verify, or apply signed worker recipes
   version              Print version
   help                 Show this help
 

@@ -1,0 +1,16 @@
+# Recipe: Aider CLI git-aware coding agent
+name: aider
+driver: exec
+description: Aider git-native AI pair programmer
+capabilities: [coding, git, patch, refactoring]
+agents:
+  - name: aider
+    driver: exec
+    binary: aider
+    args: ["--yes-always", "--no-auto-commits", "--message"]
+    parser: plain
+    description: Aider AI coding CLI
+    capabilities: [coding, git, patch, refactoring]
+    concurrency: 1
+    sandbox: standard
+    envAllowlist: [OPENAI_API_KEY, ANTHROPIC_API_KEY, OLLAMA_API_BASE]

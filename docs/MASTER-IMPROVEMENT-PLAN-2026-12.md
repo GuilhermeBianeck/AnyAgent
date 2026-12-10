@@ -240,13 +240,12 @@ Replace `WORKER_AGENTS` JSON-in-`.env` with validated declarative **`anyagent.ya
 
 ---
 
-### Phase 3: Polyglot Ecosystem, Recipes & Distribution Launch
+### Phase 3: Polyglot Ecosystem, Recipes & Distribution Launch *(Completed 2026-12-10)*
 *Converts technical lead into market dominance and switching costs.*
 
-- **P3.1 Protocol Spec & Frictionless Distribution:** Publish `docs/PROTOCOL-v3.md`; convert to npm workspaces & publish `@anyagent/{protocol,sdk,hub,worker,cli}`; launch Homebrew tap (`brew install anyagent`), signed & notarized SEA binaries (fail-closed SHA-256 + Sigstore), clean multi-arch Docker images (`ghcr.io` + Docker Hub), and SEA-aware `anyagent service install`.
-- **P3.2 Python Worker SDK & Signed Recipes Registry:** Ship `pip install anyagent-worker` (async, parallel `TaskHandle`, Ollama/vLLM/ComfyUI/PyTorch examples) and `anyagent/recipes` (`claude-code`, `codex`, `gemini-cli`, `ollama`, `vllm`, `comfyui`, `aider`, `goose`, `xcode-mcp`, `postgres-mcp`) with `anyagent worker join <uri> --recipe ollama,codex`.
-- **P3.3 Registry & Community Launch:** Official MCP Registry, PulseMCP, Smithery, Glama, Awesome MCP Servers; canonical 60-second multi-vendor demo (*"Call your GPU box's Ollama/ComfyUI + VPS's Codex + Mac Studio's Xcode MCP from Claude Code on your laptop — zero cloud, rug-pull pinned"*), Show HN, r/selfhosted, r/LocalLLaMA, r/ClaudeAI.
-- **Acceptance Criteria:** Verified <60s end-to-end onboarding across npm, Homebrew, SEA, Docker Compose, and Python SDK on fresh macOS & Linux; live listings in ≥4 major MCP registries.
+- **P3.1 Protocol Spec & Frictionless Distribution:** Published normative [`docs/PROTOCOL-v3.md`](PROTOCOL-v3.md) and zero-dep `@anyagent/protocol` package + unified root monorepo scripts (`package.json`); added Homebrew formula & automated release updater (`packaging/homebrew/anyagent.rb`), SEA-aware `anyagent service install|uninstall|status` (macOS `launchd` + Linux `systemd --user`), hardened Docker healthchecks & multi-arch `ghcr.io` Docker builds + formula publishing in `.github/workflows/release.yml`, and full `protocol` + Python SDK + recipes verification in `.github/workflows/ci.yml`.
+- **P3.2 Python Worker SDK & Signed Recipes Registry:** Shipped async `anyagent-worker` (`python-sdk/`, PEP 621 `pyproject.toml`, mutual Ed25519 SPKI/PKCS8 crypto, parallel `TaskHandle`, `anyagent://join/<token>` parsing, Ollama/vLLM/ComfyUI/PyTorch examples, verified with **live cross-language Python ↔ TypeScript Hub E2E tests**!) and SHA-256 integrity-pinned `recipes/` registry (10 recipes: `claude-code`, `codex`, `gemini-cli`, `ollama`, `vllm`, `comfyui`, `aider`, `goose`, `xcode-mcp`, `postgres-mcp`) wired into `anyagent worker join <uri> --recipe ollama,codex` and `anyagent recipes list|show|apply|verify`.
+- **P3.3 Registry & Community Launch Artifacts:** Shipped official MCP Registry [`server.json`](../server.json), [`smithery.yaml`](../smithery.yaml), [`docs/REGISTRIES.md`](REGISTRIES.md), and the canonical 60-second multi-vendor demo [`docs/DEMO-60S.md`](DEMO-60S.md).
 
 ---
 

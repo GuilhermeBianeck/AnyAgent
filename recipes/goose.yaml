@@ -1,0 +1,16 @@
+# Recipe: Goose local developer agent CLI
+name: goose
+driver: exec
+description: Block Goose headless developer agent
+capabilities: [coding, automation, research]
+agents:
+  - name: goose
+    driver: exec
+    binary: goose
+    args: ["run", "--no-session", "-t"]
+    parser: plain
+    description: Goose developer agent CLI
+    capabilities: [coding, automation, research]
+    concurrency: 2
+    sandbox: standard
+    envAllowlist: [OPENAI_API_KEY, ANTHROPIC_API_KEY, GOOSE_PROVIDER, GOOSE_MODEL]

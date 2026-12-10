@@ -1,0 +1,26 @@
+{
+  "name": "@anyagent/protocol",
+  "version": "3.0.0",
+  "description": "Canonical Protocol v3 wire types, constants, and join-URI codecs for AnyAgent hubs and workers.",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "license": "MIT",
+  "scripts": {
+    "build": "tsc",
+    "test": "node --test --test-reporter=spec test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "typescript": "^5.3.3"
+  }
+}

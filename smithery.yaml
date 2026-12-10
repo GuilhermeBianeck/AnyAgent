@@ -1,0 +1,27 @@
+# Smithery / MCP Registry manifest for self-hosted AnyAgent Hub
+startCommand:
+  type: http
+  configSchema:
+    type: object
+    required:
+      - mcpToken
+    properties:
+      mcpToken:
+        type: string
+        title: MCP Bearer Token
+        description: Admin MCP_TOKEN (or scoped token from `anyagent ctl`)
+      toolMode:
+        type: string
+        enum: [smart, compact, explicit]
+        default: smart
+        title: MCP Tool Exposure Mode
+        description: smart (<1,500 tokens), compact (O(1) static tools), or explicit
+      a2aEnabled:
+        type: boolean
+        default: false
+        title: Enable A2A v1.0+ Surface
+        description: Serve Ed25519 JWS-signed /.well-known/agent-card.json and /a2a SSE streaming
+  exampleConfig:
+    mcpToken: "replace-with-your-hub-token"
+    toolMode: smart
+    a2aEnabled: true

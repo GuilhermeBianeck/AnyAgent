@@ -1,0 +1,19 @@
+{
+  "name": "anyagent-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Self-hosted, privacy-first, model-agnostic multi-machine agent bridge (MCP 2026-07-28, A2A v1.0+, 4-driver workers, Python SDK).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "install:all": "npm --prefix protocol ci && npm --prefix sdk ci && npm --prefix hub ci && npm --prefix worker ci && npm --prefix cli ci",
+    "build": "npm --prefix protocol run build && npm --prefix sdk run build && npm --prefix hub run build && npm --prefix worker run build && npm --prefix cli run build",
+    "typecheck": "npm --prefix hub run typecheck:test && npm --prefix cli run typecheck",
+    "test": "npm --prefix protocol test && npm --prefix sdk test && npm --prefix hub test && npm --prefix worker test && npm --prefix cli test",
+    "test:python": "python3 -m unittest discover -s python-sdk/tests -v",
+    "audit": "npm --prefix protocol audit --omit=dev --audit-level=high && npm --prefix sdk audit --omit=dev --audit-level=high && npm --prefix hub audit --omit=dev --audit-level=high && npm --prefix worker audit --omit=dev --audit-level=high && npm --prefix cli audit --omit=dev --audit-level=high",
+    "verify": "npm run build && npm run typecheck && npm run audit && npm test && npm run test:python"
+  }
+}

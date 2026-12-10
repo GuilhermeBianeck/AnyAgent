@@ -70,7 +70,13 @@ fi
 # --- locate the node-pty prebuild directory for this target ---------------
 # On Unix we need two files: pty.node (addon) + spawn-helper (executable).
 # On Windows node-pty uses a different stack (not shipped via SEA yet).
-PREBUILD_DIR_REL="worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}"
+if [ -d "$REPO_ROOT/worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}" ]; then
+  PREBUILD_DIR_REL="worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}"
+elif [ -d "$REPO_ROOT/node_modules/node-pty/prebuilds/${OS}-${ARCH}" ]; then
+  PREBUILD_DIR_REL="node_modules/node-pty/prebuilds/${OS}-${ARCH}"
+else
+  PREBUILD_DIR_REL="worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}"
+fi
 PTY_PREBUILD_ABS="$(cd "$REPO_ROOT/$PREBUILD_DIR_REL" 2>/dev/null && pwd)/pty.node"
 SPAWN_HELPER_ABS="$(cd "$REPO_ROOT/$PREBUILD_DIR_REL" 2>/dev/null && pwd)/spawn-helper"
 if [ ! -f "$PTY_PREBUILD_ABS" ] || [ ! -f "$SPAWN_HELPER_ABS" ]; then

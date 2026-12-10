@@ -24,10 +24,19 @@ jobs:
           node-version: '22.x'
           cache: npm
           cache-dependency-path: |
+            protocol/package-lock.json
             hub/package-lock.json
             sdk/package-lock.json
             worker/package-lock.json
             cli/package-lock.json
+
+      - name: Protocol — install, build, audit, test
+        working-directory: protocol
+        run: |
+          npm ci
+          npm run build
+          npm audit --omit=dev --audit-level=high
+          npm test
 
       - name: SDK — install, build, audit, test
         working-directory: sdk
@@ -65,4 +74,17 @@ jobs:
       - name: Shell scripts — syntax check
         run: |
           bash -n setup.sh quickstart.sh add-worker.sh \
-            packaging/sea/install.sh packaging/sea/build.sh packaging/install-service.sh
+            packaging/sea/install.sh packaging/sea/build.sh \
+            packaging/install-service.sh packaging/homebrew/update-formula.sh
+
+      - name: Python Worker SDK — unit & live cross-language E2E tests
+        run: |
+          python3 -m venv .ci-venv
+          .ci-venv/bin/pip install --quiet --upgrade pip
+          .ci-venv/bin/pip install --quiet -e python-sdk
+          .ci-venv/bin/python -m unittest discover -s python-sdk/tests -v
+
+      - name: Signed Recipes Registry & SEA Bundle — manifest integrity check
+        run: |
+          node packaging/sea/build/main.cjs recipes verify
+          node packaging/sea/build/main.cjs service install hub --dry-run --platform linux

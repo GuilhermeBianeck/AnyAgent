@@ -20,6 +20,9 @@ on:
 
 permissions:
   contents: write  # create/update GitHub Releases
+  packages: write  # publish multi-arch Docker images to GHCR
+  id-token: write  # Sigstore / OIDC provenance signing
+  attestations: write
 
 jobs:
   build:
@@ -90,6 +93,8 @@ jobs:
     runs-on: ubuntu-24.04
     name: publish release
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           path: dist
@@ -97,6 +102,11 @@ jobs:
 
       - name: List artifacts
         run: ls -la dist/
+
+      - name: Generate updated Homebrew formula
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          ./packaging/homebrew/update-formula.sh "$TAG" dist dist/anyagent.rb
 
       - name: Create GitHub Release + upload binaries
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -110,5 +120,32 @@ jobs:
             dist/anyagent-linux-x64.sha256
             dist/anyagent-linux-arm64
             dist/anyagent-linux-arm64.sha256
+            dist/anyagent.rb
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+  docker:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    name: publish multi-arch docker images (ghcr.io)
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build and push multi-arch hub & worker images
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_LOWER: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          REPO="$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx create --use --name anyagent-builder || docker buildx use anyagent-builder
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            -t "ghcr.io/${REPO}/hub:${TAG}" \
+            -t "ghcr.io/${REPO}/hub:latest" \
+            ./hub
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            -t "ghcr.io/${REPO}/worker:${TAG}" \
+            -t "ghcr.io/${REPO}/worker:latest" \
+            -f worker/Dockerfile .

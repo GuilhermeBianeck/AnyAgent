@@ -22,6 +22,7 @@ import {
   writeJoinEnv,
   type LocalAgentConfig,
 } from './config.js';
+import { applyRecipesToYaml } from './recipes.js';
 import { spawnExecDriver } from './drivers/exec.js';
 import { spawnPtyDriver } from './drivers/pty.js';
 import { spawnHttpDriver } from './drivers/http.js';
@@ -105,8 +106,10 @@ export async function runWorker(opts: RunWorkerOptions = {}): Promise<void> {
   const argv = opts.argv ?? process.argv;
   const allowHelp = opts.allowHelp !== false;
 
-  // Handle `worker join anyagent://join/<token>` (single-URI onboarding, P1.2)
+  // Handle `worker join anyagent://join/<token> [--recipe ollama,codex]` (single-URI onboarding, P1.2 + P3.2)
   const joinIdx = argv.indexOf('join');
+  const recipeFlag = getArg(argv, '--recipe');
+  const configPathArg = getArg(argv, '--config');
   if (joinIdx >= 0 && argv[joinIdx + 1]?.startsWith('anyagent://join/')) {
     const uri = argv[joinIdx + 1];
     const parsed = parseJoinUri(uri);
@@ -118,7 +121,21 @@ export async function runWorker(opts: RunWorkerOptions = {}): Promise<void> {
     delete process.env.NODE_ID;
     delete process.env.PRIVATE_KEY_HEX;
     console.log(`[worker] Configured join offer from ${parsed.url} (fingerprint ${parsed.hubFingerprint.slice(0, 12)}…) in ${envPath}`);
+    if (recipeFlag) {
+      const targetYaml = configPathArg ?? 'anyagent.yaml';
+      const names = recipeFlag.split(',').map(s => s.trim()).filter(Boolean);
+      const applied = applyRecipesToYaml(names, targetYaml, {
+        hubUrl: parsed.url,
+        hubFingerprint: parsed.hubFingerprint,
+      });
+      console.log(`[worker] Applied verified recipe(s) [${applied.appliedRecipes.join(', ')}] → ${applied.path}`);
+    }
     if (argv.includes('--no-start')) return;
+  } else if (recipeFlag && !argv.includes('--help') && !argv.includes('-h')) {
+    const targetYaml = configPathArg ?? 'anyagent.yaml';
+    const names = recipeFlag.split(',').map(s => s.trim()).filter(Boolean);
+    const applied = applyRecipesToYaml(names, targetYaml);
+    console.log(`[worker] Applied verified recipe(s) [${applied.appliedRecipes.join(', ')}] → ${applied.path}`);
   }
 
   // Help flag
@@ -133,6 +150,7 @@ Usage:
 
 Options:
   --config <path>   Path to declarative anyagent.yaml (default: ./anyagent.yaml)
+  --recipe <a,b>    Apply SHA-256 verified recipes (e.g. ollama,codex) into anyagent.yaml
   --hub <url>       Hub WebSocket URL (default: ws://localhost:8080)
   --pair <code>     Pairing code from hub (first-time only)
   --secret <token>  WS_SECRET to match hub (if hub requires it)
@@ -149,7 +167,6 @@ Environment variables:
     return;
   }
 
-  const configPathArg = getArg(argv, '--config');
   const yamlSettings = loadWorkerYamlIfPresent(configPathArg);
 
   const HUB_URL = getArg(argv, '--hub') ?? process.env.HUB_URL ?? yamlSettings?.hubUrl ?? 'ws://localhost:8080';

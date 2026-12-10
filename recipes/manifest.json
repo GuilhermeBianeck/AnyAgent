@@ -1,0 +1,127 @@
+{
+  "version": 1,
+  "hashAlgorithm": "sha256",
+  "recipes": {
+    "aider": {
+      "file": "aider.yaml",
+      "sha256": "6f51dcfd8107f7d2ceda59394fa4a744efade2cf017d9925588aac172046db88",
+      "driver": "exec",
+      "description": "Aider git-native AI pair programmer",
+      "capabilities": [
+        "coding",
+        "git",
+        "patch",
+        "refactoring"
+      ]
+    },
+    "claude-code": {
+      "file": "claude-code.yaml",
+      "sha256": "14f7617beba996bb8061c3b4d56fe02187e66c98621fb534af31ae27ec27e2ba",
+      "driver": "exec",
+      "description": "Claude Code coding agent (stream-json progress)",
+      "capabilities": [
+        "coding",
+        "refactoring",
+        "debugging",
+        "git",
+        "review"
+      ]
+    },
+    "codex": {
+      "file": "codex.yaml",
+      "sha256": "b92c400b96f14b6a0b134f24f4e06d2b34be9ab1ac55f688fffeae9007d28d48",
+      "driver": "exec",
+      "description": "OpenAI Codex CLI coding agent",
+      "capabilities": [
+        "coding",
+        "testing",
+        "refactoring",
+        "patch"
+      ]
+    },
+    "comfyui": {
+      "file": "comfyui.yaml",
+      "sha256": "81dfd0d1a767e7bcb745e3cfbca997e7d4428582c593864f89cdf3a89605fa65",
+      "driver": "http",
+      "description": "Local ComfyUI diffusion image renderer",
+      "capabilities": [
+        "image",
+        "diffusion",
+        "render",
+        "art"
+      ]
+    },
+    "gemini-cli": {
+      "file": "gemini-cli.yaml",
+      "sha256": "9e22735c01de895bf24d07019287fff47572577121a38f6aa47044ed03abf391",
+      "driver": "exec",
+      "description": "Google Gemini CLI coding and research agent",
+      "capabilities": [
+        "coding",
+        "research",
+        "analysis",
+        "docs"
+      ]
+    },
+    "goose": {
+      "file": "goose.yaml",
+      "sha256": "5d77ce37a518ccb1e393d5e32fd456fed295d22d38a823e43ac9270798a4af47",
+      "driver": "exec",
+      "description": "Block Goose headless developer agent",
+      "capabilities": [
+        "coding",
+        "automation",
+        "research"
+      ]
+    },
+    "ollama": {
+      "file": "ollama.yaml",
+      "sha256": "db0ab41e88869fdac417fdb14e427c4ee4275fb6aa7dede4d15bc8b46bd7da60",
+      "driver": "http",
+      "description": "Local Ollama LLM inference (/api/chat streaming)",
+      "capabilities": [
+        "llm",
+        "local",
+        "summarize",
+        "chat"
+      ]
+    },
+    "postgres-mcp": {
+      "file": "postgres-mcp.yaml",
+      "sha256": "ca923269c2ffb5d8c46d7115187906a7ae8dec2f296079911a64c30f3760539b",
+      "driver": "mcp-proxy",
+      "description": "Federate local read-only PostgreSQL MCP server (credentials never leave worker)",
+      "capabilities": [
+        "postgres",
+        "sql",
+        "database",
+        "query"
+      ]
+    },
+    "vllm": {
+      "file": "vllm.yaml",
+      "sha256": "0c59a68a862e1b2c63043c5018d795057a3e6c6f795e7691b67414eaec282996",
+      "driver": "http",
+      "description": "Local vLLM OpenAI-compatible inference server",
+      "capabilities": [
+        "llm",
+        "local",
+        "coding",
+        "vllm"
+      ]
+    },
+    "xcode-mcp": {
+      "file": "xcode-mcp.yaml",
+      "sha256": "a39a1203c338cde446b1b3dc75ee95c31554f72bc1c89ae90813f01660a2345b",
+      "driver": "mcp-proxy",
+      "description": "Federate local macOS Xcode MCP server outbound over WSS (zero inbound ports)",
+      "capabilities": [
+        "xcode",
+        "ios",
+        "swift",
+        "macos",
+        "simulator"
+      ]
+    }
+  }
+}

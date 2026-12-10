@@ -1,0 +1,18 @@
+# Recipe: Local PostgreSQL MCP server (outbound stdio mcp-proxy; DATABASE_URL stays worker-local)
+name: postgres-mcp
+driver: mcp-proxy
+description: Federate local read-only PostgreSQL MCP server (credentials never leave worker)
+capabilities: [postgres, sql, database, query]
+agents:
+  - name: postgres
+    driver: mcp-proxy
+    description: Local PostgreSQL MCP server (worker-local DATABASE_URL)
+    capabilities: [postgres, sql, database, query]
+    concurrency: 2
+    sandbox: standard
+    mcp:
+      command: npx
+      args: ["-y", "@modelcontextprotocol/server-postgres"]
+      prefix: pg
+      envAllowlist: [DATABASE_URL, PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD]
+      capabilities: [postgres, sql, database, query]

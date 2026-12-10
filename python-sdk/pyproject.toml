@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anyagent-worker"
+version = "0.3.0"
+description = "Async Python Worker SDK for AnyAgent Protocol v3 (mutual Ed25519, parallel TaskHandle, zero inbound ports)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "AnyAgent Contributors" }]
+keywords = ["mcp", "a2a", "agents", "ollama", "vllm", "comfyui", "pytorch", "self-hosted"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+dependencies = [
+  "cryptography>=42.0.0",
+  "websockets>=12.0",
+]
+
+[project.optional-dependencies]
+http = ["httpx>=0.27.0"]
+dev = ["pytest>=8.0.0", "pytest-asyncio>=0.23.0"]
+
+[project.urls]
+Homepage = "https://github.com/GuilhermeBianeck/AnyAgent"
+Repository = "https://github.com/GuilhermeBianeck/AnyAgent"
+Documentation = "https://github.com/GuilhermeBianeck/AnyAgent/blob/main/docs/PROTOCOL-v3.md"
+
+[tool.setuptools.packages.find]
+where = ["src"]

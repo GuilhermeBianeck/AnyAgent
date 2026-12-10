@@ -1,0 +1,16 @@
+# Recipe: Gemini CLI (headless print mode via exec driver)
+name: gemini-cli
+driver: exec
+description: Google Gemini CLI coding and research agent
+capabilities: [coding, research, analysis, docs]
+agents:
+  - name: gemini
+    driver: exec
+    binary: gemini
+    args: ["-p"]
+    parser: plain
+    description: Google Gemini CLI assistant
+    capabilities: [coding, research, analysis, docs]
+    concurrency: 2
+    sandbox: standard
+    envAllowlist: [GEMINI_API_KEY, GOOGLE_API_KEY]

@@ -1,0 +1,18 @@
+# Recipe: Local Ollama streaming HTTP inference
+name: ollama
+driver: http
+description: Local Ollama LLM inference (/api/chat streaming)
+capabilities: [llm, local, summarize, chat]
+agents:
+  - name: ollama
+    driver: http
+    description: Local Ollama LLM (private, zero-cloud)
+    capabilities: [llm, local, summarize, chat]
+    concurrency: 2
+    resourceLock: gpu0
+    sandbox: none
+    http:
+      url: http://127.0.0.1:11434/api/chat
+      format: ollama
+      model: qwen3:32b
+      timeoutMs: 300000

@@ -1,0 +1,17 @@
+# Recipe: Apple Xcode / iOS / macOS MCP server (outbound stdio mcp-proxy)
+name: xcode-mcp
+driver: mcp-proxy
+description: Federate local macOS Xcode MCP server outbound over WSS (zero inbound ports)
+capabilities: [xcode, ios, swift, macos, simulator]
+agents:
+  - name: xcode
+    driver: mcp-proxy
+    description: Local macOS Xcode MCP server (proxied outbound via AnyAgent)
+    capabilities: [xcode, ios, swift, macos, simulator]
+    concurrency: 1
+    sandbox: standard
+    mcp:
+      command: xcrun
+      args: ["mcpbridge"]
+      prefix: xcode
+      capabilities: [xcode, ios, swift, macos]

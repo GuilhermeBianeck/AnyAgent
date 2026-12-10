@@ -77,13 +77,20 @@ Available subcommands:
 ```bash
 anyagent hub             # run a hub (ws :8080, MCP :3000, headless admin.sock)
 anyagent worker          # run a worker (reads anyagent.yaml or ./.env)
-anyagent worker join URI # pair in one step via anyagent://join/<token>
+anyagent worker join URI --recipe ollama,codex  # pair + apply SHA-256 verified recipes
 anyagent ctl status      # headless control over admin.sock (workers, agents, run, logs -f, pair, policy, pause/panic)
+anyagent service install hub  # install SEA-aware launchd (macOS) or systemd --user (Linux) service
+anyagent recipes list    # list, show, verify, or apply curated worker recipes
 anyagent pair            # print a fresh pair code
 anyagent wire-mcp ...    # inject the anyagent entry into an MCP config
 anyagent doctor PATH     # validate a worker .env / anyagent.yaml + OS sandbox
 anyagent --help
 ```
+
+> **Polyglot Python Workers & Multi-Vendor 60s Demo:**
+> - **Python SDK:** [`python-sdk/`](python-sdk/) (`pip install anyagent-worker`) — async Protocol v3 worker with mutual Ed25519 auth, parallel `TaskHandle`, and Ollama/vLLM/ComfyUI/PyTorch examples.
+> - **Protocol Spec:** [`docs/PROTOCOL-v3.md`](docs/PROTOCOL-v3.md) & [`@anyagent/protocol`](protocol/).
+> - **60-Second Multi-Vendor Demo:** [`docs/DEMO-60S.md`](docs/DEMO-60S.md) | **MCP Registries:** [`server.json`](server.json), [`smithery.yaml`](smithery.yaml), [`docs/REGISTRIES.md`](docs/REGISTRIES.md) | **Homebrew Formula:** [`packaging/homebrew/anyagent.rb`](packaging/homebrew/anyagent.rb).
 
 ### Option A — git clone + quickstart (~60 seconds)
 

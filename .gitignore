@@ -9,3 +9,9 @@ dist/
 data/
 logs/
 packaging/sea/build/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+python-sdk/dist/
+python-sdk/build/

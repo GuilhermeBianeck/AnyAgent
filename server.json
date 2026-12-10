@@ -1,0 +1,62 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.guilhermebianeck/anyagent",
+  "title": "AnyAgent — Multi-Machine Self-Hosted MCP & A2A Bridge",
+  "description": "Self-hosted, privacy-first, model-agnostic bridge exposing remote CLI agents (Claude Code, Codex, Gemini), local LLMs (Ollama, vLLM, ComfyUI), and remote stdio MCP servers (Xcode, Postgres) over mutual-Ed25519 WSS with zero inbound ports.",
+  "version": "1.0.0",
+  "repository": {
+    "url": "https://github.com/GuilhermeBianeck/AnyAgent",
+    "source": "github"
+  },
+  "websiteUrl": "https://github.com/GuilhermeBianeck/AnyAgent",
+  "packages": [
+    {
+      "registryType": "oci",
+      "identifier": "ghcr.io/guilhermebianeck/anyagent/hub:1.0.0",
+      "transport": {
+        "type": "streamable-http",
+        "url": "http://127.0.0.1:3000/mcp"
+      },
+      "environmentVariables": [
+        {
+          "name": "MCP_TOKEN",
+          "description": "Admin bearer token for MCP & A2A access (or use OAuth 2.1 + PKCE)",
+          "isRequired": true,
+          "isSecret": true
+        },
+        {
+          "name": "WS_SECRET",
+          "description": "Optional pre-shared secret for worker WebSocket upgrades",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "MCP_TOOL_MODE",
+          "description": "Token-lean exposure mode: smart (default, <1,500 tokens), compact (O(1) 4-5 static tools), or explicit",
+          "isRequired": false,
+          "default": "smart"
+        },
+        {
+          "name": "A2A_ENABLED",
+          "description": "Set 1 to enable Ed25519 JWS-signed A2A v1.0+ Agent Cards and SSE streaming",
+          "isRequired": false,
+          "default": "0"
+        }
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:3000/mcp",
+      "headers": [
+        {
+          "name": "Authorization",
+          "description": "Bearer <MCP_TOKEN | scoped token | OAuth 2.1 access token>",
+          "isRequired": true,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

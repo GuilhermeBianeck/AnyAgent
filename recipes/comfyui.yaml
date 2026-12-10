@@ -1,0 +1,17 @@
+# Recipe: Local ComfyUI diffusion image rendering (queue + poll)
+name: comfyui
+driver: http
+description: Local ComfyUI diffusion image renderer
+capabilities: [image, diffusion, render, art]
+agents:
+  - name: comfyui
+    driver: http
+    description: Local ComfyUI image rendering pipeline
+    capabilities: [image, diffusion, render, art]
+    concurrency: 1
+    resourceLock: gpu0
+    sandbox: none
+    http:
+      url: http://127.0.0.1:8188
+      format: comfyui
+      timeoutMs: 600000
