@@ -18,8 +18,10 @@ import { homedir, tmpdir } from 'os';
 import { join, resolve, delimiter } from 'path';
 import { randomBytes } from 'crypto';
 import type { SandboxLevel } from '@anyagent/sdk';
+import type { ContainerSandboxConfig } from './config.js';
 
-export type SandboxBackend = 'sandbox-exec' | 'bwrap' | 'none';
+export type ContainerRuntimeKind = 'docker' | 'podman' | 'container';
+export type SandboxBackend = 'sandbox-exec' | 'bwrap' | 'docker' | 'podman' | 'container' | 'none';
 
 export interface SandboxWrapParams {
   binary: string;
@@ -28,6 +30,8 @@ export interface SandboxWrapParams {
   cwd: string;
   allowedCwds?: string[];
   extraDeniedReadPaths?: string[];
+  container?: ContainerSandboxConfig;
+  envAllowlist?: string[];
 }
 
 export interface SandboxWrapResult {
@@ -175,11 +179,142 @@ export function buildBwrapArgs(opts: {
   return bwrapArgs;
 }
 
+export function detectContainerRuntime(
+  preferred?: ContainerSandboxConfig['runtime'],
+): { kind: ContainerRuntimeKind; binary: string } | null {
+  const envOverride = process.env.ANYAGENT_CONTAINER_RUNTIME?.trim();
+  if (envOverride) {
+    const resolved = findOnPath(envOverride);
+    if (!resolved) return null;
+    const lower = envOverride.toLowerCase();
+    const kind: ContainerRuntimeKind = lower.includes('podman')
+      ? 'podman'
+      : lower.endsWith('/container') || lower === 'container'
+        ? 'container'
+        : 'docker';
+    return { kind, binary: resolved };
+  }
+
+  const order: ContainerRuntimeKind[] = preferred && preferred !== 'auto'
+    ? [preferred]
+    : process.platform === 'darwin'
+      ? ['container', 'podman', 'docker']
+      : ['podman', 'docker'];
+
+  for (const kind of order) {
+    const bin = findOnPath(kind);
+    if (bin) return { kind, binary: bin };
+  }
+  return null;
+}
+
+const SAFE_IMAGE_RE = /^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/;
+const SAFE_LIMIT_RE = /^[0-9]+(\.[0-9]+)?[kKmMgG]?$/;
+
+/**
+ * Build hardened OCI (`docker` / `podman`) or Apple Containerization (`container` microVM)
+ * arguments with least-privilege isolation (`--read-only`, `--cap-drop=ALL`,
+ * `no-new-privileges`, `--network=none` by default, PID/memory/CPU limits,
+ * workspace-only RW bind mount).
+ */
+export function buildContainerRunArgs(opts: {
+  kind: ContainerRuntimeKind;
+  binary: string;
+  args: string[];
+  cwd: string;
+  container: ContainerSandboxConfig;
+  envAllowlist?: string[];
+}): string[] {
+  const { kind, container } = opts;
+  if (!SAFE_IMAGE_RE.test(container.image)) {
+    throw new Error(`Unsafe container image reference: "${container.image}"`);
+  }
+  const memory = container.memory && SAFE_LIMIT_RE.test(container.memory) ? container.memory : '512m';
+  const cpus = container.cpus && SAFE_LIMIT_RE.test(container.cpus) ? container.cpus : '1.0';
+  const pidsLimit = Math.max(8, Math.min(4096, Math.floor(container.pidsLimit ?? 128)));
+  const network = container.network ?? 'none';
+  const canonCwd = canonicalizePaths(opts.cwd).pop() ?? resolve(opts.cwd);
+
+  const envFlags: string[] = [];
+  for (const key of opts.envAllowlist ?? []) {
+    if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && process.env[key] !== undefined) {
+      envFlags.push('-e', `${key}=${process.env[key]}`);
+    }
+  }
+
+  if (kind === 'container') {
+    // Apple Containerization microVM CLI (`container run ...`)
+    const vmArgs: string[] = [
+      'run', '--rm', '-i',
+      '--memory', memory,
+      '--cpus', cpus,
+      '--network', network,
+      '--volume', `${canonCwd}:/workspace`,
+      '--workdir', '/workspace',
+      ...envFlags,
+    ];
+    if (container.readOnly !== false) vmArgs.push('--read-only');
+    for (const mount of container.extraMounts ?? []) {
+      vmArgs.push('--volume', `${mount}:ro`);
+    }
+    vmArgs.push(container.image, opts.binary, ...opts.args);
+    return vmArgs;
+  }
+
+  // Standard OCI CLI (`docker` / `podman`)
+  const ociArgs: string[] = [
+    'run', '--rm', '-i',
+    '--cap-drop=ALL',
+    '--security-opt=no-new-privileges:true',
+    '--pids-limit', String(pidsLimit),
+    '--memory', memory,
+    '--cpus', cpus,
+    '--network', network,
+    '--tmpfs', '/tmp:rw,noexec,nosuid,size=64m',
+    '-v', `${canonCwd}:/workspace:rw`,
+    '-w', '/workspace',
+    ...envFlags,
+  ];
+  if (container.readOnly !== false) {
+    ociArgs.push('--read-only');
+  }
+  for (const mount of container.extraMounts ?? []) {
+    ociArgs.push('-v', `${mount}:ro`);
+  }
+  ociArgs.push(container.image, opts.binary, ...opts.args);
+  return ociArgs;
+}
+
 let warnedFallback = false;
 
 export function wrapWithSandbox(params: SandboxWrapParams): SandboxWrapResult {
   if (params.level === 'none') {
     return { command: params.binary, args: params.args, active: false, backend: 'none', cleanup: () => {} };
+  }
+
+  if (params.level === 'container') {
+    if (!params.container?.image) {
+      throw new Error(`Container sandbox requested for "${params.binary}", but container.image is not configured`);
+    }
+    const rt = detectContainerRuntime(params.container.runtime);
+    if (!rt) {
+      throw new Error(`Container sandbox requested for "${params.binary}", but no OCI runtime (docker, podman, or Apple container) was found on PATH`);
+    }
+    const runArgs = buildContainerRunArgs({
+      kind: rt.kind,
+      binary: params.binary,
+      args: params.args,
+      cwd: params.cwd,
+      container: params.container,
+      envAllowlist: params.envAllowlist,
+    });
+    return {
+      command: rt.binary,
+      args: runArgs,
+      active: true,
+      backend: rt.kind,
+      cleanup: () => {},
+    };
   }
 
   const backend = detectSandboxBackend();

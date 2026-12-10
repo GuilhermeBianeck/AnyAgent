@@ -12,6 +12,9 @@ import { startCli } from './cli.js';
 import { startAdminSocket, type AdminSocketHandle } from './admin-socket.js';
 import { startConsoleServer, type ConsoleServerHandle } from './console.js';
 import { startChatPlugins } from './plugins/index.js';
+import { initCedarFromEnv } from './cedar.js';
+import { startTelemetry, stopTelemetry } from './otel.js';
+import { initStorageAdapter, getStorageAdapter } from './storage-adapter.js';
 import { failStaleTasks, clearAllSessions, cleanOldTasks, expireStaleApprovals } from './db.js';
 import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
@@ -42,6 +45,13 @@ cleanOldTasks(30);
 const buildInfo = getBuildInfo();
 console.log(`[hub] AnyAgent v${buildInfo.version} on ${buildInfo.node}`);
 emitEvent('hub.started', { detail: `v${buildInfo.version}` });
+
+// Phase 5: Opt-in OTel telemetry, Cedar policy-as-code, and StorageAdapter (SQLite default / Postgres HA)
+startTelemetry();
+initCedarFromEnv();
+initStorageAdapter().catch((err) => {
+  console.error('[storage] Failed to initialize storage adapter:', err instanceof Error ? err.message : String(err));
+});
 
 // Operator Console (Phase 4 — loopback-default :3030, installable PWA cockpit)
 let consoleHandle: ConsoleServerHandle | null = null;
@@ -92,7 +102,9 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
       chatPluginsPromise.then(p => p.stopAll()),
       consoleHandle?.close(),
       adminHandle?.close(),
+      getStorageAdapter().close(),
     ]).finally(() => {
+      stopTelemetry();
       process.exit(0);
     });
     setTimeout(() => process.exit(0), 500).unref();

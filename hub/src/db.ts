@@ -331,6 +331,14 @@ db.exec(`
     auth TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Phase 5: Opt-in Multi-User RBAC role bindings (admin | operator | viewer)
+  CREATE TABLE IF NOT EXISTS rbac_roles (
+    principal TEXT PRIMARY KEY,
+    role TEXT NOT NULL,
+    provider TEXT NOT NULL DEFAULT 'local',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
@@ -1394,4 +1402,34 @@ export function listConsolePushSubscriptions(): ConsolePushSubscriptionRow[] {
 
 export function deleteConsolePushSubscription(endpoint: string): boolean {
   return db.prepare(`DELETE FROM console_push_subscriptions WHERE endpoint = ?`).run(endpoint).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 5: Multi-User RBAC Role Bindings
+// ---------------------------------------------------------------------------
+
+export interface RbacRoleRow {
+  principal: string;
+  role: string;
+  provider: string;
+  updated_at: string;
+}
+
+export function upsertRbacRole(principal: string, role: string, provider = 'local'): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO rbac_roles (principal, role, provider, updated_at)
+     VALUES (?, ?, ?, datetime('now'))`
+  ).run(principal, role, provider);
+}
+
+export function getRbacRole(principal: string): RbacRoleRow | undefined {
+  return db.prepare(`SELECT * FROM rbac_roles WHERE principal = ?`).get(principal) as RbacRoleRow | undefined;
+}
+
+export function listRbacRoles(): RbacRoleRow[] {
+  return db.prepare(`SELECT * FROM rbac_roles ORDER BY principal ASC`).all() as RbacRoleRow[];
+}
+
+export function deleteRbacRole(principal: string): boolean {
+  return db.prepare(`DELETE FROM rbac_roles WHERE principal = ?`).run(principal).changes > 0;
 }

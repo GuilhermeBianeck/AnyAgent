@@ -38,6 +38,8 @@ import { buildSpawnContext } from './context.js';
 import { waitForTaskTerminalEvent, eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
 import { evaluateApprovalPolicy } from './policy.js';
+import { evaluateActiveCedar } from './cedar.js';
+import { resolvePrincipalRole } from './enterprise-auth.js';
 import { routeIntent, type RoutingDecision } from './router.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
@@ -167,6 +169,52 @@ export function startAgentForTask(
   const wasAlreadyApproved = currentTask?.status === 'submitted' && currentTask?.routing_method !== null;
 
   if (!wasAlreadyApproved) {
+    // Opt-in Cedar Policy-as-Code evaluation (no-op when no Cedar policies loaded)
+    const cedarDecision = evaluateActiveCedar({
+      principal: {
+        id: principalId,
+        role: resolvePrincipalRole(principalId.replace(/^console:/, ''), 'admin'),
+      },
+      action: 'run',
+      resource: {
+        name: agent.name,
+        nodeAlias,
+        driver: agent.driver ?? 'exec',
+        sandbox: agent.sandbox ?? 'standard',
+      },
+      context: {
+        surface,
+        source,
+        intent,
+        tokenLabel: tokenLabel ?? '',
+        cwd: opts?.cwd ?? '',
+      },
+    });
+
+    if (cedarDecision.decision === 'forbid') {
+      updateTaskStatus(taskId, 'failed', {
+        error: `Denied by Cedar policy: ${cedarDecision.reason}`,
+        agent_name: agent.name,
+        node_id: agent.node_id,
+        routing_method: routingMethod,
+      });
+      result.outcome = 'failed';
+      result.error = cedarDecision.reason;
+      return result;
+    }
+
+    if (cedarDecision.decision === 'require_approval') {
+      const expiresAt = new Date(Date.now() + APPROVAL_TIMEOUT_MS).toISOString();
+      updateTaskStatus(taskId, 'pending_approval', {
+        agent_name: agent.name,
+        node_id: agent.node_id,
+        routing_method: routingMethod,
+        approval_expires_at: expiresAt,
+      });
+      result.outcome = 'pending_approval';
+      return result;
+    }
+
     const decision = evaluateApprovalPolicy({
       surface,
       agentName: agent.name,

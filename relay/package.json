@@ -1,0 +1,14 @@
+{
+  "name": "@anyagent/blind-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-knowledge, RAM-only, self-hostable blind E2E wakeup relay for AnyAgent companions (X25519 + HKDF-SHA256 + AES-256-GCM).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "start": "node src/index.mjs"
+  }
+}

@@ -30,6 +30,10 @@ import { isNodeOnline } from './gateway.js';
 import { listPendingReviews, approvePendingAgent, rejectPendingAgent } from './declare.js';
 import { createToken, listTokens, revokeToken, TokenError } from './tokens.js';
 import { createMagicLink } from './console-auth.js';
+import { getCedarPolicySource, setCedarPolicySource } from './cedar.js';
+import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
+import { getStorageAdapter } from './storage-adapter.js';
+import { getAllRbacRoles, isValidRole, removePrincipalRole, setPrincipalRole } from './enterprise-auth.js';
 import type { PolicyAction, TaskSource } from './types.js';
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -129,6 +133,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
           workersOnline: onlineCount,
           workersTotal: nodes.length,
           activeLeases: scheduler.getAllLeases().length,
+          storage: getStorageAdapter().health(),
         });
         return;
       }
@@ -447,6 +452,50 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 64) : 'operator';
         const link = createMagicLink(base, label);
         sendJson(res, 200, link);
+        return;
+      }
+
+      // --- Phase 5: Telemetry, Prometheus Metrics, Cedar Policies & RBAC ---
+      if (method === 'GET' && pathname === '/v1/telemetry') {
+        sendJson(res, 200, getTelemetrySnapshot());
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/metrics') {
+        res.writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(renderPrometheusMetrics());
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/cedar') {
+        sendJson(res, 200, getCedarPolicySource());
+        return;
+      }
+      if (method === 'PUT' && pathname === '/v1/cedar') {
+        const body = await readJsonBody(req);
+        const source = typeof body.source === 'string' ? body.source : '';
+        const policies = setCedarPolicySource(source);
+        sendJson(res, 200, { ok: true, count: policies.length, policies });
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/rbac/roles') {
+        sendJson(res, 200, { roles: getAllRbacRoles() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/rbac/roles') {
+        const body = await readJsonBody(req);
+        const principal = typeof body.principal === 'string' ? body.principal.trim() : '';
+        const role = typeof body.role === 'string' ? body.role.trim() : '';
+        if (!principal || !isValidRole(role)) {
+          sendJson(res, 400, { error: 'principal and valid role (viewer|operator|admin) required' });
+          return;
+        }
+        setPrincipalRole(principal, role, 'admin');
+        sendJson(res, 200, { ok: true, principal, role });
+        return;
+      }
+      const rbacDelMatch = pathname.match(/^\/v1\/rbac\/roles\/(.+)$/);
+      if (method === 'DELETE' && rbacDelMatch) {
+        const ok = removePrincipalRole(decodeURIComponent(rbacDelMatch[1]));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Role binding not found' });
         return;
       }
 

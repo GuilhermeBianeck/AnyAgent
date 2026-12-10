@@ -39,12 +39,32 @@ export interface McpProxyConfig {
   prefix?: string;
 }
 
+export interface ContainerSandboxConfig {
+  /** OCI container image (e.g. `node:22-alpine`, `python:3.12-slim`). Required when `sandbox: container`. */
+  image: string;
+  /** Runtime override: auto (default) | docker | podman | container (Apple Containerization microVM). */
+  runtime?: 'auto' | 'docker' | 'podman' | 'container';
+  /** Network mode (default 'none' for strict egress isolation). */
+  network?: 'none' | 'bridge' | 'host';
+  /** Memory limit (default '512m'). */
+  memory?: string;
+  /** CPU quota (default '1.0'). */
+  cpus?: string;
+  /** Max PIDs inside container (default 128). */
+  pidsLimit?: number;
+  /** Mount root filesystem read-only (default true). */
+  readOnly?: boolean;
+  /** Optional read-only extra mounts (`hostPath:containerPath`). */
+  extraMounts?: string[];
+}
+
 export interface LocalAgentConfig extends AgentDef {
   driver: AgentDriver;
   concurrency: number;
   resourceLock?: string;
   timeoutMs?: number;
   sandbox: SandboxLevel;
+  container?: ContainerSandboxConfig;
   cwd?: string;
   allowedCwds?: string[];
   envAllowlist?: string[];
@@ -192,6 +212,39 @@ export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: 
     throw new Error(`Invalid agent "${name}": "timeoutMs" must be >= 100`);
   }
 
+  let container: ContainerSandboxConfig | undefined;
+  if (a.container !== undefined) {
+    if (!a.container || typeof a.container !== 'object' || Array.isArray(a.container)) {
+      throw new Error(`Invalid agent "${name}": "container" must be an object`);
+    }
+    const c = a.container as Record<string, unknown>;
+    const image = typeof c.image === 'string' ? c.image.trim() : '';
+    if (!image || !/^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$/.test(image)) {
+      throw new Error(`Invalid agent "${name}": invalid container.image "${image}"`);
+    }
+    const runtime = c.runtime === undefined ? 'auto' : String(c.runtime);
+    if (!['auto', 'docker', 'podman', 'container'].includes(runtime)) {
+      throw new Error(`Invalid agent "${name}": unsupported container.runtime "${runtime}"`);
+    }
+    const network = c.network === undefined ? 'none' : String(c.network);
+    if (!['none', 'bridge', 'host'].includes(network)) {
+      throw new Error(`Invalid agent "${name}": unsupported container.network "${network}"`);
+    }
+    container = {
+      image,
+      runtime: runtime as ContainerSandboxConfig['runtime'],
+      network: network as ContainerSandboxConfig['network'],
+      memory: typeof c.memory === 'string' && c.memory.trim() ? c.memory.trim() : '512m',
+      cpus: typeof c.cpus === 'string' && c.cpus.trim() ? c.cpus.trim() : '1.0',
+      pidsLimit: typeof c.pidsLimit === 'number' && Number.isFinite(c.pidsLimit) && c.pidsLimit >= 8 ? Math.floor(c.pidsLimit) : 128,
+      readOnly: c.readOnly !== false,
+      extraMounts: c.extraMounts !== undefined ? asStringArray(c.extraMounts, 'container.extraMounts', name) : undefined,
+    };
+  }
+  if (sandbox === 'container' && !container?.image) {
+    throw new Error(`Invalid agent "${name}": sandbox="container" requires container.image`);
+  }
+
   return {
     name,
     driver,
@@ -204,6 +257,7 @@ export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: 
     resourceLock: typeof a.resourceLock === 'string' && a.resourceLock.trim() ? a.resourceLock.trim() : undefined,
     timeoutMs,
     sandbox,
+    container,
     cwd: typeof a.cwd === 'string' && a.cwd.trim() ? a.cwd.trim() : undefined,
     allowedCwds: a.allowedCwds !== undefined ? asStringArray(a.allowedCwds, 'allowedCwds', name) : undefined,
     envAllowlist: a.envAllowlist !== undefined ? asStringArray(a.envAllowlist, 'envAllowlist', name) : undefined,

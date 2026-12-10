@@ -44,6 +44,14 @@ import {
 import {
   CONSOLE_HTML, CONSOLE_CSS, CONSOLE_JS, CONSOLE_MANIFEST, CONSOLE_SW_JS, CONSOLE_ICON_SVG,
 } from './console-ui.js';
+import {
+  completeOidcCallback, getAllRbacRoles, getOidcConfig, getSamlConfig,
+  hasRequiredRole, isValidRole, removePrincipalRole, setPrincipalRole,
+  startOidcAuthorization, verifySamlResponse, type RbacRole,
+} from './enterprise-auth.js';
+import { evaluateActiveCedar, getCedarPolicySource, setCedarPolicySource } from './cedar.js';
+import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
+import { getStorageAdapter } from './storage-adapter.js';
 import type { PolicyAction } from './types.js';
 
 const MAX_BODY_BYTES = 262_144;
@@ -160,6 +168,12 @@ function requiresStepUpCheck(principal: ConsolePrincipal): boolean {
   return !principal.steppedUp;
 }
 
+function enforceRole(principal: ConsolePrincipal, required: RbacRole, res: ServerResponse): boolean {
+  if (hasRequiredRole(principal.role, required)) return true;
+  sendJson(res, 403, { error: `Insufficient RBAC role "${principal.role}" (requires "${required}")` });
+  return false;
+}
+
 export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promise<ConsoleServerHandle> {
   ensureTaskLogSubscriber();
   const uiPort = opts.port ?? (parseInt(process.env.UI_PORT ?? '3030', 10) || 3030);
@@ -237,12 +251,17 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       tokens: listTokens(),
       passkeys: getRegisteredPasskeysSummary(),
       pushSubscriptionsCount: listConsolePushSubscriptions().length,
+      storage: getStorageAdapter().health(),
+      telemetry: getTelemetrySnapshot(),
+      cedarCount: getCedarPolicySource().policies.length,
+      rbacRoles: getAllRbacRoles(),
       wakeupPlugins: {
         telegram: Boolean(process.env.BOT_TOKEN),
         discord: Boolean(process.env.DISCORD_WEBHOOK_URL),
         slack: Boolean(process.env.SLACK_WEBHOOK_URL),
         ntfy: Boolean(process.env.NTFY_URL),
         gotify: Boolean(process.env.GOTIFY_URL && process.env.GOTIFY_TOKEN),
+        blindRelay: Boolean(process.env.BLIND_RELAY_URL && process.env.BLIND_RELAY_RECIPIENT_PUBKEY),
       },
     };
   };
@@ -329,12 +348,71 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
+      // --- Enterprise SSO: Opt-in OIDC (PKCE S256) & SAML 2.0 ACS (Phase 5 — P5.2) ---
+      if (method === 'GET' && pathname === '/auth/oidc/login') {
+        const oidc = getOidcConfig();
+        if (!oidc) { sendJson(res, 404, { error: 'OIDC SSO is not configured' }); return; }
+        const { authorizationUrl } = await startOidcAuthorization(oidc);
+        res.writeHead(302, { ...SECURITY_HEADERS, Location: authorizationUrl, 'Cache-Control': 'no-store' });
+        res.end();
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/auth/oidc/callback') {
+        const oidc = getOidcConfig();
+        if (!oidc) { sendJson(res, 404, { error: 'OIDC SSO is not configured' }); return; }
+        const code = urlObj.searchParams.get('code') ?? '';
+        const state = urlObj.searchParams.get('state') ?? '';
+        if (!code || !state) { sendJson(res, 400, { error: 'Missing OIDC code or state' }); return; }
+        const identity = await completeOidcCallback(oidc, code, state);
+        const session = createConsoleSession(identity.principal, 'oidc', true, identity.role);
+        res.writeHead(302, {
+          ...SECURITY_HEADERS,
+          Location: '/',
+          'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls),
+          'Cache-Control': 'no-store',
+        });
+        res.end();
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/auth/saml/acs') {
+        const saml = getSamlConfig();
+        if (!saml) { sendJson(res, 404, { error: 'SAML 2.0 SSO is not configured' }); return; }
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const c of req) {
+          const b = Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array);
+          total += b.length;
+          if (total > MAX_BODY_BYTES) throw new Error('Body too large');
+          chunks.push(b);
+        }
+        const rawBody = Buffer.concat(chunks).toString('utf-8');
+        let samlResponse = '';
+        if (req.headers['content-type']?.includes('application/json')) {
+          samlResponse = String((JSON.parse(rawBody || '{}') as Record<string, unknown>).SAMLResponse ?? '');
+        } else {
+          samlResponse = new URLSearchParams(rawBody).get('SAMLResponse') ?? '';
+        }
+        if (!samlResponse) { sendJson(res, 400, { error: 'Missing SAMLResponse' }); return; }
+        const verified = verifySamlResponse(samlResponse, saml);
+        const session = createConsoleSession(verified.principal, 'saml', true, verified.role);
+        sendJson(
+          res,
+          200,
+          { ok: true, principal: session.principal },
+          { 'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls) },
+        );
+        return;
+      }
+
       if (method === 'GET' && pathname === '/api/auth/me') {
         const principal = resolveConsoleSession(req);
         sendJson(res, 200, {
           authenticated: Boolean(principal),
           principal: principal ? {
             principal: principal.principal,
+            role: principal.role,
             authMethod: principal.authMethod,
             expiresAt: principal.expiresAt,
             steppedUp: principal.steppedUp,
@@ -343,6 +421,8 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           hasPasskeys: getRegisteredPasskeysSummary().length > 0,
           requireStepUp: isStepUpRequired(),
           tailscaleTrusted: isTailscaleProxyTrusted(),
+          oidcEnabled: Boolean(getOidcConfig()),
+          samlEnabled: Boolean(getSamlConfig()),
         });
         return;
       }
@@ -502,6 +582,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       // --- Task Launcher, Cancel, Retry & Interactive PTY Input ---
       if (method === 'POST' && pathname === '/api/tasks') {
+        if (!enforceRole(principal, 'operator', res)) return;
         const body = await readJsonBody(req);
         const intent = typeof body.intent === 'string' ? body.intent.trim() : '';
         if (!intent) { sendJson(res, 400, { error: 'Prompt intent is required' }); return; }
@@ -550,6 +631,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const taskCancelMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/cancel$/);
       if (method === 'POST' && taskCancelMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
         const id = decodeURIComponent(taskCancelMatch[1]);
         const result = cancelTask(id, `console:${principal.principal}`);
         sendJson(res, result.ok ? 200 : 400, result);
@@ -558,6 +640,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const taskRetryMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/retry$/);
       if (method === 'POST' && taskRetryMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
         const id = decodeURIComponent(taskRetryMatch[1]);
         const prev = getTask(id);
         if (!prev) { sendJson(res, 404, { error: 'Task not found' }); return; }
@@ -583,6 +666,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const taskInputMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/input$/);
       if (method === 'POST' && taskInputMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
         const id = decodeURIComponent(taskInputMatch[1]);
         const task = getTask(id);
         if (!task || task.status !== 'running' || !task.node_id) {
@@ -600,6 +684,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       // --- Governance Inbox: Approvals, Reviews & Declarative Policies ---
       const approveMatch = pathname.match(/^\/api\/approvals\/([^/]+)\/(approve|deny|trust)$/);
       if (method === 'POST' && approveMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
         const id = decodeURIComponent(approveMatch[1]);
         const decision = approveMatch[2] as 'approve' | 'deny' | 'trust';
         const resDec = handleApprovalDecision(id, decision);
@@ -617,6 +702,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       }
 
       if (method === 'POST' && pathname === '/api/approvals/mode') {
+        if (!enforceRole(principal, 'admin', res)) return;
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
         const body = await readJsonBody(req);
         const mode = body.mode;
@@ -631,6 +717,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const reviewMatch = pathname.match(/^\/api\/reviews\/(\d+)\/(approve|reject)$/);
       if (method === 'POST' && reviewMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
         const id = parseInt(reviewMatch[1], 10);
         const action = reviewMatch[2];
         const body = await readJsonBody(req);
@@ -643,6 +730,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       }
 
       if (method === 'POST' && pathname === '/api/policies') {
+        if (!enforceRole(principal, 'admin', res)) return;
         const body = await readJsonBody(req);
         const action = body.action as PolicyAction;
         if (action !== 'allow' && action !== 'require_approval' && action !== 'deny') {
@@ -663,6 +751,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const policyDeleteMatch = pathname.match(/^\/api\/policies\/(\d+)$/);
       if (method === 'DELETE' && policyDeleteMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
         const ok = deleteApprovalPolicy(parseInt(policyDeleteMatch[1], 10));
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Policy not found' });
@@ -671,6 +760,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       // --- Fleet Pairing (Single-URI + Offline SVG QR) & Worker Revocation ---
       if (method === 'POST' && pathname === '/api/pair') {
+        if (!enforceRole(principal, 'operator', res)) return;
         const body = await readJsonBody(req);
         const defaultScheme = useTls ? 'wss' : 'ws';
         const hostName = req.headers.host?.split(':')[0] || '127.0.0.1';
@@ -691,6 +781,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const revokeMatch = pathname.match(/^\/api\/workers\/([^/]+)\/revoke$/);
       if (method === 'POST' && revokeMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
         const nodeId = decodeURIComponent(revokeMatch[1]);
         const ok = revokeWorker(nodeId);
@@ -700,6 +791,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       // --- Scoped Tokens (node_id-bound) ---
       if (method === 'POST' && pathname === '/api/tokens') {
+        if (!enforceRole(principal, 'admin', res)) return;
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
         const body = await readJsonBody(req);
         const label = typeof body.label === 'string' ? body.label.trim() : '';
@@ -717,6 +809,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       const tokenDeleteMatch = pathname.match(/^\/api\/tokens\/([^/]+)$/);
       if (method === 'DELETE' && tokenDeleteMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
         const label = decodeURIComponent(tokenDeleteMatch[1]);
         const ok = revokeToken(label);
         sendJson(res, ok ? 200 : 404, ok ? { ok: true, label } : { error: 'Token not found' });
@@ -743,18 +836,87 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       // --- Global Pause / Resume / Panic Kill ---
       if (method === 'POST' && pathname === '/api/pause') {
+        if (!enforceRole(principal, 'admin', res)) return;
         setHubPaused(true);
         sendJson(res, 200, { ok: true, paused: true });
         return;
       }
       if (method === 'POST' && pathname === '/api/resume') {
+        if (!enforceRole(principal, 'admin', res)) return;
         setHubPaused(false);
         sendJson(res, 200, { ok: true, paused: false });
         return;
       }
       if (method === 'POST' && pathname === '/api/panic') {
+        if (!enforceRole(principal, 'admin', res)) return;
         const resPanic = panicStopAll(`console:${principal.principal}`);
         sendJson(res, 200, { ok: true, paused: true, ...resPanic });
+        return;
+      }
+
+      // --- Phase 5: Telemetry / Cost Dashboard, Prometheus Metrics, Cedar Policies & RBAC ---
+      if (method === 'GET' && pathname === '/api/telemetry') {
+        sendJson(res, 200, getTelemetrySnapshot());
+        return;
+      }
+      if (method === 'GET' && pathname === '/metrics') {
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; version=0.0.4; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end(renderPrometheusMetrics());
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/cedar') {
+        sendJson(res, 200, getCedarPolicySource());
+        return;
+      }
+      if (method === 'PUT' && pathname === '/api/cedar') {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const body = await readJsonBody(req);
+        const source = typeof body.source === 'string' ? body.source : '';
+        const policies = setCedarPolicySource(source);
+        sendJson(res, 200, { ok: true, count: policies.length, policies });
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/cedar/evaluate') {
+        const body = await readJsonBody(req);
+        const evalRes = evaluateActiveCedar({
+          principal: {
+            id: String((body.principal as Record<string, unknown> | undefined)?.id ?? principal.principal),
+            role: String((body.principal as Record<string, unknown> | undefined)?.role ?? principal.role),
+          },
+          action: String(body.action ?? 'run'),
+          resource: {
+            name: String((body.resource as Record<string, unknown> | undefined)?.name ?? '*'),
+            nodeAlias: (body.resource as Record<string, unknown> | undefined)?.nodeAlias as string | undefined,
+            driver: (body.resource as Record<string, unknown> | undefined)?.driver as string | undefined,
+            sandbox: (body.resource as Record<string, unknown> | undefined)?.sandbox as string | undefined,
+          },
+          context: (body.context && typeof body.context === 'object' ? body.context : {}) as Record<string, unknown>,
+        });
+        sendJson(res, 200, evalRes);
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/rbac/roles') {
+        sendJson(res, 200, { roles: getAllRbacRoles() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/rbac/roles') {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const body = await readJsonBody(req);
+        const target = typeof body.principal === 'string' ? body.principal.trim() : '';
+        const role = typeof body.role === 'string' ? body.role.trim() : '';
+        if (!target || !isValidRole(role)) {
+          sendJson(res, 400, { error: 'principal and valid role (viewer|operator|admin) required' });
+          return;
+        }
+        setPrincipalRole(target, role, 'console');
+        sendJson(res, 200, { ok: true, principal: target, role });
+        return;
+      }
+      const rbacDeleteMatch = pathname.match(/^\/api\/rbac\/roles\/(.+)$/);
+      if (method === 'DELETE' && rbacDeleteMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const ok = removePrincipalRole(decodeURIComponent(rbacDeleteMatch[1]));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Role binding not found' });
         return;
       }
 

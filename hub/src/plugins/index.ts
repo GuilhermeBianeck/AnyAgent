@@ -6,12 +6,14 @@
 import { createDiscordPlugin } from './discord.js';
 import { createSlackPlugin } from './slack.js';
 import { createWakeupPlugin } from './ntfy.js';
+import { createBlindRelayPlugin } from './blind-relay.js';
 import type { ChatPlugin } from './types.js';
 
 export type { ChatPlugin } from './types.js';
 export { createDiscordPlugin } from './discord.js';
 export { createSlackPlugin } from './slack.js';
 export { createWakeupPlugin } from './ntfy.js';
+export { createBlindRelayPlugin } from './blind-relay.js';
 
 export async function startChatPlugins(): Promise<{ plugins: ChatPlugin[]; stopAll: () => Promise<void> }> {
   const plugins: ChatPlugin[] = [];
@@ -39,6 +41,17 @@ export async function startChatPlugins(): Promise<{ plugins: ChatPlugin[]; stopA
     }));
   }
 
+  const blindRelayUrl = process.env.BLIND_RELAY_URL?.trim();
+  const blindRelayPubKey = process.env.BLIND_RELAY_RECIPIENT_PUBKEY?.trim();
+  if (blindRelayUrl && blindRelayPubKey) {
+    plugins.push(createBlindRelayPlugin({
+      relayUrl: blindRelayUrl,
+      recipientPublicKey: blindRelayPubKey,
+      channelId: process.env.BLIND_RELAY_CHANNEL_ID?.trim(),
+      publishToken: process.env.BLIND_RELAY_TOKEN?.trim(),
+    }));
+  }
+
   for (const p of plugins) {
     await p.start();
     console.log(`[hub] Chat plugin enabled: ${p.name}`);
@@ -47,7 +60,18 @@ export async function startChatPlugins(): Promise<{ plugins: ChatPlugin[]; stopA
   return {
     plugins,
     async stopAll() {
-      for (const p of plugins) {
+      const blindRelayUrl = process.env.BLIND_RELAY_URL?.trim();
+  const blindRelayPubKey = process.env.BLIND_RELAY_RECIPIENT_PUBKEY?.trim();
+  if (blindRelayUrl && blindRelayPubKey) {
+    plugins.push(createBlindRelayPlugin({
+      relayUrl: blindRelayUrl,
+      recipientPublicKey: blindRelayPubKey,
+      channelId: process.env.BLIND_RELAY_CHANNEL_ID?.trim(),
+      publishToken: process.env.BLIND_RELAY_TOKEN?.trim(),
+    }));
+  }
+
+  for (const p of plugins) {
         try { await p.stop(); } catch { /* ignore */ }
       }
     },

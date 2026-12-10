@@ -25,6 +25,7 @@ import {
 } from './db.js';
 import { getHubIdentity } from './hub-identity.js';
 import { dataDir } from './paths.js';
+import { resolvePrincipalRole, type RbacRole } from './enterprise-auth.js';
 
 export const SESSION_COOKIE_NAME = 'anyagent_console_sid';
 const MAGIC_LINK_TTL_MS = 5 * 60 * 1000;
@@ -33,7 +34,8 @@ const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 
 export interface ConsolePrincipal {
   principal: string;
-  authMethod: 'magic_link' | 'admin_token' | 'tailscale' | 'passkey';
+  role: RbacRole;
+  authMethod: 'magic_link' | 'admin_token' | 'tailscale' | 'passkey' | 'oidc' | 'saml';
   sessionHash?: string;
   expiresAt: string;
   steppedUp: boolean;
@@ -195,12 +197,14 @@ export function createConsoleSession(
   principal: string,
   authMethod: ConsolePrincipal['authMethod'],
   steppedUp = false,
+  explicitRole?: RbacRole,
 ): { rawSessionId: string; principal: ConsolePrincipal } {
   const rawSessionId = `aacs_${randomBytes(32).toString('base64url')}`;
   const sessionHash = sha256Hex(rawSessionId);
   const now = Date.now();
   const expiresAt = new Date(now + sessionTtlMs()).toISOString();
   const steppedUpUntil = steppedUp ? new Date(now + STEP_UP_WINDOW_MS).toISOString() : null;
+  const role = explicitRole ?? resolvePrincipalRole(principal, 'admin');
   insertConsoleSession({
     session_sha256: sessionHash,
     principal,
@@ -212,6 +216,7 @@ export function createConsoleSession(
     rawSessionId,
     principal: {
       principal,
+      role,
       authMethod,
       sessionHash,
       expiresAt,
@@ -257,8 +262,10 @@ export function resolveConsoleSession(req: IncomingMessage): ConsolePrincipal | 
           slideConsoleSession(hash, nextExp);
         }
         const steppedUp = Boolean(row.stepped_up_until && Date.parse(row.stepped_up_until) > Date.now());
+        const fallbackRole: RbacRole = row.auth_method === 'oidc' || row.auth_method === 'saml' ? 'viewer' : 'admin';
         return {
           principal: row.principal,
+          role: resolvePrincipalRole(row.principal, fallbackRole),
           authMethod: row.auth_method as ConsolePrincipal['authMethod'],
           sessionHash: hash,
           expiresAt: row.expires_at,
@@ -279,8 +286,10 @@ export function resolveConsoleSession(req: IncomingMessage): ConsolePrincipal | 
         .map(s => s.trim().toLowerCase())
         .filter(Boolean);
       if (allowedList.length === 0 || allowedList.includes(tsUser.toLowerCase())) {
+        const tsPrincipal = `tailscale:${tsUser}`;
         return {
-          principal: `tailscale:${tsUser}`,
+          principal: tsPrincipal,
+          role: resolvePrincipalRole(tsPrincipal, 'admin'),
           authMethod: 'tailscale',
           expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
           steppedUp: true,

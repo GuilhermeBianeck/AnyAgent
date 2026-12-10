@@ -1,0 +1,829 @@
+//! All 4 Worker Drivers in native Rust for `anyagent-worker-lite`:
+//!   1. `exec`      — async child process + OS/OCI sandbox + separate stdout/stderr
+//!   2. `pty`       — native Unix `openpty` interactive terminal + `stdin` + `TIOCSWINSZ` resize
+//!   3. `http`      — Ollama / OpenAI / ComfyUI / raw HTTP with worker-local `headersEnv`
+//!   4. `mcp-proxy` — local stdio MCP server discovery (`tools/list`) + `tools/call` federation
+
+use crate::config::{LocalAgentConfig, McpProxyConfig, McpProxyEntry, resolve_validated_cwd};
+use crate::sandbox::wrap_with_sandbox;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::env;
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+use tokio::sync::{mpsc, oneshot, Mutex};
+
+const MAX_CAPTURED_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone)]
+pub enum WorkerOutbound {
+    JsonRpc(Value),
+    Binary(Vec<u8>),
+}
+
+pub enum TaskControl {
+    Kill,
+    Stdin(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+}
+
+pub fn sanitize_env(allowlist: Option<&[String]>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    for key in ["PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TERM", "TMPDIR", "SHELL"] {
+        if let Ok(val) = env::var(key) {
+            out.insert(key.to_string(), val);
+        }
+    }
+    if let Some(extra) = allowlist {
+        for key in extra {
+            if let Ok(val) = env::var(key) {
+                out.insert(key.clone(), val);
+            }
+        }
+    }
+    out
+}
+
+fn send_chunk(tx: &mpsc::UnboundedSender<WorkerOutbound>, task_id: &str, execution_id: Option<&str>, stream: &str, text: &str) {
+    let mut params = json!({
+        "taskId": task_id,
+        "stream": stream,
+        "text": text,
+    });
+    if let Some(eid) = execution_id {
+        params["executionId"] = json!(eid);
+    }
+    let _ = tx.send(WorkerOutbound::JsonRpc(json!({
+        "jsonrpc": "2.0",
+        "method": "chunk",
+        "params": params,
+    })));
+}
+
+fn send_output(
+    tx: &mpsc::UnboundedSender<WorkerOutbound>,
+    task_id: &str,
+    execution_id: Option<&str>,
+    kind: &str,
+    payload: Value,
+) {
+    let mut params = json!({
+        "taskId": task_id,
+        "type": kind,
+        "payload": payload,
+    });
+    if let Some(eid) = execution_id {
+        params["executionId"] = json!(eid);
+    }
+    let _ = tx.send(WorkerOutbound::JsonRpc(json!({
+        "jsonrpc": "2.0",
+        "method": "output",
+        "params": params,
+    })));
+}
+
+fn send_exit(
+    tx: &mpsc::UnboundedSender<WorkerOutbound>,
+    task_id: Option<&str>,
+    execution_id: Option<&str>,
+    code: i32,
+) {
+    let mut params = json!({ "code": code });
+    if let Some(tid) = task_id {
+        params["taskId"] = json!(tid);
+    }
+    if let Some(eid) = execution_id {
+        params["executionId"] = json!(eid);
+    }
+    let _ = tx.send(WorkerOutbound::JsonRpc(json!({
+        "jsonrpc": "2.0",
+        "method": "exit",
+        "params": params,
+    })));
+}
+
+fn cap_head_tail(s: &str) -> String {
+    if s.len() <= MAX_CAPTURED_BYTES {
+        return s.to_string();
+    }
+    let half = MAX_CAPTURED_BYTES / 2 - 48;
+    let head = &s[..s.floor_char_boundary(half)];
+    let tail = &s[s.ceil_char_boundary(s.len() - half)..];
+    format!("{head}\n\n...[truncated {} bytes]...\n\n{tail}", s.len() - MAX_CAPTURED_BYTES)
+}
+
+// ---------------------------------------------------------------------------
+// Driver 1: `exec`
+// ---------------------------------------------------------------------------
+
+pub fn spawn_exec_task(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    requested_cwd: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    let cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let wrapped = wrap_with_sandbox(
+        &agent.binary,
+        &agent.args,
+        &agent.sandbox,
+        &cwd,
+        agent.allowed_cwds.as_deref(),
+        agent.container.as_ref(),
+    )?;
+
+    let mut cmd = Command::new(&wrapped.command);
+    cmd.args(&wrapped.args)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(sanitize_env(agent.env_allowlist.as_deref()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn {}: {e}", wrapped.command))?;
+    let pid = child.id();
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Some(ctx) = context {
+            tokio::spawn(async move {
+                let mut payload = ctx;
+                if !payload.ends_with('\n') {
+                    payload.push('\n');
+                }
+                let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        }
+    }
+
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let timeout_ms = agent.timeout_ms;
+
+    tokio::spawn(async move {
+        let _keep_sandbox = wrapped; // keeps Seatbelt temp profile alive until process finishes
+        let stdout_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+
+        let tx_out = tx.clone();
+        let tid_out = task_id.clone();
+        let eid_out = execution_id.clone();
+        let sbuf_out = stdout_buf.clone();
+        let out_handle = tokio::spawn(async move {
+            if let Some(mut reader) = stdout.take() {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    send_chunk(&tx_out, &tid_out, eid_out.as_deref(), "stdout", &text);
+                    let mut guard = sbuf_out.lock().await;
+                    if guard.len() < MAX_CAPTURED_BYTES * 4 {
+                        guard.push_str(&text);
+                    }
+                }
+            }
+        });
+
+        let tx_err = tx.clone();
+        let tid_err = task_id.clone();
+        let eid_err = execution_id.clone();
+        let ebuf_err = stderr_buf.clone();
+        let err_handle = tokio::spawn(async move {
+            if let Some(mut reader) = stderr.take() {
+                let mut buf = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    let text = String::from_utf8_lossy(&buf[..n]).to_string();
+                    send_chunk(&tx_err, &tid_err, eid_err.as_deref(), "stderr", &text);
+                    let mut guard = ebuf_err.lock().await;
+                    if guard.len() < MAX_CAPTURED_BYTES * 2 {
+                        guard.push_str(&text);
+                    }
+                }
+            }
+        });
+
+        let mut killed = false;
+        let exit_code: i32 = loop {
+            tokio::select! {
+                status = child.wait() => {
+                    break status.ok().and_then(|s| s.code()).unwrap_or(if killed { 137 } else { 1 });
+                }
+                ctrl = ctrl_rx.recv() => {
+                    if let Some(TaskControl::Kill) = ctrl {
+                        killed = true;
+                        let _ = child.kill().await;
+                    }
+                }
+                _ = async {
+                    match timeout_ms {
+                        Some(ms) => tokio::time::sleep(std::time::Duration::from_millis(ms)).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    killed = true;
+                    let _ = child.kill().await;
+                }
+            }
+        };
+
+        let _ = out_handle.await;
+        let _ = err_handle.await;
+
+        let out_str = stdout_buf.lock().await.trim().to_string();
+        let err_str = stderr_buf.lock().await.trim().to_string();
+
+        if exit_code == 0 {
+            let text = if !out_str.is_empty() {
+                cap_head_tail(&out_str)
+            } else {
+                cap_head_tail(&err_str)
+            };
+            send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": text }));
+        } else {
+            let msg = if killed {
+                "Task killed or timed out".to_string()
+            } else if !err_str.is_empty() {
+                cap_head_tail(&err_str)
+            } else if !out_str.is_empty() {
+                cap_head_tail(&out_str)
+            } else {
+                format!("Process exited with code {exit_code}")
+            };
+            send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": msg }));
+        }
+        send_exit(&tx, Some(&task_id), execution_id.as_deref(), exit_code);
+        let _ = on_done.send(());
+    });
+
+    Ok(pid)
+}
+
+// ---------------------------------------------------------------------------
+// Driver 2: `pty` (Native Unix `openpty`)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+pub fn spawn_pty_task(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    requested_cwd: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let mut master_fd: libc::c_int = -1;
+    let mut slave_fd: libc::c_int = -1;
+    let mut ws = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    let rc = unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    };
+    if rc != 0 {
+        return Err("openpty() failed".into());
+    }
+
+    let mut std_cmd = std::process::Command::new(&agent.binary);
+    std_cmd
+        .args(&agent.args)
+        .current_dir(&cwd)
+        .env_clear()
+        .envs(sanitize_env(agent.env_allowlist.as_deref()))
+        .env("TERM", "xterm-256color");
+
+    let slave_for_child = slave_fd;
+    let master_for_child = master_fd;
+    unsafe {
+        std_cmd.pre_exec(move || {
+            libc::close(master_for_child);
+            libc::setsid();
+            #[cfg(target_os = "macos")]
+            libc::ioctl(slave_for_child, libc::TIOCSCTTY as libc::c_ulong, 0);
+            #[cfg(target_os = "linux")]
+            libc::ioctl(slave_for_child, libc::TIOCSCTTY as libc::c_ulong, 0);
+            libc::dup2(slave_for_child, 0);
+            libc::dup2(slave_for_child, 1);
+            libc::dup2(slave_for_child, 2);
+            if slave_for_child > 2 {
+                libc::close(slave_for_child);
+            }
+            Ok(())
+        });
+    }
+
+    let mut child = Command::from(std_cmd)
+        .spawn()
+        .map_err(|e| {
+            unsafe {
+                libc::close(master_fd);
+                libc::close(slave_fd);
+            }
+            format!("Failed to spawn PTY process {}: {e}", agent.binary)
+        })?;
+    unsafe { libc::close(slave_fd) };
+    let pid = child.id();
+
+    // Write initial context if provided
+    if let Some(ctx) = context {
+        let mut payload = ctx;
+        if !payload.ends_with('\n') {
+            payload.push('\n');
+        }
+        unsafe {
+            libc::write(
+                master_fd,
+                payload.as_ptr() as *const libc::c_void,
+                payload.len(),
+            );
+        }
+    }
+
+    let reader_fd = unsafe { libc::dup(master_fd) };
+    let captured = Arc::new(Mutex::new(String::new()));
+    let cap_clone = captured.clone();
+    let tx_read = tx.clone();
+    let tid_read = task_id.clone();
+    let eid_read = execution_id.clone();
+
+    let read_handle = tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = unsafe { std::fs::File::from_raw_fd(reader_fd) };
+        let mut buf = [0u8; 4096];
+        let mut local_acc = String::new();
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let bytes = buf[..n].to_vec();
+                    let text = String::from_utf8_lossy(&bytes).to_string();
+                    let _ = tx_read.send(WorkerOutbound::Binary(bytes));
+                    send_chunk(&tx_read, &tid_read, eid_read.as_deref(), "tty", &text);
+                    if local_acc.len() < MAX_CAPTURED_BYTES * 2 {
+                        local_acc.push_str(&text);
+                    }
+                }
+            }
+        }
+        local_acc
+    });
+
+    tokio::spawn(async move {
+        let exit_code = loop {
+            tokio::select! {
+                status = child.wait() => {
+                    break status.ok().and_then(|s| s.code()).unwrap_or(1);
+                }
+                ctrl = ctrl_rx.recv() => {
+                    match ctrl {
+                        Some(TaskControl::Kill) => {
+                            let _ = child.kill().await;
+                        }
+                        Some(TaskControl::Stdin(data)) => {
+                            unsafe {
+                                libc::write(master_fd, data.as_ptr() as *const libc::c_void, data.len());
+                            }
+                        }
+                        Some(TaskControl::Resize { cols, rows }) => {
+                            let ws = libc::winsize {
+                                ws_row: rows,
+                                ws_col: cols,
+                                ws_xpixel: 0,
+                                ws_ypixel: 0,
+                            };
+                            unsafe {
+                                libc::ioctl(master_fd, libc::TIOCSWINSZ as libc::c_ulong, &ws);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        };
+        unsafe { libc::close(master_fd) };
+        let acc = read_handle.await.unwrap_or_default();
+        *cap_clone.lock().await = acc.clone();
+        if exit_code == 0 {
+            send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(acc.trim()) }));
+        } else {
+            send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": format!("PTY exited with code {exit_code}") }));
+        }
+        send_exit(&tx, Some(&task_id), execution_id.as_deref(), exit_code);
+        let _ = on_done.send(());
+    });
+
+    Ok(pid)
+}
+
+#[cfg(not(unix))]
+pub fn spawn_pty_task(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    requested_cwd: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
+    ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    spawn_exec_task(agent, task_id, execution_id, context, requested_cwd, tx, ctrl_rx, on_done)
+}
+
+// ---------------------------------------------------------------------------
+// Driver 3: `http` (Ollama / OpenAI / ComfyUI / Raw REST)
+// ---------------------------------------------------------------------------
+
+pub fn spawn_http_task(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
+    mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    let http_cfg = agent
+        .http
+        .clone()
+        .ok_or_else(|| format!("HTTP agent \"{}\" missing http config", agent.name))?;
+
+    tokio::spawn(async move {
+        let prompt = context.unwrap_or_default();
+        let format = http_cfg.format.as_deref().unwrap_or("raw");
+        let client = reqwest::Client::new();
+
+        let method = http_cfg
+            .method
+            .as_deref()
+            .unwrap_or("POST")
+            .parse::<reqwest::Method>()
+            .unwrap_or(reqwest::Method::POST);
+
+        let mut req = client.request(method, &http_cfg.url);
+        for (k, v) in &http_cfg.headers {
+            req = req.header(k, v);
+        }
+        for (hdr, env_var) in &http_cfg.headers_env {
+            if let Ok(secret) = env::var(env_var) {
+                req = req.header(hdr, secret);
+            }
+        }
+
+        let body = match format {
+            "ollama" => json!({
+                "model": http_cfg.model.as_deref().unwrap_or("llama3.2"),
+                "prompt": prompt,
+                "stream": false,
+            }),
+            "openai" => json!({
+                "model": http_cfg.model.as_deref().unwrap_or("gpt-4o-mini"),
+                "messages": [{ "role": "user", "content": prompt }],
+                "stream": false,
+            }),
+            "comfyui" => json!({ "prompt": prompt }),
+            _ => json!({ "prompt": prompt }),
+        };
+
+        let fut = async {
+            let resp = req
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| format!("HTTP request failed: {e}"))?;
+            let status = resp.status();
+            let raw_text = resp
+                .text()
+                .await
+                .map_err(|e| format!("HTTP read failed: {e}"))?;
+            if !status.is_success() {
+                return Err(format!("HTTP {status}: {}", cap_head_tail(&raw_text)));
+            }
+            let extracted = if let Ok(v) = serde_json::from_str::<Value>(&raw_text) {
+                match format {
+                    "ollama" => v
+                        .get("response")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| v.pointer("/message/content").and_then(|x| x.as_str()))
+                        .map(|s| s.to_string())
+                        .unwrap_or(raw_text),
+                    "openai" => v
+                        .pointer("/choices/0/message/content")
+                        .and_then(|x| x.as_str())
+                        .map(|s| s.to_string())
+                        .unwrap_or(raw_text),
+                    _ => raw_text,
+                }
+            } else {
+                raw_text
+            };
+            Ok::<String, String>(extracted)
+        };
+
+        let res = tokio::select! {
+            r = fut => r,
+            ctrl = ctrl_rx.recv() => {
+                if matches!(ctrl, Some(TaskControl::Kill)) {
+                    Err("HTTP task cancelled".into())
+                } else {
+                    Err("HTTP task interrupted".into())
+                }
+            }
+        };
+
+        match res {
+            Ok(text) => {
+                send_chunk(&tx, &task_id, execution_id.as_deref(), "stdout", &text);
+                send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(&text) }));
+                send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+            }
+            Err(err) => {
+                send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": err }));
+                send_exit(&tx, Some(&task_id), execution_id.as_deref(), 1);
+            }
+        }
+        let _ = on_done.send(());
+    });
+
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// Driver 4: `mcp-proxy` (Stdio MCP Server Discovery + `tools/call`)
+// ---------------------------------------------------------------------------
+
+struct StdioMcpConn {
+    _child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl StdioMcpConn {
+    async fn start(cfg: &McpProxyConfig) -> Result<Self, String> {
+        let bin = cfg
+            .command
+            .as_deref()
+            .ok_or_else(|| "mcp-proxy requires mcp.command".to_string())?;
+        let mut cmd = Command::new(bin);
+        cmd.args(&cfg.args)
+            .env_clear()
+            .envs(sanitize_env(Some(&cfg.env_allowlist)))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if let Some(cwd) = &cfg.cwd {
+            cmd.current_dir(cwd);
+        }
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start stdio MCP server \"{bin}\": {e}"))?;
+        let stdin = child.stdin.take().ok_or("mcp-proxy missing stdin")?;
+        let stdout = BufReader::new(child.stdout.take().ok_or("mcp-proxy missing stdout")?);
+        let mut conn = Self {
+            _child: child,
+            stdin,
+            stdout,
+            next_id: 1,
+        };
+        let _ = conn
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "anyagent-worker-lite", "version": "1.0.0" }
+                }),
+            )
+            .await?;
+        conn.notify("notifications/initialized", json!({})).await?;
+        Ok(conn)
+    }
+
+    async fn notify(&mut self, method: &str, params: Value) -> Result<(), String> {
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params
+        }))
+        .map_err(|e| e.to_string())?
+            + "\n";
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("mcp-proxy write error: {e}"))?;
+        let _ = self.stdin.flush().await;
+        Ok(())
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let line = serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params
+        }))
+        .map_err(|e| e.to_string())?
+            + "\n";
+        self.stdin
+            .write_all(line.as_bytes())
+            .await
+            .map_err(|e| format!("mcp-proxy write error: {e}"))?;
+        let _ = self.stdin.flush().await;
+
+        let mut resp_line = String::new();
+        loop {
+            resp_line.clear();
+            let n = self
+                .stdout
+                .read_line(&mut resp_line)
+                .await
+                .map_err(|e| format!("mcp-proxy read error: {e}"))?;
+            if n == 0 {
+                return Err("mcp-proxy server closed stdout unexpectedly".into());
+            }
+            let trimmed = resp_line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let val: Value = match serde_json::from_str(trimmed) {
+                Ok(v) => v,
+                Err(_) => continue,
+            };
+            if val.get("id").and_then(|x| x.as_u64()) == Some(id) {
+                if let Some(err) = val.get("error") {
+                    return Err(format!("MCP error: {err}"));
+                }
+                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct McpProxyManager {
+    clients: Arc<HashMap<String, Arc<Mutex<StdioMcpConn>>>>,
+}
+
+impl McpProxyManager {
+    pub async fn discover_all(entries: &[McpProxyEntry]) -> Result<(Self, Vec<LocalAgentConfig>), String> {
+        let mut clients = HashMap::new();
+        let mut discovered_agents = Vec::new();
+
+        for entry in entries {
+            let mut conn = StdioMcpConn::start(&entry.config).await?;
+            let list_res = conn.rpc("tools/list", json!({})).await?;
+            let tools = list_res
+                .get("tools")
+                .and_then(|t| t.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let prefix = entry.config.prefix.as_deref().unwrap_or(&entry.key);
+            for t in tools {
+                let Some(tool_name) = t.get("name").and_then(|x| x.as_str()) else {
+                    continue;
+                };
+                let desc = t
+                    .get("description")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let schema = t.get("inputSchema").cloned();
+                let exposed_name = format!("{prefix}_{tool_name}");
+                discovered_agents.push(LocalAgentConfig {
+                    name: exposed_name,
+                    driver: "mcp-proxy".into(),
+                    binary: "mcp-proxy".into(),
+                    args: vec![entry.key.clone(), tool_name.to_string()],
+                    description: desc,
+                    capabilities: vec!["mcp".into(), entry.key.clone(), tool_name.to_string()],
+                    context_aware: Some(false),
+                    concurrency: entry.concurrency,
+                    resource_lock: None,
+                    timeout_ms: entry.timeout_ms,
+                    sandbox: entry.sandbox.clone(),
+                    container: None,
+                    cwd: None,
+                    allowed_cwds: None,
+                    env_allowlist: None,
+                    http: None,
+                    mcp: Some(entry.config.clone()),
+                    input_schema: schema,
+                    mcp_proxy_key: Some(entry.key.clone()),
+                    mcp_tool_name: Some(tool_name.to_string()),
+                });
+            }
+            clients.insert(entry.key.clone(), Arc::new(Mutex::new(conn)));
+        }
+
+        Ok((
+            Self {
+                clients: Arc::new(clients),
+            },
+            discovered_agents,
+        ))
+    }
+
+    pub fn spawn_proxy_task(
+        &self,
+        agent: LocalAgentConfig,
+        task_id: String,
+        execution_id: Option<String>,
+        context: Option<String>,
+        tool_args: Option<Value>,
+        tx: mpsc::UnboundedSender<WorkerOutbound>,
+        on_done: oneshot::Sender<()>,
+    ) -> Result<Option<u32>, String> {
+        let proxy_key = agent
+            .mcp_proxy_key
+            .clone()
+            .ok_or_else(|| format!("Agent \"{}\" missing mcp_proxy_key", agent.name))?;
+        let tool_name = agent
+            .mcp_tool_name
+            .clone()
+            .ok_or_else(|| format!("Agent \"{}\" missing mcp_tool_name", agent.name))?;
+        let client = self
+            .clients
+            .get(&proxy_key)
+            .cloned()
+            .ok_or_else(|| format!("Unknown mcp-proxy \"{proxy_key}\""))?;
+
+        tokio::spawn(async move {
+            let arguments = match tool_args {
+                Some(Value::Object(map)) => Value::Object(map),
+                _ => {
+                    if let Some(ctx) = context {
+                        serde_json::from_str::<Value>(&ctx)
+                            .ok()
+                            .filter(|v| v.is_object())
+                            .unwrap_or_else(|| json!({ "intent": ctx }))
+                    } else {
+                        json!({})
+                    }
+                }
+            };
+            let res = {
+                let mut guard = client.lock().await;
+                guard
+                    .rpc(
+                        "tools/call",
+                        json!({ "name": tool_name, "arguments": arguments }),
+                    )
+                    .await
+            };
+            match res {
+                Ok(val) => {
+                    let text = val
+                        .get("content")
+                        .and_then(|c| c.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        })
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| val.to_string());
+                    send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(&text) }));
+                    send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+                }
+                Err(err) => {
+                    send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": err }));
+                    send_exit(&tx, Some(&task_id), execution_id.as_deref(), 1);
+                }
+            }
+            let _ = on_done.send(());
+        });
+
+        Ok(None)
+    }
+}

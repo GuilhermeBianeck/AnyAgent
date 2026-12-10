@@ -88,10 +88,11 @@ anyagent doctor PATH     # validate a worker .env / anyagent.yaml + OS sandbox
 anyagent --help
 ```
 
-> **Polyglot Python Workers & Multi-Vendor 60s Demo:**
+> **Polyglot Workers, Edge Binary, Companions & 60s Demo:**
+> - **Native Rust Edge Worker (`< 3 MB` RSS):** [`worker-lite/`](worker-lite/) (`anyagent-worker-lite`) — `1.9 MB` static binary with all 4 drivers (`exec`/`pty`/`http`/`mcp-proxy`) + OS & OCI/microVM container sandboxing (`sandbox: container`).
 > - **Python SDK:** [`python-sdk/`](python-sdk/) (`pip install anyagent-worker`) — async Protocol v3 worker with mutual Ed25519 auth, parallel `TaskHandle`, and Ollama/vLLM/ComfyUI/PyTorch examples.
-> - **Protocol Spec:** [`docs/PROTOCOL-v3.md`](docs/PROTOCOL-v3.md) & [`@anyagent/protocol`](protocol/).
-> - **60-Second Multi-Vendor Demo:** [`docs/DEMO-60S.md`](docs/DEMO-60S.md) | **MCP Registries:** [`server.json`](server.json), [`smithery.yaml`](smithery.yaml), [`docs/REGISTRIES.md`](docs/REGISTRIES.md) | **Homebrew Formula:** [`packaging/homebrew/anyagent.rb`](packaging/homebrew/anyagent.rb).
+> - **Zero-Knowledge Blind E2E Relay & Native Companions:** [`relay/`](relay/) (`X25519` + `HKDF-SHA256` + `AES-256-GCM`), Apple macOS Menu Bar + iOS SwiftUI ([`companions/apple/`](companions/apple/)), and Android Kotlin ([`companions/android/`](companions/android/)).
+> - **Protocol Spec & Audit Scope:** [`docs/PROTOCOL-v3.md`](docs/PROTOCOL-v3.md) | [`@anyagent/protocol`](protocol/) | [`docs/SECURITY-AUDIT-SCOPE.md`](docs/SECURITY-AUDIT-SCOPE.md) | [`docs/DEMO-60S.md`](docs/DEMO-60S.md) | [`packaging/homebrew/anyagent.rb`](packaging/homebrew/anyagent.rb).
 
 ### Option A — git clone + quickstart (~60 seconds)
 
@@ -322,6 +323,12 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `UI_SESSION_DAYS` | `14` | Sliding `HttpOnly; SameSite=Strict` console session TTL in days (`1`–`30`) |
 | `UI_TRUST_TAILSCALE_PROXY` | `0` | Set `=1` to trust `Tailscale-User-Login` from strict loopback peers (`UI_TAILSCALE_ALLOWED_USERS` allowlist optional) |
 | `UI_REQUIRE_STEPUP` | `0` | Set `=1` to require fresh passkey or `MCP_TOKEN` step-up on privilege-widening mutations |
+| `DATABASE_URL` | — | Optional `postgres://...` URL enabling PostgreSQL HA `StorageAdapter` + `LISTEN`/`NOTIFY` cross-replica `EventBus` sync (`HA_REPLICA_ID`, `PG_HA_CHANNEL`) |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_REDIRECT_URI` | — | Optional Enterprise OIDC SSO (PKCE `S256` + JWKS verification) mapped to RBAC roles (`admin`/`operator`/`viewer`) |
+| `SAML_IDP_CERT_PEM` / `SAML_ENTITY_ID` | — | Optional SAML 2.0 XML RSA-SHA256 Assertion Consumer (`/auth/saml/acs`) |
+| `CEDAR_POLICY_FILE` | — | Optional Cedar Policy-as-Code file (forbid-overrides-permit; also manageable via `/api/cedar` and `/v1/cedar`) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Optional OTLP/HTTP trace collector URL (`/v1/traces`); Prometheus metrics exposed at `/metrics` and cost/latency analytics at `/api/telemetry` (`AGENT_COST_USD_PER_1K`) |
+| `BLIND_RELAY_URL` / `BLIND_RELAY_RECIPIENT_PUBKEY` | — | Optional Zero-Knowledge Blind E2E Wakeup Relay (`X25519` + `HKDF-SHA256` + `AES-256-GCM`) for native Apple/Android companions |
 
 ### A2A (Agent2Agent), opt-in
 

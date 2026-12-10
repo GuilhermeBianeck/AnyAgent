@@ -192,6 +192,8 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
     cwd,
     allowedCwds: agent.allowedCwds,
     extraDeniedReadPaths: opts.extraDeniedReadPaths,
+    container: agent.container,
+    envAllowlist: agent.envAllowlist,
   });
 
   const child = spawn(wrapped.command, wrapped.args, {

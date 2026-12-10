@@ -13,7 +13,10 @@
     "typecheck": "npm --prefix hub run typecheck:test && npm --prefix cli run typecheck",
     "test": "npm --prefix protocol test && npm --prefix sdk test && npm --prefix hub test && npm --prefix worker test && npm --prefix cli test",
     "test:python": "python3 -m unittest discover -s python-sdk/tests -v",
+    "test:rust": "cargo test --manifest-path worker-lite/Cargo.toml",
+    "test:swift": "swift build --package-path companions/apple && swift run --package-path companions/apple AnyAgentCompanionVerify",
     "audit": "npm --prefix protocol audit --omit=dev --audit-level=high && npm --prefix sdk audit --omit=dev --audit-level=high && npm --prefix hub audit --omit=dev --audit-level=high && npm --prefix worker audit --omit=dev --audit-level=high && npm --prefix cli audit --omit=dev --audit-level=high",
-    "verify": "npm run build && npm run typecheck && npm run audit && npm test && npm run test:python"
+    "verify": "npm run build && npm run typecheck && npm run audit && npm test && npm run test:python",
+    "verify:all": "npm run verify && npm run test:rust && npm run test:swift"
   }
 }
