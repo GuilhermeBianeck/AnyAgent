@@ -239,11 +239,13 @@ export const CONSOLE_HTML = `<!doctype html>
 
     <nav class="tabs" role="tablist" aria-label="Console views">
       <button role="tab" data-tab="fleet" aria-selected="true">1 · Fleet &amp; Join</button>
-      <button role="tab" data-tab="runs" aria-selected="false">2 · Task Launcher &amp; Live Runs</button>
-      <button role="tab" data-tab="governance" aria-selected="false">3 · Governance Inbox <span id="govBadge" class="badge-count hidden">0</span></button>
-      <button role="tab" data-tab="tokens" aria-selected="false">4 · Tokens &amp; Client Wizard</button>
-      <button role="tab" data-tab="audit" aria-selected="false">5 · Audit Explorer</button>
-      <button role="tab" data-tab="settings" aria-selected="false">6 · Wakeup &amp; Auth</button>
+      <button role="tab" data-tab="arena" aria-selected="false">2 · Council &amp; Pipelines</button>
+      <button role="tab" data-tab="runs" aria-selected="false">3 · Live Runs &amp; PTY</button>
+      <button role="tab" data-tab="vault" aria-selected="false">4 · Memory &amp; Cron</button>
+      <button role="tab" data-tab="governance" aria-selected="false">5 · Governance &amp; Privacy <span id="govBadge" class="badge-count hidden">0</span></button>
+      <button role="tab" data-tab="tokens" aria-selected="false">6 · Clients &amp; Tokens</button>
+      <button role="tab" data-tab="audit" aria-selected="false">7 · Audit</button>
+      <button role="tab" data-tab="settings" aria-selected="false">8 · Wakeup &amp; Auth</button>
     </nav>
 
     <main class="container">
@@ -277,7 +279,66 @@ export const CONSOLE_HTML = `<!doctype html>
         </div>
       </section>
 
-      <!-- TAB 2: TASK LAUNCHER & LIVE RUNS -->
+      <!-- TAB 2: MULTI-MODEL COUNCIL, PIPELINES & FAILOVER -->
+      <section id="tab-arena" class="stack hidden" role="tabpanel">
+        <div class="card stack">
+          <h2>
+            <span>Multi-Model Council &amp; Consensus Judge</span>
+            <span class="muted" style="font-size:12px;font-weight:400">Ask Claude, Codex, Gemini &amp; local Ollama in parallel — compare side-by-side</span>
+          </h2>
+          <form id="councilForm" class="stack">
+            <div id="councilAgentChecks" class="row"></div>
+            <div class="grid-3">
+              <label class="field">Consensus Judge (optional synthesizer)
+                <select id="councilJudge"><option value="">None (side-by-side compare only)</option></select>
+              </label>
+              <label class="field">Inject Shared Memory Project (optional)
+                <input id="councilProject" placeholder="e.g. default or my-app">
+              </label>
+              <label class="field">Privacy Shield Override
+                <select id="councilPrivacy">
+                  <option value="">Use Hub Default</option>
+                  <option value="redact">redact secrets for cloud</option>
+                  <option value="local_only">local_only (Ollama/vLLM only)</option>
+                  <option value="block">block secrets fail-closed</option>
+                  <option value="off">off</option>
+                </select>
+              </label>
+            </div>
+            <label class="field">Council Prompt
+              <textarea id="councilPrompt" placeholder="Ask a hard architecture, debugging, or review question across all selected models..." required></textarea>
+            </label>
+            <div class="row">
+              <button type="submit" id="councilRunBtn" class="btn primary">Run Multi-Model Council</button>
+              <button type="button" id="fallbackRunBtn" class="btn">Run as Failover Chain (1st Healthy Wins)</button>
+              <span id="councilStatus" class="muted"></span>
+            </div>
+          </form>
+          <div id="councilOutput" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <h2>
+            <span>Cross-Model Pipeline (Chain Models Across Machines)</span>
+            <button type="button" id="pipePresetBtn" class="btn sm">Load 2-Step Review Preset</button>
+          </h2>
+          <form id="pipelineForm" class="stack">
+            <label class="field">Initial Input (referenced as {{input}})
+              <textarea id="pipeInput" placeholder="Paste code, logs, or task spec..." required></textarea>
+            </label>
+            <label class="field">Pipeline Steps JSON (templates: {{input}}, {{prev}}, {{step.1}})
+              <textarea id="pipeSteps" class="mono">[{"name":"Draft / Analyze","agent":"route","prompt":"Analyze and propose a solution for:\n{{input}}"},{"name":"Independent Peer Review","agent":"route","prompt":"Critique and refine this solution:\n{{prev}}"}]</textarea>
+            </label>
+            <div class="row">
+              <button type="submit" class="btn primary sm">Run Pipeline</button>
+              <span id="pipeStatus" class="muted"></span>
+            </div>
+          </form>
+          <div id="pipeOutput" class="stack"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: TASK LAUNCHER & LIVE RUNS -->
       <section id="tab-runs" class="stack hidden" role="tabpanel">
         <div class="card">
           <h2>Task Launcher <span class="muted" style="font-size:12px;font-weight:400">Shortcut: press / to focus</span></h2>
@@ -326,13 +387,69 @@ export const CONSOLE_HTML = `<!doctype html>
         </div>
       </section>
 
-      <!-- TAB 3: WYSIWYS GOVERNANCE INBOX -->
+      <!-- TAB 4: SHARED MEMORY VAULT & SCHEDULED CRON AUTOMATIONS -->
+      <section id="tab-vault" class="stack hidden" role="tabpanel">
+        <div class="grid-2">
+          <div class="card stack">
+            <h2>Vendor-Neutral Shared Memory Vault</h2>
+            <p class="muted" style="margin:0;font-size:12px">Saved locally in SQLite and accessible via MCP (<code>anyagent_memory</code>) from Claude, ChatGPT, Cursor, Codex &amp; Ollama — zero cloud lock-in.</p>
+            <form id="memoryForm" class="stack">
+              <div class="grid-2">
+                <label class="field">Project <input id="memProject" value="default" required></label>
+                <label class="field">Key <input id="memKey" placeholder="e.g. architecture-stack" required></label>
+              </div>
+              <label class="field">Tags (comma-separated) <input id="memTags" placeholder="backend, postgres, conventions"></label>
+              <label class="field">Memory Value <textarea id="memValue" placeholder="Key decision, convention, or context every AI model should know..." required></textarea></label>
+              <button type="submit" class="btn primary sm">Save to Shared Vault</button>
+            </form>
+            <div class="row">
+              <input id="memSearch" placeholder="Search memories..." style="flex:1">
+              <button type="button" id="memSearchBtn" class="btn sm">Search</button>
+            </div>
+            <div id="memoriesList" class="stack"></div>
+          </div>
+
+          <div class="card stack">
+            <h2>Scheduled Agent Automations (Local Cron)</h2>
+            <p class="muted" style="margin:0;font-size:12px">Run recurring tasks, councils, or failovers directly on your local machines and wake up only when needed.</p>
+            <form id="schedForm" class="stack">
+              <div class="grid-2">
+                <label class="field">Job Name <input id="schedName" placeholder="Morning Repo Health" required></label>
+                <label class="field">Cron (5-field) <input id="schedCron" value="0 9 * * 1-5" class="mono" required></label>
+              </div>
+              <div class="grid-2">
+                <label class="field">Kind
+                  <select id="schedKind">
+                    <option value="task">Single Agent Task</option>
+                    <option value="council">Multi-Model Council</option>
+                    <option value="fallback">Failover Chain</option>
+                  </select>
+                </label>
+                <label class="field">Agent(s) <input id="schedAgent" value="route" placeholder="route or claude,ollama"></label>
+              </div>
+              <label class="field">Prompt <textarea id="schedPrompt" placeholder="Summarize git status, failing tests, and open TODOs." required></textarea></label>
+              <button type="submit" class="btn primary sm">+ Add Scheduled Automation</button>
+            </form>
+            <div id="schedulesList" class="stack"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 5: WYSIWYS GOVERNANCE INBOX & PRIVACY SHIELD -->
       <section id="tab-governance" class="stack hidden" role="tabpanel">
         <div class="card">
           <h2>
             <span>Pending Task Approvals</span>
             <div class="row">
-              <span class="muted" style="font-size:12px">Global Mode:</span>
+              <span class="muted" style="font-size:12px">Privacy Shield:</span>
+              <select id="privacyModeSelect" style="width:auto" title="Protect secrets before sending prompts to cloud models">
+                <option value="redact">redact (cloud)</option>
+                <option value="local_only">local_only</option>
+                <option value="block">block secrets</option>
+                <option value="warn">warn only</option>
+                <option value="off">off</option>
+              </select>
+              <span class="muted" style="font-size:12px">Approval Mode:</span>
               <select id="approvalModeSelect" style="width:auto">
                 <option value="off">off</option>
                 <option value="mcp">mcp</option>
@@ -407,6 +524,8 @@ export const CONSOLE_HTML = `<!doctype html>
               <label class="field">Client
                 <select id="wizardClient">
                   <option value="claude">Claude Code (~/.claude.json)</option>
+                  <option value="claude_desktop">Claude Desktop (MCP Connector)</option>
+                  <option value="chatgpt">ChatGPT (Remote MCP + OpenAPI /openapi.json)</option>
                   <option value="cursor">Cursor (~/.cursor/mcp.json)</option>
                   <option value="codex">OpenAI Codex CLI</option>
                   <option value="goose">Goose MCP</option>
@@ -612,12 +731,50 @@ export const CONSOLE_JS = `(() => {
       }).join('');
     }
 
-    // 2. Launcher agent selector
+    // 2. Launcher + Council agent selectors
     const sel = $('launchAgent');
     const prevVal = sel.value;
     sel.innerHTML = '<option value="route">Auto-Route (3-stage hybrid load-aware)</option>' +
-      state.agents.map((a) => '<option value="' + esc(a.name + '@' + a.nodeAlias) + '">' + (a.online ? '● ' : '○ ') + esc(a.name + '@' + a.nodeAlias) + ' [' + esc(a.driver) + ']</option>').join('');
+      state.agents.map((a) => '<option value="' + esc(a.name + '@' + a.nodeAlias) + '">' + (a.online ? '● ' : '○ ') + esc(a.name + '@' + a.nodeAlias) + ' [' + esc(a.driver) + (a.localPrivate ? ' · local' : ' · cloud') + ']</option>').join('');
     if (prevVal) sel.value = prevVal;
+
+    const cChecks = $('councilAgentChecks');
+    const prevChecked = new Set([...cChecks.querySelectorAll('input[type=checkbox]:checked')].map((x) => x.value));
+    const onlineAgents = state.agents.filter((a) => a.online);
+    cChecks.innerHTML = onlineAgents.length === 0
+      ? '<span class="muted">No online agents yet — pair a worker or run <code>anyagent quickstart</code>.</span>'
+      : onlineAgents.map((a) => {
+        const fq = a.name + '@' + a.nodeAlias;
+        const chk = prevChecked.size === 0 || prevChecked.has(fq) ? 'checked' : '';
+        return '<label class="pill" style="cursor:pointer"><input type="checkbox" name="councilAgent" value="' + esc(fq) + '" ' + chk + ' style="width:auto"> ' + esc(fq) + ' <span class="muted">(' + (a.localPrivate ? 'local' : 'cloud') + ')</span></label>';
+      }).join('');
+
+    const jSel = $('councilJudge');
+    const prevJudge = jSel.value;
+    jSel.innerHTML = '<option value="">None (side-by-side compare only)</option>' +
+      onlineAgents.map((a) => '<option value="' + esc(a.name + '@' + a.nodeAlias) + '">' + esc(a.name + '@' + a.nodeAlias) + '</option>').join('');
+    if (prevJudge) jSel.value = prevJudge;
+
+    // Memory Vault & Schedules lists
+    renderMemories(state.memories || []);
+    const sl = $('schedulesList');
+    const scheds = state.schedules || [];
+    sl.innerHTML = scheds.length === 0
+      ? '<div class="muted">No scheduled automations yet.</div>'
+      : scheds.map((j) => (
+        '<div class="card" style="background:var(--panel-2)">' +
+          '<div class="row between"><strong>' + esc(j.name) + '</strong><span class="mono tag">' + esc(j.cron_expr) + ' · ' + esc(j.kind) + '</span></div>' +
+          '<div class="muted" style="font-size:12px;margin:4px 0">Last: ' + esc(j.last_status || 'never') + (j.last_run_at ? ' @ ' + esc(j.last_run_at) : '') + '</div>' +
+          (j.last_output ? '<pre class="terminal" style="max-height:90px">' + esc(j.last_output.slice(0, 300)) + '</pre>' : '') +
+          '<div class="row" style="margin-top:6px">' +
+            '<button class="btn sm primary" data-run-sched="' + esc(j.id) + '">Run Now</button>' +
+            '<button class="btn sm" data-toggle-sched="' + esc(j.id) + '" data-enabled="' + (j.enabled ? '0' : '1') + '">' + (j.enabled ? 'Pause' : 'Enable') + '</button>' +
+            '<button class="btn sm danger" data-del-sched="' + esc(j.id) + '">Delete</button>' +
+          '</div>' +
+        '</div>'
+      )).join('');
+
+    $('privacyModeSelect').value = state.privacyShieldMode || 'redact';
 
     // 3. Tasks table
     const tb = $('tasksTableBody');
@@ -720,15 +877,34 @@ export const CONSOLE_JS = `(() => {
     $('ptyInputForm').classList.toggle('hidden', t.status !== 'running');
   }
 
+  function renderMemories(items) {
+    const ml = $('memoriesList');
+    ml.innerHTML = !items || items.length === 0
+      ? '<div class="muted">No shared memories yet. Save decisions here or call <code>anyagent_memory</code> from Claude/ChatGPT!</div>'
+      : items.map((m) => (
+        '<div class="card" style="background:var(--panel-2)">' +
+          '<div class="row between"><strong><span class="tag">' + esc(m.project) + '</span> ' + esc(m.key) + '</strong>' +
+          '<button class="btn sm danger" data-del-mem="' + esc(m.id) + '">Delete</button></div>' +
+          '<div style="margin:6px 0;white-space:pre-wrap">' + esc(m.value) + '</div>' +
+          '<div class="muted mono" style="font-size:11px">' + (m.tags?.length ? '#' + esc(m.tags.join(' #')) + ' · ' : '') + 'via ' + esc(m.source) + '</div>' +
+        '</div>'
+      )).join('');
+  }
+
   function renderWizard() {
     if (!state) return;
     const client = $('wizardClient').value;
     const mode = $('wizardMode').value;
     const endpoint = state.mcpEndpoint + (mode !== 'smart' ? '?mode=' + mode : '');
+    const base = state.mcpEndpoint.replace(/\\/mcp$/, '');
     const tok = lastMintedToken || '<YOUR_MCP_OR_SCOPED_TOKEN>';
     let out = '';
     if (client === 'claude') {
       out = JSON.stringify({ mcpServers: { anyagent: { type: 'http', url: endpoint, headers: { Authorization: 'Bearer ' + tok } } } }, null, 2);
+    } else if (client === 'claude_desktop') {
+      out = '# Claude Desktop -> Settings -> Connectors -> Add Custom MCP Connector\\nURL: ' + endpoint + '\\nAuth: OAuth 2.1 (auto-discovered via /.well-known/oauth-protected-resource) or Bearer ' + tok;
+    } else if (client === 'chatgpt') {
+      out = '# Option A — ChatGPT Remote MCP Connector (Developer Mode / Plus / Pro)\\nMCP Server URL: ' + endpoint + '\\nAuth: OAuth 2.1 (auto-discovered) or Bearer ' + tok + '\\n\\n# Option B — Custom GPT Actions (OpenAPI 3.1 Schema)\\nImport OpenAPI URL: ' + base + '/openapi.json\\nAuthentication: API Key -> Bearer -> ' + tok;
     } else if (client === 'cursor') {
       out = JSON.stringify({ mcpServers: { anyagent: { url: endpoint, headers: { Authorization: 'Bearer ' + tok } } } }, null, 2);
     } else if (client === 'codex') {
@@ -736,8 +912,7 @@ export const CONSOLE_JS = `(() => {
     } else if (client === 'goose') {
       out = 'extensions:\\n  anyagent:\\n    type: streamable_http\\n    uri: ' + endpoint + '\\n    headers:\\n      Authorization: "Bearer ' + tok + '"';
     } else {
-      const base = state.mcpEndpoint.replace(/\\/mcp$/, '');
-      out = '# MCP Server Card (SEP-2127)\\ncurl ' + base + '/.well-known/mcp/server-card.json\\n\\n# OAuth 2.1 Protected Resource Metadata (RFC 9728)\\ncurl ' + base + '/.well-known/oauth-protected-resource\\n\\n# Ed25519 JWS-Signed A2A Agent Card + JWKS\\ncurl ' + base + '/.well-known/agent-card.json\\ncurl ' + base + '/.well-known/jwks.json';
+      out = '# MCP Server Card (SEP-2127)\\ncurl ' + base + '/.well-known/mcp/server-card.json\\n\\n# OpenAPI 3.1 Schema (ChatGPT / REST)\\ncurl ' + base + '/openapi.json\\n\\n# OAuth 2.1 Protected Resource Metadata (RFC 9728)\\ncurl ' + base + '/.well-known/oauth-protected-resource\\n\\n# Ed25519 JWS-Signed A2A Agent Card + JWKS\\ncurl ' + base + '/.well-known/agent-card.json\\ncurl ' + base + '/.well-known/jwks.json';
     }
     $('wizardSnippet').textContent = out;
   }
@@ -798,7 +973,7 @@ export const CONSOLE_JS = `(() => {
     if (e.key === 'Escape') $('panicModal').classList.add('hidden');
     if (['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)) return;
     if (e.key === '/') { e.preventDefault(); switchTab('runs'); $('launchIntent').focus(); }
-    const tabOrder = ['fleet', 'runs', 'governance', 'tokens', 'audit', 'settings'];
+    const tabOrder = ['fleet', 'arena', 'runs', 'vault', 'governance', 'tokens', 'audit', 'settings'];
     const idx = parseInt(e.key, 10) - 1;
     if (idx >= 0 && idx < tabOrder.length) switchTab(tabOrder[idx]);
   });
@@ -887,6 +1062,124 @@ export const CONSOLE_JS = `(() => {
     try {
       await api('/api/approvals/mode', { method: 'POST', body: { mode: $('approvalModeSelect').value } });
       toast('Approval mode updated');
+    } catch (err) { toast(err.message); }
+  });
+
+  $('privacyModeSelect').addEventListener('change', async () => {
+    try {
+      await api('/api/privacy/mode', { method: 'POST', body: { mode: $('privacyModeSelect').value } });
+      toast('Privacy Shield updated: ' + $('privacyModeSelect').value);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('councilForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const agents = [...document.querySelectorAll('input[name="councilAgent"]:checked')].map((x) => x.value);
+    $('councilStatus').textContent = 'Running across ' + (agents.length || 'all') + ' agent(s)...';
+    $('councilOutput').innerHTML = '';
+    try {
+      const res = await api('/api/council', {
+        method: 'POST',
+        body: {
+          prompt: $('councilPrompt').value,
+          agents,
+          judge: $('councilJudge').value || undefined,
+          project: $('councilProject').value.trim() || undefined,
+          privacy: $('councilPrivacy').value || undefined,
+        },
+      });
+      $('councilStatus').textContent = 'Done (' + res.status + ' · ' + res.durationMs + 'ms)';
+      let html = '';
+      if (res.synthesis) {
+        html += '<div class="card" style="border-color:var(--accent);background:var(--panel-2)"><h3>Consensus Judge Verdict · ' + esc(res.synthesis.agent) + ' (' + res.synthesis.durationMs + 'ms)</h3><pre class="terminal">' + esc(res.synthesis.output || res.synthesis.error || '') + '</pre></div>';
+      }
+      html += '<div class="grid-2">' + (res.responses || []).map((r) => (
+        '<div class="card" style="background:var(--panel-2)"><div class="row between"><strong>' + esc(r.agent) + '</strong><span class="mono st-' + esc(r.status) + '">' + esc(r.status) + ' · ' + r.durationMs + 'ms</span></div><pre class="terminal" style="margin-top:8px">' + esc(r.output || r.error || '(empty)') + '</pre></div>'
+      )).join('') + '</div>';
+      $('councilOutput').innerHTML = html;
+      await refreshOverview();
+    } catch (err) {
+      $('councilStatus').textContent = 'Error: ' + err.message;
+    }
+  });
+
+  $('fallbackRunBtn').addEventListener('click', async () => {
+    const agents = [...document.querySelectorAll('input[name="councilAgent"]:checked')].map((x) => x.value);
+    const prompt = $('councilPrompt').value.trim();
+    if (!prompt) { toast('Enter a prompt first'); return; }
+    $('councilStatus').textContent = 'Running failover chain...';
+    try {
+      const res = await api('/api/fallback', {
+        method: 'POST',
+        body: { prompt, agents, project: $('councilProject').value.trim() || undefined, privacy: $('councilPrivacy').value || undefined },
+      });
+      $('councilStatus').textContent = res.winner ? 'Winner: ' + res.winner + ' (' + res.durationMs + 'ms)' : 'All agents failed';
+      $('councilOutput').innerHTML = '<div class="card" style="background:var(--panel-2)"><h3>Failover Winner: ' + esc(res.winner || 'none') + '</h3><pre class="terminal">' + esc(res.output || JSON.stringify(res.attempts, null, 2)) + '</pre></div>';
+      await refreshOverview();
+    } catch (err) { $('councilStatus').textContent = 'Error: ' + err.message; }
+  });
+
+  $('pipePresetBtn').addEventListener('click', () => {
+    const online = (state?.agents || []).filter((a) => a.online);
+    const a1 = online[0] ? online[0].name + '@' + online[0].nodeAlias : 'route';
+    const a2 = online[1] ? online[1].name + '@' + online[1].nodeAlias : a1;
+    $('pipeSteps').value = JSON.stringify([
+      { name: 'Step 1 · Draft & Analyze', agent: a1, prompt: 'Solve and explain clearly:\n{{input}}' },
+      { name: 'Step 2 · Independent Critique & Polish', agent: a2, prompt: 'Critique and improve this draft:\n{{prev}}' },
+    ], null, 2);
+  });
+
+  $('pipelineForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('pipeStatus').textContent = 'Executing pipeline...';
+    try {
+      const steps = JSON.parse($('pipeSteps').value);
+      const res = await api('/api/pipeline', { method: 'POST', body: { input: $('pipeInput').value, steps } });
+      $('pipeStatus').textContent = 'Pipeline ' + res.status + ' (' + res.durationMs + 'ms)';
+      $('pipeOutput').innerHTML = (res.steps || []).map((s) => (
+        '<div class="card" style="background:var(--panel-2)"><div class="row between"><strong>#' + s.step + ' ' + esc(s.name) + ' · ' + esc(s.agent) + '</strong><span class="mono st-' + esc(s.status) + '">' + esc(s.status) + ' · ' + s.durationMs + 'ms</span></div><pre class="terminal" style="margin-top:6px">' + esc(s.output || s.error || '') + '</pre></div>'
+      )).join('');
+      await refreshOverview();
+    } catch (err) { $('pipeStatus').textContent = 'Error: ' + err.message; }
+  });
+
+  $('memoryForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/memory', {
+        method: 'POST',
+        body: { project: $('memProject').value, key: $('memKey').value, tags: $('memTags').value, value: $('memValue').value },
+      });
+      $('memKey').value = '';
+      $('memValue').value = '';
+      toast('Saved to Shared Memory Vault');
+      await refreshOverview();
+    } catch (err) { toast(err.message); }
+  });
+
+  $('memSearchBtn').addEventListener('click', async () => {
+    const q = encodeURIComponent($('memSearch').value || '');
+    const data = await api('/api/memory?q=' + q);
+    renderMemories(data.items || []);
+  });
+
+  $('schedForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    try {
+      const agents = $('schedAgent').value.split(',').map((s) => s.trim()).filter(Boolean);
+      await api('/api/schedules', {
+        method: 'POST',
+        body: {
+          name: $('schedName').value,
+          cronExpr: $('schedCron').value,
+          kind: $('schedKind').value,
+          payload: { agent: agents[0] || 'route', agents, intent: $('schedPrompt').value, prompt: $('schedPrompt').value },
+        },
+      });
+      $('schedName').value = '';
+      $('schedPrompt').value = '';
+      toast('Scheduled automation created');
+      await refreshOverview();
     } catch (err) { toast(err.message); }
   });
 
@@ -994,6 +1287,26 @@ export const CONSOLE_JS = `(() => {
     const delTok = target.dataset.delToken;
     if (delTok) {
       try { await api('/api/tokens/' + encodeURIComponent(delTok), { method: 'DELETE' }); toast('Token revoked'); await refreshOverview(); } catch (err) { toast(err.message); }
+      return;
+    }
+    const delMem = target.dataset.delMem;
+    if (delMem) {
+      try { await api('/api/memory/' + delMem, { method: 'DELETE' }); toast('Memory deleted'); await refreshOverview(); } catch (err) { toast(err.message); }
+      return;
+    }
+    const runSched = target.dataset.runSched;
+    if (runSched) {
+      try { toast('Running scheduled job...'); const r = await api('/api/schedules/' + encodeURIComponent(runSched) + '/run', { method: 'POST' }); toast('Job ' + r.status); await refreshOverview(); } catch (err) { toast(err.message); }
+      return;
+    }
+    const toggleSched = target.dataset.toggleSched;
+    if (toggleSched) {
+      try { await api('/api/schedules/' + encodeURIComponent(toggleSched) + '/toggle', { method: 'POST', body: { enabled: target.dataset.enabled === '1' } }); await refreshOverview(); } catch (err) { toast(err.message); }
+      return;
+    }
+    const delSched = target.dataset.delSched;
+    if (delSched) {
+      try { await api('/api/schedules/' + encodeURIComponent(delSched), { method: 'DELETE' }); toast('Schedule deleted'); await refreshOverview(); } catch (err) { toast(err.message); }
       return;
     }
     const tr = target.closest('tr[data-select-task]');

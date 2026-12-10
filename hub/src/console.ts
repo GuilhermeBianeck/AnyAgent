@@ -16,6 +16,7 @@ import {
   getAllNodes, getNodeById, getAllAgents, getAgentByNameAndAlias, nodeDisplayAlias,
   insertTask, getTask, getRecentTasks, getPendingApprovalTasks, getApprovalMode, setApprovalMode,
   upsertConsolePushSubscription, deleteConsolePushSubscription, listConsolePushSubscriptions,
+  listOrchestrationRuns,
 } from './db.js';
 import {
   createTaskId, findAgentByCapability, resolveShortFormAgent, startAgentForTask,
@@ -52,6 +53,13 @@ import {
 import { evaluateActiveCedar, getCedarPolicySource, setCedarPolicySource } from './cedar.js';
 import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
 import { getStorageAdapter } from './storage-adapter.js';
+import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
+import { listMemories, removeMemoryById, saveMemory, searchMemories } from './memory.js';
+import {
+  createScheduledJob, deleteScheduledJob, listScheduledJobs,
+  setScheduledJobEnabled, triggerScheduledJobNow,
+} from './cron.js';
+import { getPrivacyShieldMode, isLocalPrivateAgent, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
 import type { PolicyAction } from './types.js';
 
 const MAX_BODY_BYTES = 262_144;
@@ -217,6 +225,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         concurrency: a.concurrency ?? 1,
         resourceLock: a.resource_lock || undefined,
         sandbox: a.sandbox ?? 'standard',
+        localPrivate: isLocalPrivateAgent(a),
         online: isNodeOnline(a.node_id),
         trusted: a.trusted === 1,
       };
@@ -255,6 +264,13 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       telemetry: getTelemetrySnapshot(),
       cedarCount: getCedarPolicySource().policies.length,
       rbacRoles: getAllRbacRoles(),
+      privacyShieldMode: getPrivacyShieldMode(),
+      orchestrations: listOrchestrationRuns(20).map(r => ({
+        ...r,
+        result: (() => { try { return JSON.parse(r.result_json); } catch { return {}; } })(),
+      })),
+      memories: listMemories(undefined, 100),
+      schedules: listScheduledJobs(),
       wakeupPlugins: {
         telegram: Boolean(process.env.BOT_TOKEN),
         discord: Boolean(process.env.DISCORD_WEBHOOK_URL),
@@ -917,6 +933,174 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!enforceRole(principal, 'admin', res)) return;
         const ok = removePrincipalRole(decodeURIComponent(rbacDeleteMatch[1]));
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Role binding not found' });
+        return;
+      }
+
+      // --- Sovereign Superpowers: Multi-Model Council, Pipelines, Failover, Memory, Cron & Privacy Shield ---
+      if (method === 'POST' && pathname === '/api/council') {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) { sendJson(res, 400, { error: 'Prompt is required' }); return; }
+        const out = await runCouncil({
+          prompt,
+          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
+          judge: typeof body.judge === 'string' && body.judge.trim() ? body.judge.trim() : undefined,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+          cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined,
+          meta: {
+            source: 'console',
+            principalId: `console:${principal.principal}`,
+            project: typeof body.project === 'string' && body.project.trim() ? body.project.trim() : undefined,
+            privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
+          },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/pipeline') {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const input = typeof body.input === 'string' ? body.input.trim() : '';
+        const steps = Array.isArray(body.steps) ? (body.steps as PipelineStepSpec[]) : [];
+        if (!input || steps.length === 0) { sendJson(res, 400, { error: 'input and non-empty steps[] are required' }); return; }
+        const out = await runPipeline({
+          input,
+          steps,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+          meta: {
+            source: 'console',
+            principalId: `console:${principal.principal}`,
+            project: typeof body.project === 'string' && body.project.trim() ? body.project.trim() : undefined,
+            privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
+          },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/fallback') {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+        if (!prompt) { sendJson(res, 400, { error: 'Prompt is required' }); return; }
+        const out = await runFallbackChain({
+          prompt,
+          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
+          meta: {
+            source: 'console',
+            principalId: `console:${principal.principal}`,
+            project: typeof body.project === 'string' && body.project.trim() ? body.project.trim() : undefined,
+            privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
+          },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/orchestrations') {
+        sendJson(res, 200, {
+          runs: listOrchestrationRuns(30).map(r => ({
+            ...r,
+            result: (() => { try { return JSON.parse(r.result_json); } catch { return {}; } })(),
+          })),
+        });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/memory') {
+        const project = urlObj.searchParams.get('project') || undefined;
+        const q = (urlObj.searchParams.get('q') ?? '').trim();
+        const items = q ? searchMemories(q, { project, limit: 50 }) : listMemories(project, 100);
+        sendJson(res, 200, { items });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/memory') {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const tags = Array.isArray(body.tags)
+          ? body.tags.map(String)
+          : typeof body.tags === 'string'
+            ? body.tags.split(',').map(s => s.trim()).filter(Boolean)
+            : [];
+        const item = saveMemory({
+          project: typeof body.project === 'string' ? body.project : 'default',
+          key: String(body.key ?? ''),
+          value: String(body.value ?? ''),
+          tags,
+          source: `console:${principal.principal}`,
+        });
+        sendJson(res, 201, { item });
+        return;
+      }
+
+      const memDeleteMatch = pathname.match(/^\/api\/memory\/(\d+)$/);
+      if (method === 'DELETE' && memDeleteMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const ok = removeMemoryById(parseInt(memDeleteMatch[1], 10));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Memory entry not found' });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/schedules') {
+        sendJson(res, 200, { schedules: listScheduledJobs() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/schedules') {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const kindRaw = String(body.kind ?? 'task');
+        const kind = (['task', 'council', 'pipeline', 'fallback'].includes(kindRaw) ? kindRaw : 'task') as 'task' | 'council' | 'pipeline' | 'fallback';
+        const job = createScheduledJob({
+          name: String(body.name ?? ''),
+          cronExpr: String(body.cronExpr ?? ''),
+          kind,
+          payload: (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<string, unknown>,
+          enabled: body.enabled !== false,
+        });
+        sendJson(res, 201, { job });
+        return;
+      }
+
+      const schedRunMatch = pathname.match(/^\/api\/schedules\/([^/]+)\/run$/);
+      if (method === 'POST' && schedRunMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const out = await triggerScheduledJobNow(decodeURIComponent(schedRunMatch[1]));
+        sendJson(res, 200, out);
+        return;
+      }
+
+      const schedToggleMatch = pathname.match(/^\/api\/schedules\/([^/]+)\/toggle$/);
+      if (method === 'POST' && schedToggleMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const body = await readJsonBody(req);
+        const ok = setScheduledJobEnabled(decodeURIComponent(schedToggleMatch[1]), body.enabled === true);
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Schedule not found' });
+        return;
+      }
+
+      const schedDelMatch = pathname.match(/^\/api\/schedules\/([^/]+)$/);
+      if (method === 'DELETE' && schedDelMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const ok = deleteScheduledJob(decodeURIComponent(schedDelMatch[1]));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Schedule not found' });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/privacy/mode') {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const body = await readJsonBody(req);
+        const mode = String(body.mode ?? '');
+        if (!['off', 'warn', 'redact', 'local_only', 'block'].includes(mode)) {
+          sendJson(res, 400, { error: 'mode must be off | warn | redact | local_only | block' });
+          return;
+        }
+        setPrivacyShieldMode(mode as PrivacyShieldMode);
+        sendJson(res, 200, { ok: true, mode });
         return;
       }
 

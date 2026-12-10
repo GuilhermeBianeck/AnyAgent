@@ -138,6 +138,13 @@ SUBCOMMANDS
   audit [--limit N]                  Show recent MCP/A2A audit records
   logs [-f]                          Stream live EventBus events (SSE)
   console-link [--url http://...]    Mint a one-time Operator Console magic login link
+  council <prompt...> [--agents a,b] [--judge j] [--project p]
+                                     Run Multi-Model Council in parallel (+ optional Judge)
+  fallback <prompt...> --agents a,b  Run prompt with automatic failover chain
+  memory [list|save|search|delete]   Manage cross-model local Shared Memory Vault
+  schedule [list|add|run|delete]     Manage local Scheduled Agent Cron Jobs
+  privacy [off|warn|redact|local_only|block]
+                                     Get or set Privacy & Secret Shield mode
   pause | resume | panic             Pause/resume dispatch or panic-kill all tasks
 `);
 }
@@ -359,6 +366,112 @@ export async function runCtl(argv: string[]): Promise<number> {
       console.log(`Console login link (single-use, expires ${r.data.expiresAt ?? ''}):`);
       console.log(`  ${r.data.url ?? ''}`);
       return 0;
+    }
+
+    case 'council': {
+      const agentsRaw = getFlag(args, '--agents');
+      const judge = getFlag(args, '--judge');
+      const project = getFlag(args, '--project');
+      const promptParts: string[] = [];
+      for (let i = 0; i < args.length; i++) {
+        if (['--agents', '--judge', '--project'].includes(args[i])) { i++; continue; }
+        promptParts.push(args[i]);
+      }
+      const prompt = promptParts.join(' ').trim();
+      if (!prompt) { console.error('Usage: anyagent ctl council <prompt...> [--agents a,b] [--judge j]'); return 1; }
+      const r = await adminRequest(opts.socketPath, 'POST', '/v1/council', {
+        prompt,
+        agents: agentsRaw ? agentsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined,
+        judge,
+        project,
+      });
+      return out(r.data, r.status);
+    }
+
+    case 'fallback': {
+      const agentsRaw = getFlag(args, '--agents');
+      const project = getFlag(args, '--project');
+      const promptParts: string[] = [];
+      for (let i = 0; i < args.length; i++) {
+        if (['--agents', '--project'].includes(args[i])) { i++; continue; }
+        promptParts.push(args[i]);
+      }
+      const prompt = promptParts.join(' ').trim();
+      if (!prompt) { console.error('Usage: anyagent ctl fallback <prompt...> [--agents a,b]'); return 1; }
+      const r = await adminRequest(opts.socketPath, 'POST', '/v1/fallback', {
+        prompt,
+        agents: agentsRaw ? agentsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined,
+        project,
+      });
+      return out(r.data, r.status);
+    }
+
+    case 'memory': {
+      const sub = args[0] ?? 'list';
+      const project = getFlag(args, '--project') ?? 'default';
+      if (sub === 'list') {
+        const r = await adminRequest(opts.socketPath, 'GET', `/v1/memory?project=${encodeURIComponent(project)}`);
+        return out(r.data, r.status);
+      }
+      if (sub === 'search' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'GET', `/v1/memory?project=${encodeURIComponent(project)}&q=${encodeURIComponent(args[1])}`);
+        return out(r.data, r.status);
+      }
+      if (sub === 'save' && args[1] && args[2]) {
+        const tagsRaw = getFlag(args, '--tags');
+        const r = await adminRequest(opts.socketPath, 'POST', '/v1/memory', {
+          project,
+          key: args[1],
+          value: args[2],
+          tags: tagsRaw ? tagsRaw.split(',').map(s => s.trim()).filter(Boolean) : [],
+        });
+        return out(r.data, r.status);
+      }
+      if (sub === 'delete' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'DELETE', `/v1/memory?project=${encodeURIComponent(project)}&key=${encodeURIComponent(args[1])}`);
+        return out(r.data, r.status);
+      }
+      console.error('Usage: anyagent ctl memory [list|search <q>|save <key> <value>|delete <key>] [--project p]');
+      return 1;
+    }
+
+    case 'schedule': {
+      const sub = args[0] ?? 'list';
+      if (sub === 'list') {
+        const r = await adminRequest(opts.socketPath, 'GET', '/v1/schedules');
+        return out(r.data, r.status);
+      }
+      if (sub === 'add' && args[1] && args[2]) {
+        const kind = getFlag(args, '--kind') ?? 'task';
+        const agent = getFlag(args, '--agent') ?? 'route';
+        const prompt = getFlag(args, '--prompt') ?? args.slice(3).join(' ');
+        const r = await adminRequest(opts.socketPath, 'POST', '/v1/schedules', {
+          name: args[1],
+          cronExpr: args[2],
+          kind,
+          payload: { agent, intent: prompt, prompt },
+        });
+        return out(r.data, r.status);
+      }
+      if (sub === 'run' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'POST', `/v1/schedules/${encodeURIComponent(args[1])}/run`);
+        return out(r.data, r.status);
+      }
+      if (sub === 'delete' && args[1]) {
+        const r = await adminRequest(opts.socketPath, 'DELETE', `/v1/schedules/${encodeURIComponent(args[1])}`);
+        return out(r.data, r.status);
+      }
+      console.error('Usage: anyagent ctl schedule [list|add <name> "<cron>" --prompt "..."|run <id>|delete <id>]');
+      return 1;
+    }
+
+    case 'privacy': {
+      if (!args[0]) {
+        const r = await adminRequest(opts.socketPath, 'GET', '/v1/privacy');
+        return out(r.data, r.status);
+      }
+      const r = await adminRequest(opts.socketPath, 'POST', '/v1/privacy', { mode: args[0] });
+      return out(r.data, r.status);
     }
 
     case 'pause':

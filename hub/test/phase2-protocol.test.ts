@@ -130,7 +130,8 @@ test('P2.1 Token Benchmark: smart default is <1,500 tokens for 2 workers/6 agent
   const compactTools = (compactRes.json.result as { tools: Array<{ name: string }> }).tools;
   const compactNames = compactTools.map(t => t.name).sort();
   assert.deepEqual(compactNames, [
-    'anyagent_context', 'anyagent_list_agents', 'anyagent_route', 'anyagent_run', 'anyagent_task',
+    'anyagent_context', 'anyagent_list_agents', 'anyagent_memory', 'anyagent_orchestrate',
+    'anyagent_route', 'anyagent_run', 'anyagent_task',
   ]);
   const compactTokens = Math.ceil(JSON.stringify(compactTools).length / 4);
   console.log(`[phase2-bench] 56 agents in compact mode: ${compactTokens} tokens (${compactTools.length} static tools)`);

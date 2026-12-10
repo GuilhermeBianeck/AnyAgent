@@ -339,6 +339,47 @@ db.exec(`
     provider TEXT NOT NULL DEFAULT 'local',
     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Shared Vendor-Neutral Local Memory Vault (cross-model: Claude, ChatGPT, Cursor, Ollama)
+  CREATE TABLE IF NOT EXISTS memory_entries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    project TEXT NOT NULL DEFAULT 'default',
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    tags_json TEXT NOT NULL DEFAULT '[]',
+    source TEXT NOT NULL DEFAULT 'console',
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(project, key)
+  );
+  CREATE INDEX IF NOT EXISTS idx_memory_project ON memory_entries(project);
+
+  -- Multi-Model Orchestration History (Council, Pipelines, Failover Chains)
+  CREATE TABLE IF NOT EXISTS orchestration_runs (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    input TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'running',
+    result_json TEXT NOT NULL DEFAULT '{}',
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_orch_created ON orchestration_runs(created_at DESC);
+
+  -- Local Scheduled Agent Automations (Cron Jobs)
+  CREATE TABLE IF NOT EXISTS scheduled_jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    cron_expr TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'task',
+    payload_json TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    last_run_at TEXT,
+    last_status TEXT,
+    last_output TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
 `);
 
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
@@ -1432,4 +1473,147 @@ export function listRbacRoles(): RbacRoleRow[] {
 
 export function deleteRbacRole(principal: string): boolean {
   return db.prepare(`DELETE FROM rbac_roles WHERE principal = ?`).run(principal).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Vendor-Neutral Local Memory Vault
+// ---------------------------------------------------------------------------
+
+export interface MemoryEntryRow {
+  id: number;
+  project: string;
+  key: string;
+  value: string;
+  tags_json: string;
+  source: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export function upsertMemoryEntry(row: {
+  project: string;
+  key: string;
+  value: string;
+  tags: string[];
+  source: string;
+}): MemoryEntryRow {
+  db.prepare(
+    `INSERT INTO memory_entries (project, key, value, tags_json, source, updated_at)
+     VALUES (?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(project, key) DO UPDATE SET
+       value = excluded.value,
+       tags_json = excluded.tags_json,
+       source = excluded.source,
+       updated_at = datetime('now')`
+  ).run(row.project, row.key, row.value, JSON.stringify(row.tags), row.source);
+  return db.prepare(
+    `SELECT * FROM memory_entries WHERE project = ? AND key = ?`
+  ).get(row.project, row.key) as MemoryEntryRow;
+}
+
+export function listMemoryEntries(project?: string, limit = 100): MemoryEntryRow[] {
+  if (project && project !== '*') {
+    return db.prepare(
+      `SELECT * FROM memory_entries WHERE project = ? ORDER BY updated_at DESC, id DESC LIMIT ?`
+    ).all(project, limit) as MemoryEntryRow[];
+  }
+  return db.prepare(
+    `SELECT * FROM memory_entries ORDER BY updated_at DESC, id DESC LIMIT ?`
+  ).all(limit) as MemoryEntryRow[];
+}
+
+export function deleteMemoryEntry(project: string, key: string): boolean {
+  return db.prepare(
+    `DELETE FROM memory_entries WHERE project = ? AND key = ?`
+  ).run(project, key).changes > 0;
+}
+
+export function deleteMemoryEntryById(id: number): boolean {
+  return db.prepare(`DELETE FROM memory_entries WHERE id = ?`).run(id).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Orchestration Runs (Council / Pipeline / Failover History)
+// ---------------------------------------------------------------------------
+
+export interface OrchestrationRunRow {
+  id: string;
+  kind: 'council' | 'pipeline' | 'fallback';
+  title: string;
+  input: string;
+  status: string;
+  result_json: string;
+  duration_ms: number;
+  created_at: string;
+}
+
+export function saveOrchestrationRun(row: Omit<OrchestrationRunRow, 'created_at'>): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO orchestration_runs (id, kind, title, input, status, result_json, duration_ms)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`
+  ).run(row.id, row.kind, row.title, row.input, row.status, row.result_json, row.duration_ms);
+}
+
+export function listOrchestrationRuns(limit = 30): OrchestrationRunRow[] {
+  return db.prepare(
+    `SELECT * FROM orchestration_runs ORDER BY created_at DESC LIMIT ?`
+  ).all(limit) as OrchestrationRunRow[];
+}
+
+export function getOrchestrationRun(id: string): OrchestrationRunRow | undefined {
+  return db.prepare(`SELECT * FROM orchestration_runs WHERE id = ?`).get(id) as OrchestrationRunRow | undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Scheduled Agent Automations (Cron Jobs)
+// ---------------------------------------------------------------------------
+
+export interface ScheduledJobRow {
+  id: string;
+  name: string;
+  cron_expr: string;
+  kind: string;
+  payload_json: string;
+  enabled: number;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_output: string | null;
+  created_at: string;
+}
+
+export function insertScheduledJob(row: {
+  id: string;
+  name: string;
+  cron_expr: string;
+  kind: string;
+  payload_json: string;
+  enabled?: boolean;
+}): ScheduledJobRow {
+  db.prepare(
+    `INSERT INTO scheduled_jobs (id, name, cron_expr, kind, payload_json, enabled)
+     VALUES (?, ?, ?, ?, ?, ?)`
+  ).run(row.id, row.name, row.cron_expr, row.kind, row.payload_json, row.enabled === false ? 0 : 1);
+  return db.prepare(`SELECT * FROM scheduled_jobs WHERE id = ?`).get(row.id) as ScheduledJobRow;
+}
+
+export function listScheduledJobs(): ScheduledJobRow[] {
+  return db.prepare(`SELECT * FROM scheduled_jobs ORDER BY created_at DESC`).all() as ScheduledJobRow[];
+}
+
+export function getScheduledJob(id: string): ScheduledJobRow | undefined {
+  return db.prepare(`SELECT * FROM scheduled_jobs WHERE id = ?`).get(id) as ScheduledJobRow | undefined;
+}
+
+export function setScheduledJobEnabled(id: string, enabled: boolean): boolean {
+  return db.prepare(`UPDATE scheduled_jobs SET enabled = ? WHERE id = ?`).run(enabled ? 1 : 0, id).changes > 0;
+}
+
+export function recordScheduledJobRun(id: string, status: string, output: string): void {
+  db.prepare(
+    `UPDATE scheduled_jobs SET last_run_at = datetime('now'), last_status = ?, last_output = ? WHERE id = ?`
+  ).run(status, output.slice(0, 2000), id);
+}
+
+export function deleteScheduledJob(id: string): boolean {
+  return db.prepare(`DELETE FROM scheduled_jobs WHERE id = ?`).run(id).changes > 0;
 }

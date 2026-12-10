@@ -31,13 +31,18 @@ Run agents on your machines — Claude Code, local LLMs, shell scripts, anything
                        (:3030) (sock) (optional)
 ```
 
-### Why AnyAgent?
+### What AnyAgent Gives You That Claude, ChatGPT, or Cursor Alone Cannot
 
-- **One hub, all your agents.** Claude Code on your laptop calls your GPU server's Ollama. Your VPS shell agent runs deployments. All through MCP — no SSH, no manual switching.
-- **Zero lock-in.** Works with any binary: Claude CLI, Ollama, bash, Python scripts, local LLMs. Not tied to one AI provider.
-- **Self-hosted, private.** All data on your machines. No cloud. No telemetry. Air-gappable.
-- **Telegram optional.** Full management from your terminal. Add Telegram for mobile push notifications.
-- **5-minute setup.** Interactive wizard. One command per machine.
+If you already use Claude, ChatGPT, Codex, Cursor, Gemini, or Ollama, AnyAgent is **not** another single-vendor chatbot — it is your **private, model-agnostic multi-machine AI orchestration layer**:
+
+| Capability | Claude / ChatGPT / Cursor alone | **AnyAgent** |
+|---|---|---|
+| **Multi-Model Council + Consensus Judge** | Locked to 1 vendor's model in 1 chat | Run the same prompt in parallel across **Claude + Codex + Gemini + local Ollama**, compare side-by-side, and synthesize a **Consensus Judge** verdict (`anyagent_orchestrate`, Console Arena, `ctl council`). |
+| **Cross-Model & Cross-Machine Pipelines** | Single model, single machine | Chain heterogeneous agents across machines (`ollama@gpu` → `claude@mac` → `codex@linux` → `deploy@vps`) with `{{input}}` / `{{prev}}` / `{{step.N}}` handoffs and human approval gates. |
+| **Automatic Rate-Limit & Offline Failover** | Stops dead on 5h limits / HTTP 429 | Priority **Failover Chains** (`claude → codex → ollama`) automatically detect 429s/errors/offline workers and complete your task on the next healthy model. |
+| **Vendor-Neutral Shared Memory Vault** | Siloed in Anthropic/OpenAI cloud | Local SQLite **Shared Memory Vault** (`anyagent_memory` + `/api/v1/memory`) — **Claude remembers what ChatGPT decided, and Ollama reads what Cursor discovered**, 100% locally. |
+| **Privacy & Secret Shield** | Sends raw `.env` keys/secrets to cloud | Scans prompts before cloud dispatch (`PRIVACY_SHIELD=redact\|local_only\|block`): automatically redacts API/PEM/AWS keys for cloud models or routes sensitive prompts exclusively to local Ollama/vLLM. |
+| **Local Scheduled Automations + Universal Access** | No local filesystem/server cron | Built-in **5-field Agent Cron** runs recurring tasks/councils on your hardware, accessible from **Claude Code, Claude Desktop, ChatGPT (MCP + `/openapi.json`), Cursor, Codex, Terminal, & built-in Cockpit PWA (`:3030`)**. |
 
 ---
 
@@ -204,6 +209,8 @@ The hub speaks **MCP 2026-07-28** (stateless core, `server/discover`, `resultTyp
 | `anyagent_list_agents` | — | List all agents with capabilities, online status, and tool names. |
 | `anyagent_task_status` / `anyagent_task_cancel` | `task_id` | Check progress/result or cancel a task (`anyagent_task` in `compact` mode; also native `tasks/get`, `tasks/list`, `tasks/result`, `tasks/cancel`). |
 | `anyagent_context` | — | Read the operator's persistent context notes (admin or `--allow-context` tokens only). |
+| `anyagent_orchestrate` | `mode`, `prompt`, `agents?`, `judge?`, `steps?`, `project?`, `privacy?` | Run Multi-Model Council (+ Judge), Cross-Model Pipeline (`{{input}}`/`{{prev}}`), or Automatic Failover Chain. |
+| `anyagent_memory` | `action` (`save\|search\|list\|delete`), `project?`, `key?`, `value?`, `query?`, `tags?` | Vendor-neutral local SQLite Shared Memory Vault accessible across Claude, ChatGPT, Cursor, Codex, and Ollama (`--allow-context` / admin). |
 
 **Blocking by default + multi-turn sessions:** Tool calls wait up to `60s` by default (`timeout_ms`, max `600s`; pass `async: true` or `timeout_ms: 0` for immediate async handles). Pass `session_id` (or A2A `contextId`) to isolate multi-turn task history per conversation. If the client sends a `progressToken`, worker status/progress updates stream as MCP `notifications/progress`.
 
@@ -329,6 +336,7 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `CEDAR_POLICY_FILE` | — | Optional Cedar Policy-as-Code file (forbid-overrides-permit; also manageable via `/api/cedar` and `/v1/cedar`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Optional OTLP/HTTP trace collector URL (`/v1/traces`); Prometheus metrics exposed at `/metrics` and cost/latency analytics at `/api/telemetry` (`AGENT_COST_USD_PER_1K`) |
 | `BLIND_RELAY_URL` / `BLIND_RELAY_RECIPIENT_PUBKEY` | — | Optional Zero-Knowledge Blind E2E Wakeup Relay (`X25519` + `HKDF-SHA256` + `AES-256-GCM`) for native Apple/Android companions |
+| `PRIVACY_SHIELD` | `redact` | Secret scanner before cloud agent dispatch: `redact` (mask secrets for cloud, intact for local), `local_only`, `block`, `warn`, or `off` |
 
 ### A2A (Agent2Agent), opt-in
 

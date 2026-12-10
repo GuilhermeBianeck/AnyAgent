@@ -40,6 +40,7 @@ import { scheduler } from './scheduler.js';
 import { evaluateApprovalPolicy } from './policy.js';
 import { evaluateActiveCedar } from './cedar.js';
 import { resolvePrincipalRole } from './enterprise-auth.js';
+import { applyPrivacyShield, type PrivacyShieldMode } from './privacy-shield.js';
 import { routeIntent, type RoutingDecision } from './router.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
@@ -140,6 +141,7 @@ export interface StartTaskOptions {
   conversationSessionId?: string | null;
   toolArgs?: Record<string, unknown>;
   cwd?: string;
+  privacyMode?: PrivacyShieldMode;
 }
 
 export function startAgentForTask(
@@ -159,6 +161,21 @@ export function startAgentForTask(
     result.outcome = 'offline';
     return result;
   }
+
+  // Privacy & Secret Shield: detect secrets before dispatching to cloud agents.
+  const shield = applyPrivacyShield(intent, agent, opts?.privacyMode);
+  if (!shield.allowed) {
+    updateTaskStatus(taskId, 'failed', {
+      error: shield.error ?? 'Blocked by Privacy Shield',
+      agent_name: agent.name,
+      node_id: agent.node_id,
+      routing_method: routingMethod,
+    });
+    result.outcome = 'failed';
+    result.error = shield.error ?? 'Blocked by Privacy Shield';
+    return result;
+  }
+  const effectiveIntent = shield.sanitizedIntent;
 
   // Global declarative Approval Policy Engine + global approval mode (V3, V4, V5, P1.1).
   const currentTask = getTask(taskId);
@@ -302,8 +319,8 @@ export function startAgentForTask(
   const spawnContext = opts?.interactive
     ? undefined
     : isContextAware
-      ? buildSpawnContext(chatId, intent, { tokenLabel, allowContext: opts?.allowContext, conversationSessionId: sessionId })
-      : intent;
+      ? buildSpawnContext(chatId, effectiveIntent, { tokenLabel, allowContext: opts?.allowContext, conversationSessionId: sessionId })
+      : effectiveIntent;
   const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
     agentName: agent.name,
     interactive: opts?.interactive,

@@ -52,14 +52,14 @@ test('only the hash is stored; the plaintext resolves to its scope', () => {
 test('admin token sees every tool', async () => {
   assert.deepEqual(await toolNames('admin-secret'), [
     'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop', 'anyagent_context',
-    'anyagent_list_agents', 'anyagent_route', 'anyagent_shell', 'anyagent_shell_gpu',
-    'anyagent_task_cancel', 'anyagent_task_status',
+    'anyagent_list_agents', 'anyagent_memory', 'anyagent_orchestrate', 'anyagent_route',
+    'anyagent_shell', 'anyagent_shell_gpu', 'anyagent_task_cancel', 'anyagent_task_status',
   ]);
 });
 
 test('a name@alias token gets only that explicit tool — no short form or operator context by default', async () => {
   assert.deepEqual(await toolNames(laptopOnly), [
-    'anyagent_claude_laptop', 'anyagent_list_agents', 'anyagent_route',
+    'anyagent_claude_laptop', 'anyagent_list_agents', 'anyagent_orchestrate', 'anyagent_route',
     'anyagent_task_cancel', 'anyagent_task_status',
   ]);
 });
@@ -67,14 +67,14 @@ test('a name@alias token gets only that explicit tool — no short form or opera
 test('a bare-name token gets the short form and every machine for that name', async () => {
   assert.deepEqual(await toolNames(claudeAny), [
     'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop',
-    'anyagent_list_agents', 'anyagent_route', 'anyagent_task_cancel', 'anyagent_task_status',
+    'anyagent_list_agents', 'anyagent_orchestrate', 'anyagent_route', 'anyagent_task_cancel', 'anyagent_task_status',
   ]);
 });
 
 test('a read-only token cannot run anything and sees anyagent_context only with allowContext', async () => {
   assert.deepEqual(await toolNames(reader), ['anyagent_list_agents', 'anyagent_task_status']);
   const withCtx = createToken('reader-ctx', { readonly: true, allowContext: true }).token;
-  assert.deepEqual(await toolNames(withCtx), ['anyagent_context', 'anyagent_list_agents', 'anyagent_task_status']);
+  assert.deepEqual(await toolNames(withCtx), ['anyagent_context', 'anyagent_list_agents', 'anyagent_memory', 'anyagent_task_status']);
 });
 
 test('list_agents is filtered to the token scope', async () => {

@@ -38,6 +38,9 @@ import {
   renderTaskCardHtml, renderFleetOverviewHtml,
 } from './mcp-apps.js';
 import { handleOAuthRequest, oauthEnabled, OAUTH_PROTECTED_RESOURCE_PATH } from './oauth.js';
+import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
+import { listMemories, removeMemory, saveMemory, searchMemories } from './memory.js';
+import type { PrivacyShieldMode } from './privacy-shield.js';
 
 export type McpToolMode = 'smart' | 'compact' | 'explicit';
 
@@ -258,7 +261,7 @@ const JSON_SCHEMA_AGENT_LEAN = {
     arguments: { type: 'object' },
     session_id: { type: 'string' },
     cwd: { type: 'string' },
-    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    timeout_ms: { type: 'integer' },
     async: { type: 'boolean' },
   },
   required: ['intent'],
@@ -266,15 +269,40 @@ const JSON_SCHEMA_AGENT_LEAN = {
 const JSON_SCHEMA_COMPACT_RUN = {
   type: 'object',
   properties: {
-    agent: { type: 'string', description: 'name or name@node' },
+    agent: { type: 'string' },
     intent: { type: 'string' },
     arguments: { type: 'object' },
     session_id: { type: 'string' },
     cwd: { type: 'string' },
-    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    timeout_ms: { type: 'integer' },
     async: { type: 'boolean' },
   },
   required: ['agent', 'intent'],
+} as const;
+const JSON_SCHEMA_ORCHESTRATE = {
+  type: 'object',
+  properties: {
+    mode: { type: 'string' },
+    prompt: { type: 'string' },
+    agents: { type: 'array', items: { type: 'string' } },
+    judge: { type: 'string' },
+    steps: { type: 'array' },
+    project: { type: 'string' },
+    privacy: { type: 'string' },
+  },
+  required: ['mode', 'prompt'],
+} as const;
+const JSON_SCHEMA_MEMORY = {
+  type: 'object',
+  properties: {
+    action: { type: 'string' },
+    project: { type: 'string' },
+    key: { type: 'string' },
+    value: { type: 'string' },
+    query: { type: 'string' },
+    tags: { type: 'array' },
+  },
+  required: ['action'],
 } as const;
 const JSON_SCHEMA_TASK_OUTPUT = {
   type: 'object',
@@ -867,6 +895,115 @@ function registerStaticTools(reg: ToolRegistry): void {
       }),
     );
   }
+
+  if (!scope.readonly) {
+    reg.claim('anyagent_orchestrate');
+    server.registerTool(
+      'anyagent_orchestrate',
+      {
+        title: 'Multi-model council, pipeline & failover',
+        description: 'Run council (parallel multi-model + judge), pipeline, or failover chain.',
+        annotations: RUNS_AGENT,
+        inputSchema: {
+          mode: z.enum(['council', 'pipeline', 'fallback']),
+          prompt: z.string(),
+          agents: z.array(z.string()).optional(),
+          judge: z.string().optional(),
+          steps: z.array(z.object({
+            name: z.string().optional(),
+            agent: z.string(),
+            prompt: z.string().optional(),
+          })).optional(),
+          project: z.string().optional(),
+          privacy: z.enum(['off', 'warn', 'redact', 'local_only', 'block']).optional(),
+        },
+      },
+      reg.handler('anyagent_orchestrate', async (args: {
+        mode: 'council' | 'pipeline' | 'fallback';
+        prompt: string;
+        agents?: string[];
+        judge?: string;
+        steps?: PipelineStepSpec[];
+        project?: string;
+        privacy?: PrivacyShieldMode;
+      }) => {
+        const allowAgent = (a: AgentRow): boolean => {
+          const n = getNodeById(a.node_id);
+          const alias = n ? nodeDisplayAlias(n) : a.node_id.slice(0, 8);
+          return scopeAllows(scope, a.name, alias, a.node_id);
+        };
+        const meta = {
+          source: 'mcp' as const,
+          tokenLabel: scope.token,
+          principalId: `token:${scope.token}`,
+          project: args.project,
+          privacyMode: args.privacy,
+          allowAgent,
+        };
+        if (args.mode === 'council') {
+          const res = await runCouncil({ prompt: args.prompt, agents: args.agents, judge: args.judge, meta });
+          const summary = res.synthesis?.output
+            ? `[Consensus Verdict — ${res.synthesis.agent}]\n${res.synthesis.output}\n\n` + res.responses.map(r => `[${r.agent} · ${r.status} · ${r.durationMs}ms]\n${r.output || r.error || ''}`).join('\n\n')
+            : res.responses.map(r => `[${r.agent} · ${r.status} · ${r.durationMs}ms]\n${r.output || r.error || ''}`).join('\n\n');
+          return textResult(summary || 'No responses from council.', res as unknown as Record<string, unknown>);
+        }
+        if (args.mode === 'pipeline') {
+          const res = await runPipeline({ input: args.prompt, steps: args.steps ?? [], meta });
+          return textResult(res.finalOutput || `Pipeline ${res.status}`, res as unknown as Record<string, unknown>);
+        }
+        const res = await runFallbackChain({ prompt: args.prompt, agents: args.agents, meta });
+        return textResult(res.output || `Fallback chain failed across ${res.attempts.length} agent(s).`, res as unknown as Record<string, unknown>);
+      }),
+    );
+  }
+
+  if (scope.allowContext) {
+    reg.claim('anyagent_memory');
+    server.registerTool(
+      'anyagent_memory',
+      {
+        title: 'Shared local memory vault',
+        description: 'Save, search, list, or delete local project memory shared across all models.',
+        annotations: scope.readonly ? READ_ONLY : { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+        inputSchema: {
+          action: z.enum(['save', 'search', 'list', 'delete']),
+          project: z.string().optional(),
+          key: z.string().optional(),
+          value: z.string().optional(),
+          query: z.string().optional(),
+          tags: z.array(z.string()).optional(),
+        },
+      },
+      reg.handler('anyagent_memory', async (args: {
+        action: 'save' | 'search' | 'list' | 'delete';
+        project?: string;
+        key?: string;
+        value?: string;
+        query?: string;
+        tags?: string[];
+      }) => {
+        if ((args.action === 'save' || args.action === 'delete') && scope.readonly) {
+          return textResult('Read-only token cannot modify shared memory.', { error: 'readonly' });
+        }
+        if (args.action === 'save') {
+          const saved = saveMemory({ project: args.project, key: args.key ?? '', value: args.value ?? '', tags: args.tags, source: `mcp:${scope.token}` });
+          return textResult(`Saved memory [${saved.project}/${saved.key}]`, { item: saved });
+        }
+        if (args.action === 'delete') {
+          const deleted = removeMemory(args.project, args.key ?? '');
+          return textResult(deleted ? 'Memory deleted.' : 'Memory entry not found.', { deleted });
+        }
+        if (args.action === 'search') {
+          const items = searchMemories(args.query ?? '', { project: args.project, limit: 15 });
+          const txt = items.length ? items.map(m => `[${m.project}/${m.key}] ${m.value}`).join('\n') : 'No matching memories.';
+          return textResult(txt, { items });
+        }
+        const items = listMemories(args.project, 30);
+        const txt = items.length ? items.map(m => `[${m.project}/${m.key}] ${m.value}`).join('\n') : 'Memory vault is empty.';
+        return textResult(txt, { items });
+      }),
+    );
+  }
 }
 
 function registerDynamicAgentTools(reg: ToolRegistry): void {
@@ -1187,6 +1324,26 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
       description: 'Read operator context notes.',
       inputSchema: JSON_SCHEMA_EMPTY,
       annotations: READ_ONLY,
+    });
+  }
+
+  if (!scope.readonly) {
+    add({
+      name: 'anyagent_orchestrate',
+      title: 'Orchestrate',
+      description: 'Multi-model council(+judge), pipeline, or failover.',
+      inputSchema: JSON_SCHEMA_ORCHESTRATE,
+      annotations: RUNS_AGENT,
+    });
+  }
+
+  if (scope.allowContext) {
+    add({
+      name: 'anyagent_memory',
+      title: 'Memory vault',
+      description: 'Shared local memory (save|search|list|delete).',
+      inputSchema: JSON_SCHEMA_MEMORY,
+      annotations: scope.readonly ? READ_ONLY : { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     });
   }
 
@@ -1520,10 +1677,58 @@ export function createMcpServer(
       return;
     }
 
-    // SEP-2127 MCP Server Cards & AI Catalog
+    // SEP-2127 MCP Server Cards, AI Catalog & ChatGPT-compatible OpenAPI 3.1 schema
     if (method === 'GET' && (path === MCP_SERVER_CARD_WELL_KNOWN_PATH || path === MCP_SERVER_CARD_PATH)) {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
       res.end(JSON.stringify(buildMcpServerCard(baseUrl)));
+      return;
+    }
+    if (method === 'GET' && path === '/openapi.json') {
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+      res.end(JSON.stringify({
+        openapi: '3.1.0',
+        info: {
+          title: 'AnyAgent Multi-Model Sovereign Bridge API',
+          version: getBuildInfo().version,
+          description: 'Connect ChatGPT, Claude, or any HTTP client to your local multi-machine AI fleet, Multi-Model Council, Pipelines, Failover Chains, and Shared Memory Vault.',
+        },
+        servers: [{ url: baseUrl }],
+        components: {
+          securitySchemes: { bearerAuth: { type: 'http', scheme: 'bearer' } },
+        },
+        security: [{ bearerAuth: [] }],
+        paths: {
+          '/api/v1/agents': {
+            get: {
+              operationId: 'listAnyAgentFleet',
+              summary: 'List online agents across all paired machines',
+              responses: { '200': { description: 'Agent list' } },
+            },
+          },
+          '/api/v1/orchestrate': {
+            post: {
+              operationId: 'orchestrateMultiModel',
+              summary: 'Run Multi-Model Council (+ Judge), Cross-Model Pipeline, or Automatic Failover Chain',
+              requestBody: {
+                required: true,
+                content: { 'application/json': { schema: JSON_SCHEMA_ORCHESTRATE } },
+              },
+              responses: { '200': { description: 'Orchestration result' } },
+            },
+          },
+          '/api/v1/memory': {
+            post: {
+              operationId: 'useSharedMemoryVault',
+              summary: 'Save, search, list, or delete local project memory shared across Claude, ChatGPT, Cursor, and Ollama',
+              requestBody: {
+                required: true,
+                content: { 'application/json': { schema: JSON_SCHEMA_MEMORY } },
+              },
+              responses: { '200': { description: 'Memory vault result' } },
+            },
+          },
+        },
+      }));
       return;
     }
     if (method === 'GET' && path === AI_CATALOG_PATH) {
@@ -1612,6 +1817,84 @@ export function createMcpServer(
         res.end(JSON.stringify({ error: 'Invalid JSON' }));
         return;
       }
+    }
+
+    // ---- OpenAPI / ChatGPT Actions Direct REST Bridge (Bearer-scoped) ----
+    if (method === 'GET' && path === '/api/v1/agents') {
+      const agents = getAgentList().filter(a => scopeAllows(scope, a.name, a.nodeAlias, a.nodeId));
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify({ agents }));
+      return;
+    }
+
+    if (method === 'POST' && path === '/api/v1/orchestrate') {
+      if (scope.readonly) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Read-only token cannot run orchestration' }));
+        return;
+      }
+      const p = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+      const mode = String(p.mode ?? 'council');
+      const prompt = String(p.prompt ?? '').trim();
+      if (!prompt) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'prompt is required' }));
+        return;
+      }
+      const allowAgent = (a: AgentRow): boolean => {
+        const n = getNodeById(a.node_id);
+        const alias = n ? nodeDisplayAlias(n) : a.node_id.slice(0, 8);
+        return scopeAllows(scope, a.name, alias, a.node_id);
+      };
+      const meta = {
+        source: 'mcp' as const,
+        tokenLabel: scope.token,
+        principalId: `token:${scope.token}`,
+        project: typeof p.project === 'string' ? p.project : undefined,
+        privacyMode: typeof p.privacy === 'string' ? (p.privacy as PrivacyShieldMode) : undefined,
+        allowAgent,
+      };
+      const out = mode === 'pipeline'
+        ? await runPipeline({ input: prompt, steps: Array.isArray(p.steps) ? (p.steps as PipelineStepSpec[]) : [], meta })
+        : mode === 'fallback'
+          ? await runFallbackChain({ prompt, agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined, meta })
+          : await runCouncil({ prompt, agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined, judge: typeof p.judge === 'string' ? p.judge : undefined, meta });
+      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      res.end(JSON.stringify(out));
+      return;
+    }
+
+    if (method === 'POST' && path === '/api/v1/memory') {
+      if (!scope.allowContext) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Token does not allow context/memory access' }));
+        return;
+      }
+      const p = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
+      const action = String(p.action ?? 'list');
+      if ((action === 'save' || action === 'delete') && scope.readonly) {
+        res.writeHead(403, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Read-only token cannot modify memory' }));
+        return;
+      }
+      try {
+        let out: unknown;
+        if (action === 'save') {
+          out = { item: saveMemory({ project: typeof p.project === 'string' ? p.project : undefined, key: String(p.key ?? ''), value: String(p.value ?? ''), tags: Array.isArray(p.tags) ? p.tags.map(String) : undefined, source: `api:${scope.token}` }) };
+        } else if (action === 'delete') {
+          out = { deleted: removeMemory(typeof p.project === 'string' ? p.project : undefined, String(p.key ?? '')) };
+        } else if (action === 'search') {
+          out = { items: searchMemories(String(p.query ?? ''), { project: typeof p.project === 'string' ? p.project : undefined, limit: 20 }) };
+        } else {
+          out = { items: listMemories(typeof p.project === 'string' ? p.project : undefined, 50) };
+        }
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(out));
+      } catch (err) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+      }
+      return;
     }
 
     // ---- A2A v1.0+ JSON-RPC + SSE Streaming ----

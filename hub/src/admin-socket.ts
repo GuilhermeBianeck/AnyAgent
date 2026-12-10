@@ -34,6 +34,10 @@ import { getCedarPolicySource, setCedarPolicySource } from './cedar.js';
 import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
 import { getStorageAdapter } from './storage-adapter.js';
 import { getAllRbacRoles, isValidRole, removePrincipalRole, setPrincipalRole } from './enterprise-auth.js';
+import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
+import { listMemories, removeMemory, saveMemory, searchMemories } from './memory.js';
+import { createScheduledJob, deleteScheduledJob, listScheduledJobs, triggerScheduledJobNow } from './cron.js';
+import { getPrivacyShieldMode, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
 import type { PolicyAction, TaskSource } from './types.js';
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -496,6 +500,106 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'DELETE' && rbacDelMatch) {
         const ok = removePrincipalRole(decodeURIComponent(rbacDelMatch[1]));
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Role binding not found' });
+        return;
+      }
+
+      // --- Multi-Model Council, Pipelines, Failover, Shared Memory, Cron & Privacy Shield ---
+      if (method === 'POST' && pathname === '/v1/council') {
+        const body = await readJsonBody(req);
+        const out = await runCouncil({
+          prompt: String(body.prompt ?? ''),
+          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
+          judge: typeof body.judge === 'string' ? body.judge : undefined,
+          meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/fallback') {
+        const body = await readJsonBody(req);
+        const out = await runFallbackChain({
+          prompt: String(body.prompt ?? ''),
+          agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
+          meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/pipeline') {
+        const body = await readJsonBody(req);
+        const out = await runPipeline({
+          input: String(body.input ?? ''),
+          steps: Array.isArray(body.steps) ? (body.steps as PipelineStepSpec[]) : [],
+          meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
+        });
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/memory') {
+        const project = urlObj.searchParams.get('project') || undefined;
+        const q = (urlObj.searchParams.get('q') ?? '').trim();
+        sendJson(res, 200, { items: q ? searchMemories(q, { project }) : listMemories(project) });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/memory') {
+        const body = await readJsonBody(req);
+        const item = saveMemory({
+          project: typeof body.project === 'string' ? body.project : 'default',
+          key: String(body.key ?? ''),
+          value: String(body.value ?? ''),
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+          source: 'ctl',
+        });
+        sendJson(res, 201, { item });
+        return;
+      }
+      if (method === 'DELETE' && pathname === '/v1/memory') {
+        const project = urlObj.searchParams.get('project') || 'default';
+        const key = urlObj.searchParams.get('key') || '';
+        const ok = removeMemory(project, key);
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Not found' });
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/schedules') {
+        sendJson(res, 200, { schedules: listScheduledJobs() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/schedules') {
+        const body = await readJsonBody(req);
+        const job = createScheduledJob({
+          name: String(body.name ?? ''),
+          cronExpr: String(body.cronExpr ?? ''),
+          kind: (['task', 'council', 'pipeline', 'fallback'].includes(String(body.kind)) ? String(body.kind) : 'task') as 'task' | 'council' | 'pipeline' | 'fallback',
+          payload: (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<string, unknown>,
+        });
+        sendJson(res, 201, { job });
+        return;
+      }
+      const v1SchedRun = pathname.match(/^\/v1\/schedules\/([^/]+)\/run$/);
+      if (method === 'POST' && v1SchedRun) {
+        const out = await triggerScheduledJobNow(decodeURIComponent(v1SchedRun[1]));
+        sendJson(res, 200, out);
+        return;
+      }
+      const v1SchedDel = pathname.match(/^\/v1\/schedules\/([^/]+)$/);
+      if (method === 'DELETE' && v1SchedDel) {
+        const ok = deleteScheduledJob(decodeURIComponent(v1SchedDel[1]));
+        sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Not found' });
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/privacy') {
+        sendJson(res, 200, { mode: getPrivacyShieldMode() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/privacy') {
+        const body = await readJsonBody(req);
+        const mode = String(body.mode ?? '');
+        if (!['off', 'warn', 'redact', 'local_only', 'block'].includes(mode)) {
+          sendJson(res, 400, { error: 'Invalid mode' });
+          return;
+        }
+        setPrivacyShieldMode(mode as PrivacyShieldMode);
+        sendJson(res, 200, { ok: true, mode });
         return;
       }
 
