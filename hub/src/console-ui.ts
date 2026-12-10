@@ -298,6 +298,7 @@ export const CONSOLE_HTML = `<!doctype html>
               <label class="field">Privacy Shield Override
                 <select id="councilPrivacy">
                   <option value="">Use Hub Default</option>
+                  <option value="pseudonymize">pseudonymize + local rehydrate</option>
                   <option value="redact">redact secrets for cloud</option>
                   <option value="local_only">local_only (Ollama/vLLM only)</option>
                   <option value="block">block secrets fail-closed</option>
@@ -311,6 +312,7 @@ export const CONSOLE_HTML = `<!doctype html>
             <div class="row">
               <button type="submit" id="councilRunBtn" class="btn primary">Run Multi-Model Council</button>
               <button type="button" id="fallbackRunBtn" class="btn">Run as Failover Chain (1st Healthy Wins)</button>
+              <label class="row" style="font-size:12px"><input id="councilWorktree" type="checkbox" style="width:auto"> Isolated Git Worktrees + Diff</label>
               <span id="councilStatus" class="muted"></span>
             </div>
           </form>
@@ -443,6 +445,7 @@ export const CONSOLE_HTML = `<!doctype html>
             <div class="row">
               <span class="muted" style="font-size:12px">Privacy Shield:</span>
               <select id="privacyModeSelect" style="width:auto" title="Protect secrets before sending prompts to cloud models">
+                <option value="pseudonymize">pseudonymize (reversible)</option>
                 <option value="redact">redact (cloud)</option>
                 <option value="local_only">local_only</option>
                 <option value="block">block secrets</option>
@@ -1086,6 +1089,7 @@ export const CONSOLE_JS = `(() => {
           judge: $('councilJudge').value || undefined,
           project: $('councilProject').value.trim() || undefined,
           privacy: $('councilPrivacy').value || undefined,
+          worktree: $('councilWorktree').checked,
         },
       });
       $('councilStatus').textContent = 'Done (' + res.status + ' · ' + res.durationMs + 'ms)';

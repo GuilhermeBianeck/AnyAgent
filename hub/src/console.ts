@@ -60,6 +60,8 @@ import {
   setScheduledJobEnabled, triggerScheduledJobNow,
 } from './cron.js';
 import { getPrivacyShieldMode, isLocalPrivateAgent, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
+import { getInjectionGuardMode, setInjectionGuardMode, type InjectionGuardMode } from './injection-guard.js';
+import { getRecentReceipts, getReceiptsForTask, verifyReceiptChain } from './receipts.js';
 import type { PolicyAction } from './types.js';
 
 const MAX_BODY_BYTES = 262_144;
@@ -265,6 +267,8 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       cedarCount: getCedarPolicySource().policies.length,
       rbacRoles: getAllRbacRoles(),
       privacyShieldMode: getPrivacyShieldMode(),
+      injectionGuardMode: getInjectionGuardMode(),
+      receiptChain: verifyReceiptChain(),
       orchestrations: listOrchestrationRuns(20).map(r => ({
         ...r,
         result: (() => { try { return JSON.parse(r.result_json); } catch { return {}; } })(),
@@ -948,6 +952,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           judge: typeof body.judge === 'string' && body.judge.trim() ? body.judge.trim() : undefined,
           timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : undefined,
           cwd: typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined,
+          worktree: body.worktree === true,
           meta: {
             source: 'console',
             principalId: `console:${principal.principal}`,
@@ -1095,12 +1100,42 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!enforceRole(principal, 'admin', res)) return;
         const body = await readJsonBody(req);
         const mode = String(body.mode ?? '');
-        if (!['off', 'warn', 'redact', 'local_only', 'block'].includes(mode)) {
-          sendJson(res, 400, { error: 'mode must be off | warn | redact | local_only | block' });
+        if (!['off', 'warn', 'redact', 'pseudonymize', 'local_only', 'block'].includes(mode)) {
+          sendJson(res, 400, { error: 'mode must be off | warn | redact | pseudonymize | local_only | block' });
           return;
         }
         setPrivacyShieldMode(mode as PrivacyShieldMode);
         sendJson(res, 200, { ok: true, mode });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/injection/mode') {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const body = await readJsonBody(req);
+        const mode = String(body.mode ?? '');
+        if (!['off', 'warn', 'quarantine', 'block'].includes(mode)) {
+          sendJson(res, 400, { error: 'mode must be off | warn | quarantine | block' });
+          return;
+        }
+        setInjectionGuardMode(mode as InjectionGuardMode);
+        sendJson(res, 200, { ok: true, mode });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/receipts') {
+        const limit = Math.max(1, Math.min(200, parseInt(urlObj.searchParams.get('limit') ?? '50', 10) || 50));
+        sendJson(res, 200, { receipts: getRecentReceipts(limit), verification: verifyReceiptChain() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/receipts/verify') {
+        sendJson(res, 200, verifyReceiptChain());
+        return;
+      }
+
+      const rcptTaskMatch = pathname.match(/^\/api\/receipts\/([^/]+)$/);
+      if (method === 'GET' && rcptTaskMatch) {
+        sendJson(res, 200, { receipts: getReceiptsForTask(decodeURIComponent(rcptTaskMatch[1])) });
         return;
       }
 

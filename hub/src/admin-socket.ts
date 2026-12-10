@@ -38,6 +38,7 @@ import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from
 import { listMemories, removeMemory, saveMemory, searchMemories } from './memory.js';
 import { createScheduledJob, deleteScheduledJob, listScheduledJobs, triggerScheduledJobNow } from './cron.js';
 import { getPrivacyShieldMode, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
+import { getRecentReceipts, verifyReceiptChain } from './receipts.js';
 import type { PolicyAction, TaskSource } from './types.js';
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -594,12 +595,21 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'POST' && pathname === '/v1/privacy') {
         const body = await readJsonBody(req);
         const mode = String(body.mode ?? '');
-        if (!['off', 'warn', 'redact', 'local_only', 'block'].includes(mode)) {
+        if (!['off', 'warn', 'redact', 'pseudonymize', 'local_only', 'block'].includes(mode)) {
           sendJson(res, 400, { error: 'Invalid mode' });
           return;
         }
         setPrivacyShieldMode(mode as PrivacyShieldMode);
         sendJson(res, 200, { ok: true, mode });
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/receipts') {
+        const limit = Math.max(1, Math.min(200, parseInt(urlObj.searchParams.get('limit') ?? '50', 10) || 50));
+        sendJson(res, 200, { receipts: getRecentReceipts(limit), verification: verifyReceiptChain() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/receipts/verify') {
+        sendJson(res, 200, verifyReceiptChain());
         return;
       }
 

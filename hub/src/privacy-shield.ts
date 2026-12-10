@@ -14,11 +14,12 @@
 
 import type { AgentRow } from './types.js';
 
-export type PrivacyShieldMode = 'off' | 'warn' | 'redact' | 'local_only' | 'block';
+export type PrivacyShieldMode = 'off' | 'warn' | 'redact' | 'pseudonymize' | 'local_only' | 'block';
 
 export interface SecretFinding {
   kind: string;
   preview: string;
+  placeholder?: string;
 }
 
 interface SecretRule {
@@ -46,7 +47,7 @@ let runtimeModeOverride: PrivacyShieldMode | null = null;
 export function getPrivacyShieldMode(): PrivacyShieldMode {
   if (runtimeModeOverride) return runtimeModeOverride;
   const raw = (process.env.PRIVACY_SHIELD ?? 'redact').trim().toLowerCase();
-  if (raw === 'off' || raw === 'warn' || raw === 'redact' || raw === 'local_only' || raw === 'block') {
+  if (raw === 'off' || raw === 'warn' || raw === 'redact' || raw === 'pseudonymize' || raw === 'local_only' || raw === 'block') {
     return raw;
   }
   return 'redact';
@@ -71,19 +72,75 @@ export function isLocalPrivateAgent(agent: Pick<AgentRow, 'name' | 'binary' | 'd
   return true;
 }
 
-export function scanSecrets(text: string): { findings: SecretFinding[]; redacted: string } {
+// Ephemeral RAM-only vault mapping per taskId (placeholder -> real secret).
+// Never persisted to SQLite or sent to any cloud model; auto-evicted after 15 min.
+const VAULT_TTL_MS = 15 * 60_000;
+const ephemeralVaults = new Map<string, { expiresAt: number; entries: Map<string, string> }>();
+
+function pruneVaults(): void {
+  const now = Date.now();
+  for (const [k, v] of ephemeralVaults) {
+    if (v.expiresAt <= now) ephemeralVaults.delete(k);
+  }
+}
+
+export function scanSecrets(
+  text: string,
+  opts?: { pseudonymizeTaskId?: string },
+): { findings: SecretFinding[]; redacted: string } {
   const findings: SecretFinding[] = [];
   let redacted = text;
+  const vaultMap = opts?.pseudonymizeTaskId ? new Map<string, string>() : null;
+  const reverseMap = new Map<string, string>();
+  let seq = 1;
 
   for (const rule of SECRET_RULES) {
     rule.re.lastIndex = 0;
     redacted = redacted.replace(rule.re, (match) => {
       const preview = match.length > 10 ? `${match.slice(0, 4)}…${match.slice(-3)}` : '***';
+      if (vaultMap) {
+        let placeholder = reverseMap.get(match);
+        if (!placeholder) {
+          placeholder = `__AA_VAULT_${rule.kind}_${seq++}__`;
+          reverseMap.set(match, placeholder);
+          vaultMap.set(placeholder, match);
+        }
+        findings.push({ kind: rule.kind, preview, placeholder });
+        return placeholder;
+      }
       findings.push({ kind: rule.kind, preview });
       return `[REDACTED:${rule.kind}]`;
     });
   }
+
+  if (vaultMap && vaultMap.size > 0 && opts?.pseudonymizeTaskId) {
+    pruneVaults();
+    ephemeralVaults.set(opts.pseudonymizeTaskId, {
+      expiresAt: Date.now() + VAULT_TTL_MS,
+      entries: vaultMap,
+    });
+  }
   return { findings, redacted };
+}
+
+/**
+ * Rehydrate reversible vault placeholders (`__AA_VAULT_*__`) in a cloud model's
+ * returned code/text back to the operator's real local values in RAM.
+ */
+export function rehydrateVaultOutput(taskId: string, output: string, consume = false): string {
+  const vault = ephemeralVaults.get(taskId);
+  if (!vault || vault.expiresAt <= Date.now()) {
+    if (vault) ephemeralVaults.delete(taskId);
+    return output;
+  }
+  let restored = output;
+  for (const [placeholder, realValue] of vault.entries) {
+    if (restored.includes(placeholder)) {
+      restored = restored.split(placeholder).join(realValue);
+    }
+  }
+  if (consume) ephemeralVaults.delete(taskId);
+  return restored;
 }
 
 export interface PrivacyGuardResult {
@@ -92,22 +149,27 @@ export interface PrivacyGuardResult {
   sanitizedIntent: string;
   findings: SecretFinding[];
   wasRedacted: boolean;
+  wasPseudonymized: boolean;
   requiresLocalOnly: boolean;
   error?: string;
 }
 
 /**
  * Evaluate Privacy Shield before sending a prompt to an agent.
- * Local/private agents receive the prompt intact in `redact` and `local_only`
- * modes; cloud agents are shielded (redacted, redirected, or blocked).
+ * Local/private agents receive the prompt intact in `redact`, `pseudonymize`,
+ * and `local_only` modes; cloud agents are shielded (redacted, pseudonymized
+ * with local rehydration, redirected, or blocked).
  */
 export function applyPrivacyShield(
   intent: string,
   agent?: Pick<AgentRow, 'name' | 'binary' | 'description' | 'capabilities' | 'driver'>,
   modeOverride?: PrivacyShieldMode,
+  taskId?: string,
 ): PrivacyGuardResult {
   const mode = modeOverride ?? getPrivacyShieldMode();
-  const { findings, redacted } = scanSecrets(intent);
+  const isLocal = agent ? isLocalPrivateAgent(agent) : false;
+  const usePseudo = mode === 'pseudonymize' && !isLocal && Boolean(taskId);
+  const { findings, redacted } = scanSecrets(intent, usePseudo ? { pseudonymizeTaskId: taskId } : undefined);
 
   if (mode === 'off' || findings.length === 0) {
     return {
@@ -116,11 +178,11 @@ export function applyPrivacyShield(
       sanitizedIntent: intent,
       findings,
       wasRedacted: false,
+      wasPseudonymized: false,
       requiresLocalOnly: false,
     };
   }
 
-  const isLocal = agent ? isLocalPrivateAgent(agent) : false;
   const kinds = [...new Set(findings.map(f => f.kind))].join(', ');
 
   if (mode === 'block' && !isLocal) {
@@ -130,6 +192,7 @@ export function applyPrivacyShield(
       sanitizedIntent: redacted,
       findings,
       wasRedacted: true,
+      wasPseudonymized: false,
       requiresLocalOnly: true,
       error: `Privacy Shield blocked cloud dispatch: detected sensitive secret(s) [${kinds}]. Route to a local model (e.g. Ollama) or remove secrets.`,
     };
@@ -142,18 +205,20 @@ export function applyPrivacyShield(
       sanitizedIntent: redacted,
       findings,
       wasRedacted: true,
+      wasPseudonymized: false,
       requiresLocalOnly: true,
       error: `Privacy Shield (local_only) refused cloud agent "${agent?.name ?? 'unknown'}": detected [${kinds}]. Only local/private agents are permitted.`,
     };
   }
 
-  if (mode === 'redact' && !isLocal) {
+  if ((mode === 'redact' || mode === 'pseudonymize') && !isLocal) {
     return {
       allowed: true,
       mode,
       sanitizedIntent: redacted,
       findings,
       wasRedacted: true,
+      wasPseudonymized: usePseudo,
       requiresLocalOnly: false,
     };
   }
@@ -165,6 +230,7 @@ export function applyPrivacyShield(
     sanitizedIntent: intent,
     findings,
     wasRedacted: false,
+    wasPseudonymized: false,
     requiresLocalOnly: false,
   };
 }

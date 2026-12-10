@@ -279,7 +279,7 @@ Environment variables:
       try {
         let handle: DriverHandle;
         if (agent.driver === 'exec') {
-          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd }, callbacks);
+          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd, worktree: params.worktree }, callbacks);
         } else if (agent.driver === 'pty') {
           handle = spawnPtyDriver(
             { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd, interactive: params.interactive },

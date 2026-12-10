@@ -68,6 +68,10 @@ export interface LocalAgentConfig extends AgentDef {
   cwd?: string;
   allowedCwds?: string[];
   envAllowlist?: string[];
+  /** Always isolate executions of this agent inside an ephemeral Git worktree. */
+  worktree?: boolean;
+  /** Worker-local verification command (argv array, shell: false) run inside worktree after exit. */
+  verifyCommand?: string[];
   parser?: 'auto' | 'claude-stream-json' | 'codex-json' | 'plain';
   http?: HttpDriverConfig;
   mcp?: McpProxyConfig;
@@ -261,6 +265,8 @@ export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: 
     cwd: typeof a.cwd === 'string' && a.cwd.trim() ? a.cwd.trim() : undefined,
     allowedCwds: a.allowedCwds !== undefined ? asStringArray(a.allowedCwds, 'allowedCwds', name) : undefined,
     envAllowlist: a.envAllowlist !== undefined ? asStringArray(a.envAllowlist, 'envAllowlist', name) : undefined,
+    worktree: a.worktree === true ? true : undefined,
+    verifyCommand: a.verifyCommand !== undefined ? asStringArray(a.verifyCommand, 'verifyCommand', name) : undefined,
     parser: typeof a.parser === 'string' ? (a.parser as LocalAgentConfig['parser']) : 'auto',
     http: driver === 'http' ? (a.http as HttpDriverConfig) : undefined,
     mcp: driver === 'mcp-proxy' ? (a.mcp as McpProxyConfig) : undefined,

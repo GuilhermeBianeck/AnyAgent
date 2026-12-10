@@ -143,8 +143,9 @@ SUBCOMMANDS
   fallback <prompt...> --agents a,b  Run prompt with automatic failover chain
   memory [list|save|search|delete]   Manage cross-model local Shared Memory Vault
   schedule [list|add|run|delete]     Manage local Scheduled Agent Cron Jobs
-  privacy [off|warn|redact|local_only|block]
+  privacy [off|warn|redact|pseudonymize|local_only|block]
                                      Get or set Privacy & Secret Shield mode
+  receipts [list|verify]             List or cryptographically verify Ed25519 receipt chain
   pause | resume | panic             Pause/resume dispatch or panic-kill all tasks
 `);
 }
@@ -471,6 +472,16 @@ export async function runCtl(argv: string[]): Promise<number> {
         return out(r.data, r.status);
       }
       const r = await adminRequest(opts.socketPath, 'POST', '/v1/privacy', { mode: args[0] });
+      return out(r.data, r.status);
+    }
+
+    case 'receipts': {
+      const sub = args[0] ?? 'verify';
+      if (sub === 'verify') {
+        const r = await adminRequest(opts.socketPath, 'POST', '/v1/receipts/verify');
+        return out(r.data, r.status);
+      }
+      const r = await adminRequest(opts.socketPath, 'GET', '/v1/receipts');
       return out(r.data, r.status);
     }
 

@@ -915,7 +915,7 @@ function registerStaticTools(reg: ToolRegistry): void {
             prompt: z.string().optional(),
           })).optional(),
           project: z.string().optional(),
-          privacy: z.enum(['off', 'warn', 'redact', 'local_only', 'block']).optional(),
+          privacy: z.enum(['off', 'warn', 'redact', 'pseudonymize', 'local_only', 'block']).optional(),
         },
       },
       reg.handler('anyagent_orchestrate', async (args: {

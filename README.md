@@ -31,18 +31,17 @@ Run agents on your machines — Claude Code, local LLMs, shell scripts, anything
                        (:3030) (sock) (optional)
 ```
 
-### What AnyAgent Gives You That Claude, ChatGPT, or Cursor Alone Cannot
+### What AnyAgent Genuinely Offers That Claude, ChatGPT, Cursor, OpenRouter & LiteLLM Do Not
 
-If you already use Claude, ChatGPT, Codex, Cursor, Gemini, or Ollama, AnyAgent is **not** another single-vendor chatbot — it is your **private, model-agnostic multi-machine AI orchestration layer**:
+> **Honest 2026 Reality Check ([`docs/REALITY-CHECK-2026-12.md`](docs/REALITY-CHECK-2026-12.md)):** Claude Code Desktop, Codex, and Cursor already have local cron/background tasks; Cursor/OpenRouter/LiteLLM already support cloud multi-model routing; Mem0 already offers hosted cross-client memory. AnyAgent does **not** pretend otherwise — instead, it solves the **5 structural gaps none of those tools solve together**:
 
-| Capability | Claude / ChatGPT / Cursor alone | **AnyAgent** |
+| Defensible Moat | Why Claude / ChatGPT / Cursor / LiteLLM don't solve it | **AnyAgent** |
 |---|---|---|
-| **Multi-Model Council + Consensus Judge** | Locked to 1 vendor's model in 1 chat | Run the same prompt in parallel across **Claude + Codex + Gemini + local Ollama**, compare side-by-side, and synthesize a **Consensus Judge** verdict (`anyagent_orchestrate`, Console Arena, `ctl council`). |
-| **Cross-Model & Cross-Machine Pipelines** | Single model, single machine | Chain heterogeneous agents across machines (`ollama@gpu` → `claude@mac` → `codex@linux` → `deploy@vps`) with `{{input}}` / `{{prev}}` / `{{step.N}}` handoffs and human approval gates. |
-| **Automatic Rate-Limit & Offline Failover** | Stops dead on 5h limits / HTTP 429 | Priority **Failover Chains** (`claude → codex → ollama`) automatically detect 429s/errors/offline workers and complete your task on the next healthy model. |
-| **Vendor-Neutral Shared Memory Vault** | Siloed in Anthropic/OpenAI cloud | Local SQLite **Shared Memory Vault** (`anyagent_memory` + `/api/v1/memory`) — **Claude remembers what ChatGPT decided, and Ollama reads what Cursor discovered**, 100% locally. |
-| **Privacy & Secret Shield** | Sends raw `.env` keys/secrets to cloud | Scans prompts before cloud dispatch (`PRIVACY_SHIELD=redact\|local_only\|block`): automatically redacts API/PEM/AWS keys for cloud models or routes sensitive prompts exclusively to local Ollama/vLLM. |
-| **Local Scheduled Automations + Universal Access** | No local filesystem/server cron | Built-in **5-field Agent Cron** runs recurring tasks/councils on your hardware, accessible from **Claude Code, Claude Desktop, ChatGPT (MCP + `/openapi.json`), Cursor, Codex, Terminal, & built-in Cockpit PWA (`:3030`)**. |
+| **1. Ed25519 Verifiable Execution Receipts** | Standard logs can be altered and don't prove which pinned binary/policy ran | Every task dispatch, denial, and completion appends an **Ed25519-signed hash-chained receipt** (`prevHash → receiptHash`) committing `intentSha256`, pinned `agentDefinitionHash`, policy decision, and `outputSha256` — verifiable offline via `/.well-known/jwks.json` & `anyagent ctl receipts verify`. |
+| **2. MCP Tool-Poisoning & Indirect Prompt Injection Firewall** | AI clients trust MCP tool descriptions and inter-agent outputs blindly | Scans raw worker/`mcp-proxy` tool metadata for Unicode Tag/Bidi smuggling & `<IMPORTANT>` hijacks (**auto-quarantining** poisoned tools before any client sees them), wraps pipeline handoffs in cryptographic nonce boundaries (`<untrusted_agent_data nonce="...">`), and halts injected handoffs fail-closed. |
+| **3. Reversible RAM-Only Privacy Vault** | Cloud apps see raw secrets; naive `[REDACTED]` breaks generated code | `PRIVACY_SHIELD=pseudonymize` replaces secrets with ephemeral RAM-only `__AA_VAULT_*__` tokens before hitting cloud models and **rehydrates returned code locally** (or forces `local_only` to Ollama/vLLM / `block` fail-closed). |
+| **4. Verified Git-Worktree Diff Council** | Parallel agents collide on files; prose councils don't verify code | Runs parallel agents (Claude, Codex, local Ollama) in isolated ephemeral `git worktree add --detach` sandboxes, captures real unified `git diff HEAD`, runs worker-allowlisted `verifyCommand` (`shell: false`), and ranks candidates by **passing tests** while keeping your repo spotless. |
+| **5. Zero-Trust Multi-Machine Physical Fabric (`< 3 MB` Rust + Node + Python)** | Cloud/IDE tools live in one host or vendor cloud | Bridges Mac (Xcode/Apple Silicon) + Linux RTX GPU (Ollama/vLLM/ComfyUI) + Raspberry Pi (`anyagent-worker-lite` **`3 MB` RSS**) + VPS with mutual Ed25519 auth, OS/OCI container sandboxes, Cedar policy-as-code, cross-harness 429 failover, local SQLite Memory Vault, and Zero-Knowledge Blind E2E Relay. |
 
 ---
 
@@ -336,7 +335,8 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `CEDAR_POLICY_FILE` | — | Optional Cedar Policy-as-Code file (forbid-overrides-permit; also manageable via `/api/cedar` and `/v1/cedar`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Optional OTLP/HTTP trace collector URL (`/v1/traces`); Prometheus metrics exposed at `/metrics` and cost/latency analytics at `/api/telemetry` (`AGENT_COST_USD_PER_1K`) |
 | `BLIND_RELAY_URL` / `BLIND_RELAY_RECIPIENT_PUBKEY` | — | Optional Zero-Knowledge Blind E2E Wakeup Relay (`X25519` + `HKDF-SHA256` + `AES-256-GCM`) for native Apple/Android companions |
-| `PRIVACY_SHIELD` | `redact` | Secret scanner before cloud agent dispatch: `redact` (mask secrets for cloud, intact for local), `local_only`, `block`, `warn`, or `off` |
+| `PRIVACY_SHIELD` | `redact` | Secret shield before cloud dispatch: `pseudonymize` (reversible RAM-only vault + local rehydration), `redact`, `local_only`, `block`, `warn`, or `off` |
+| `INJECTION_GUARD` | `quarantine` | MCP Tool-Poisoning auto-quarantine & cross-agent indirect prompt injection firewall (`quarantine` \| `block` \| `warn` \| `off`) |
 
 ### A2A (Agent2Agent), opt-in
 

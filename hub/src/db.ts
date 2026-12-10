@@ -380,6 +380,21 @@ db.exec(`
     last_output TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   );
+
+  -- Ed25519 Hash-Chained Verifiable Execution Receipts (2026 Moat #1)
+  CREATE TABLE IF NOT EXISTS execution_receipts (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    receipt_id TEXT UNIQUE NOT NULL,
+    task_id TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    receipt_hash TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    hub_fingerprint TEXT NOT NULL,
+    hub_public_key TEXT NOT NULL,
+    hub_signature TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_receipts_task ON execution_receipts(task_id);
 `);
 
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
@@ -1616,4 +1631,68 @@ export function recordScheduledJobRun(id: string, status: string, output: string
 
 export function deleteScheduledJob(id: string): boolean {
   return db.prepare(`DELETE FROM scheduled_jobs WHERE id = ?`).run(id).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Verifiable Execution Receipts (Ed25519 Hash-Chained Audit Ledger)
+// ---------------------------------------------------------------------------
+
+export interface ExecutionReceiptRow {
+  seq: number;
+  receipt_id: string;
+  task_id: string;
+  prev_hash: string;
+  receipt_hash: string;
+  payload_json: string;
+  hub_fingerprint: string;
+  hub_public_key: string;
+  hub_signature: string;
+  created_at: string;
+}
+
+export function getLatestExecutionReceipt(): ExecutionReceiptRow | undefined {
+  return db.prepare(
+    `SELECT * FROM execution_receipts ORDER BY seq DESC LIMIT 1`
+  ).get() as ExecutionReceiptRow | undefined;
+}
+
+export function insertExecutionReceipt(row: {
+  receipt_id: string;
+  task_id: string;
+  prev_hash: string;
+  receipt_hash: string;
+  payload_json: string;
+  hub_fingerprint: string;
+  hub_public_key: string;
+  hub_signature: string;
+}): ExecutionReceiptRow {
+  db.prepare(
+    `INSERT INTO execution_receipts
+      (receipt_id, task_id, prev_hash, receipt_hash, payload_json, hub_fingerprint, hub_public_key, hub_signature)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  ).run(
+    row.receipt_id, row.task_id, row.prev_hash, row.receipt_hash,
+    row.payload_json, row.hub_fingerprint, row.hub_public_key, row.hub_signature,
+  );
+  return db.prepare(
+    `SELECT * FROM execution_receipts WHERE receipt_id = ?`
+  ).get(row.receipt_id) as ExecutionReceiptRow;
+}
+
+export function listExecutionReceipts(limit = 100): ExecutionReceiptRow[] {
+  return db.prepare(
+    `SELECT * FROM execution_receipts ORDER BY seq DESC LIMIT ?`
+  ).all(limit) as ExecutionReceiptRow[];
+}
+
+export function listAllExecutionReceiptsAsc(): ExecutionReceiptRow[] {
+  return db.prepare(
+    `SELECT * FROM execution_receipts ORDER BY seq ASC`
+  ).all() as ExecutionReceiptRow[];
+}
+
+export function getExecutionReceiptsByTask(taskId: string): ExecutionReceiptRow[] {
+  return db.prepare(
+    `SELECT * FROM execution_receipts WHERE task_id = ? ORDER BY seq ASC`
+  ).all(taskId) as ExecutionReceiptRow[];
 }

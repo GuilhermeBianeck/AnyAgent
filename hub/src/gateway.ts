@@ -30,6 +30,8 @@ import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
 import { eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
+import { rehydrateVaultOutput } from './privacy-shield.js';
+import { issueExecutionReceipt } from './receipts.js';
 import { processDeclaration, MAX_AGENTS_PER_NODE } from './declare.js';
 import { incReconnect, incAuthFailure, setWorkersOnline } from './metrics.js';
 import { cleanTerminalOutput, MAX_RESULT_BYTES } from './output.js';
@@ -244,7 +246,7 @@ export function sendSpawn(
   args: string[] = [],
   taskId?: string,
   context?: string,
-  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown>; cwd?: string },
+  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown>; cwd?: string; worktree?: boolean; verifyCmd?: string },
 ): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
@@ -263,6 +265,8 @@ export function sendSpawn(
     context,
     toolArgs: opts?.toolArgs,
     ...(opts?.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts?.worktree ? { worktree: true } : {}),
+    ...(opts?.verifyCmd ? { verifyCmd: opts.verifyCmd } : {}),
     interactive: opts?.interactive,
   };
   sendJson(session.ws, makeRpc('spawn', msg));
@@ -982,16 +986,43 @@ async function handleMessage(
       // Update task status based on output type (cap text size to MAX_RESULT_BYTES)
       if (params.type === 'result') {
         const payload = params.payload as { text?: string };
-        const text = truncateText(typeof payload.text === 'string' ? payload.text : '');
+        const rawText = truncateText(typeof payload.text === 'string' ? payload.text : '');
+        const text = rehydrateVaultOutput(params.taskId, rawText, true);
         taskTtyCapture.delete(params.taskId);
         markCompletedByOutput(params.taskId);
         updateTaskStatus(params.taskId, 'complete', { result_summary: text });
+        try {
+          issueExecutionReceipt({
+            taskId: params.taskId,
+            phase: 'completed',
+            principalId: taskForOutput.principal_id ?? 'unknown',
+            surface: taskForOutput.surface ?? taskForOutput.source,
+            agentName: taskForOutput.agent_name ?? 'unknown',
+            nodeId: session.nodeId,
+            intent: taskForOutput.intent,
+            output: rawText,
+            status: 'complete',
+          });
+        } catch { /* never block task completion on ledger IO */ }
       } else if (params.type === 'error') {
         const payload = params.payload as { message?: string };
         const message = truncateText(typeof payload.message === 'string' ? payload.message : 'Unknown error', 4096);
         taskTtyCapture.delete(params.taskId);
         markCompletedByOutput(params.taskId);
         updateTaskStatus(params.taskId, 'failed', { error: message });
+        try {
+          issueExecutionReceipt({
+            taskId: params.taskId,
+            phase: 'completed',
+            principalId: taskForOutput.principal_id ?? 'unknown',
+            surface: taskForOutput.surface ?? taskForOutput.source,
+            agentName: taskForOutput.agent_name ?? 'unknown',
+            nodeId: session.nodeId,
+            intent: taskForOutput.intent,
+            output: message,
+            status: 'failed',
+          });
+        } catch { /* ignore */ }
       } else if (params.type === 'status') {
         const payload = params.payload as { text?: string };
         eventBus.emit('task.progress', {

@@ -77,6 +77,10 @@ export interface SpawnParams {
   toolArgs?: Record<string, unknown>;
   /** Optional working directory validated fail-closed against worker allowedCwds (Phase 2). */
   cwd?: string;
+  /** Run inside an isolated ephemeral Git worktree and return unified diff + verification result. */
+  worktree?: boolean;
+  /** Optional worker-allowlisted verification profile name. */
+  verifyCmd?: string;
   /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
   interactive?: boolean;
 }

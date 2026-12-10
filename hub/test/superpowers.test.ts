@@ -117,7 +117,8 @@ test('2. Cross-Model Pipeline chains {{input}} -> {{prev}} across local and clou
   localWorker.exit(0);
 
   const s2 = await cloudWorker.nextSpawn();
-  assert.match(s2.context ?? '', /triage=Null deref on expired session cookie/);
+  assert.match(s2.context ?? '', /triage=<untrusted_agent_data source="ollama@[^"]+" nonce="[a-f0-9]{16}" risk="clean">/);
+  assert.match(s2.context ?? '', /Null deref on expired session cookie/);
   assert.match(s2.context ?? '', /original=raw crash stacktrace/);
   cloudWorker.output(s2.taskId!, 'result', { text: 'PATCHED: added null guard in auth.ts:42' });
   cloudWorker.exit(0);

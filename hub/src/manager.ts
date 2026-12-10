@@ -41,6 +41,8 @@ import { evaluateApprovalPolicy } from './policy.js';
 import { evaluateActiveCedar } from './cedar.js';
 import { resolvePrincipalRole } from './enterprise-auth.js';
 import { applyPrivacyShield, type PrivacyShieldMode } from './privacy-shield.js';
+import { issueExecutionReceipt } from './receipts.js';
+import { scanForPromptInjection, getInjectionGuardMode } from './injection-guard.js';
 import { routeIntent, type RoutingDecision } from './router.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
@@ -142,6 +144,8 @@ export interface StartTaskOptions {
   toolArgs?: Record<string, unknown>;
   cwd?: string;
   privacyMode?: PrivacyShieldMode;
+  worktree?: boolean;
+  verifyCmd?: string;
 }
 
 export function startAgentForTask(
@@ -163,7 +167,7 @@ export function startAgentForTask(
   }
 
   // Privacy & Secret Shield: detect secrets before dispatching to cloud agents.
-  const shield = applyPrivacyShield(intent, agent, opts?.privacyMode);
+  const shield = applyPrivacyShield(intent, agent, opts?.privacyMode, taskId);
   if (!shield.allowed) {
     updateTaskStatus(taskId, 'failed', {
       error: shield.error ?? 'Blocked by Privacy Shield',
@@ -171,11 +175,22 @@ export function startAgentForTask(
       node_id: agent.node_id,
       routing_method: routingMethod,
     });
+    try {
+      issueExecutionReceipt({
+        taskId, phase: 'denied', principalId: opts?.principalId ?? 'unknown', surface: opts?.source ?? 'cli',
+        agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
+        intent: shield.sanitizedIntent, policyEngine: 'privacy-shield', policyAction: 'deny',
+        privacyMode: shield.mode, secretsProtectedCount: shield.findings.length, status: 'failed',
+      });
+    } catch { /* ignore */ }
     result.outcome = 'failed';
     result.error = shield.error ?? 'Blocked by Privacy Shield';
     return result;
   }
   const effectiveIntent = shield.sanitizedIntent;
+  const injScan = getInjectionGuardMode() !== 'off'
+    ? scanForPromptInjection(effectiveIntent)
+    : { risk: 'clean' as const, findings: [], sanitizedText: effectiveIntent };
 
   // Global declarative Approval Policy Engine + global approval mode (V3, V4, V5, P1.1).
   const currentTask = getTask(taskId);
@@ -215,6 +230,15 @@ export function startAgentForTask(
         node_id: agent.node_id,
         routing_method: routingMethod,
       });
+      try {
+        issueExecutionReceipt({
+          taskId, phase: 'denied', principalId, surface,
+          agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
+          intent: effectiveIntent, policyEngine: 'cedar', policyAction: 'forbid',
+          privacyMode: shield.mode, secretsProtectedCount: shield.findings.length,
+          injectionRisk: injScan.risk, status: 'failed',
+        });
+      } catch { /* ignore */ }
       result.outcome = 'failed';
       result.error = cedarDecision.reason;
       return result;
@@ -327,6 +351,8 @@ export function startAgentForTask(
     executionId: lease.executionId,
     toolArgs: opts?.toolArgs,
     cwd: opts?.cwd,
+    worktree: opts?.worktree,
+    verifyCmd: opts?.verifyCmd,
   });
   if (!ok) {
     scheduler.releaseByExecutionId(lease.executionId);
@@ -346,6 +372,15 @@ export function startAgentForTask(
     execution_id: lease.executionId,
     slot_index: lease.slotIndex,
   });
+  try {
+    issueExecutionReceipt({
+      taskId, phase: 'dispatched', principalId, surface,
+      agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
+      intent: effectiveIntent, policyEngine: 'hub', policyAction: 'allow',
+      privacyMode: shield.mode, secretsProtectedCount: shield.findings.length,
+      injectionRisk: injScan.risk, status: 'running',
+    });
+  } catch { /* ignore */ }
   result.outcome = 'started';
   return result;
 }

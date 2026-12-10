@@ -24,6 +24,7 @@ import {
 import { isNodeOnline } from './gateway.js';
 import { buildProjectMemoryPreamble } from './memory.js';
 import { isLocalPrivateAgent, scanSecrets, type PrivacyShieldMode } from './privacy-shield.js';
+import { getInjectionGuardMode, wrapUntrustedAgentData } from './injection-guard.js';
 import type { AgentRow, TaskSource } from './types.js';
 
 const RATE_LIMIT_RE = /\b(429|rate[ _-]?limit|too many requests|quota exceeded|overloaded|usage limit)\b/i;
@@ -64,6 +65,7 @@ async function dispatchOne(
   meta: OrchestratorMeta,
   timeoutMs: number,
   cwd?: string,
+  execExtra?: { worktree?: boolean; verifyCmd?: string },
 ): Promise<{
   agent: string;
   nodeAlias: string;
@@ -88,6 +90,8 @@ async function dispatchOne(
     allowContext: false,
     cwd,
     privacyMode: meta.privacyMode,
+    worktree: execExtra?.worktree,
+    verifyCmd: execExtra?.verifyCmd,
   });
 
   if (started.outcome === 'failed' || started.outcome === 'offline' || started.outcome === 'queue_full') {
@@ -168,6 +172,8 @@ export async function runCouncil(params: {
   judge?: string;
   timeoutMs?: number;
   cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string;
   meta: OrchestratorMeta;
 }): Promise<CouncilResult> {
   const id = `orch_${randomBytes(6).toString('hex')}`;
@@ -212,9 +218,12 @@ export async function runCouncil(params: {
     return empty;
   }
 
-  // Fan out to all selected models in parallel!
+  // Fan out to all selected models in parallel (optionally in isolated Git worktrees + verifyCmd!)
   const responses = await Promise.all(
-    targets.map(agent => dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd)),
+    targets.map(agent => dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
+      worktree: params.worktree,
+      verifyCmd: params.verifyCmd,
+    })),
   );
 
   let synthesis: CouncilMemberResult | undefined;
@@ -322,14 +331,37 @@ export async function runPipeline(params: {
   const stepResults: PipelineStepResult[] = [];
   const stepOutputs: string[] = [];
   let prev = params.input;
+  let prevAgentName = 'user';
   let finalStatus: PipelineResult['status'] = 'complete';
+  const guardMode = getInjectionGuardMode();
 
   for (let i = 0; i < params.steps.length; i++) {
     const spec = params.steps[i];
     const stepName = spec.name?.trim() || `Step ${i + 1} (${spec.agent})`;
+    let effectivePrev = prev;
+    if (i > 0 && guardMode !== 'off') {
+      const wrappedPrev = wrapUntrustedAgentData(prev, prevAgentName);
+      if (wrappedPrev.scan.risk === 'high' && (guardMode === 'block' || guardMode === 'quarantine')) {
+        const codes = wrappedPrev.scan.findings.map(f => f.code).join(', ');
+        stepResults.push({
+          step: i + 1,
+          name: stepName,
+          agent: spec.agent,
+          taskId: '',
+          status: 'blocked_injection',
+          durationMs: 0,
+          output: '',
+          error: `Indirect Prompt Injection Firewall halted handoff from ${prevAgentName} -> ${spec.agent} [${codes}]`,
+        });
+        finalStatus = 'failed';
+        break;
+      }
+      effectivePrev = wrappedPrev.wrapped;
+    }
+
     const rendered = spec.prompt?.trim()
-      ? renderTemplate(spec.prompt, { input: params.input, prev, stepOutputs })
-      : prev;
+      ? renderTemplate(spec.prompt, { input: params.input, prev: effectivePrev, stepOutputs })
+      : effectivePrev;
     const promptToSend = i === 0 ? memPrefix + rendered : rendered;
 
     const agent = spec.agent === 'route'
@@ -374,6 +406,7 @@ export async function runPipeline(params: {
 
     stepOutputs.push(res.output);
     prev = res.output;
+    prevAgentName = res.agent;
   }
 
   const durationMs = Date.now() - t0;

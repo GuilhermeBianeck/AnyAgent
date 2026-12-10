@@ -104,6 +104,8 @@ export interface SpawnParams {
   context?: string;
   toolArgs?: Record<string, unknown>;
   cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string;
   interactive?: boolean;
 }
 

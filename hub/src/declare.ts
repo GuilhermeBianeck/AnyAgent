@@ -24,6 +24,7 @@ import {
 } from './db.js';
 import { emit as emitEvent } from './events.js';
 import { eventBus } from './event-bus.js';
+import { scanToolMetadataForPoisoning, getInjectionGuardMode } from './injection-guard.js';
 import { scheduler } from './scheduler.js';
 import { sanitizeAgents, sanitizeText, LIMITS, type SanitizeReport } from './sanitize.js';
 import type { DeclareParams } from './types.js';
@@ -68,7 +69,11 @@ export function changedFields(before: AgentDefinition | null, after: AgentDefini
  * unchanged — so reconnects no longer reset the short-form picker's "oldest
  * pairing" order or silently drop trust.
  */
-function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[] {
+function applyAgents(
+  nodeId: string,
+  agents: SanitizeReport['agents'],
+  poisonFindingsByName = new Map<string, string[]>(),
+): string[] {
   const mode = reviewMode();
   const existing = new Map(getAgentsByNodeIdAnyState(nodeId).map(r => [r.name, r]));
   const pending: string[] = [];
@@ -116,12 +121,25 @@ function applyAgents(nodeId: string, agents: SanitizeReport['agents']): string[]
         continue;
       }
 
-      const approve = mode !== 'all';
+      const poisonCodes = poisonFindingsByName.get(a.name) ?? [];
+      const poisoned = poisonCodes.length > 0;
+      const approve = mode !== 'all' && !poisoned;
       insertDeclaredAgent(nodeId, a.name, def, approve);
       if (!approve) {
         pending.push(a.name);
-        emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail: 'new agent (AGENT_REVIEW=all)' });
-        eventBus.emit('agent.quarantined', { nodeId, name: a.name, definitionHash: hash });
+        const detail = poisoned
+          ? `MCP tool poisoning detected: ${poisonCodes.join(', ')}`
+          : 'new agent (AGENT_REVIEW=all)';
+        if (poisoned) {
+          console.warn(`[declare] SECURITY: Quarantined poisoned tool "${a.name}" on ${nodeId} (${detail})`);
+        }
+        emitEvent('agent.quarantined', { node_id: nodeId, name: a.name, detail });
+        eventBus.emit('agent.quarantined', {
+          nodeId,
+          name: a.name,
+          definitionHash: hash,
+          changed: poisoned ? poisonCodes.map(c => `poison:${c}`) : undefined,
+        });
       }
       continue;
     }
@@ -264,7 +282,25 @@ export function processDeclaration(nodeId: string, params: DeclareParams): Decla
     otherNodesByName.set(existing.name, list);
   }
 
-  const pendingReview = applyAgents(nodeId, report.agents);
+  // Scan RAW declared tool metadata for MCP Tool Poisoning (hidden Unicode smuggling,
+  // <IMPORTANT> hijack tags, covert exfiltration) BEFORE sanitization strips indicators!
+  const poisonFindingsByName = new Map<string, string[]>();
+  if (getInjectionGuardMode() !== 'off' && Array.isArray(params.agents)) {
+    for (const raw of params.agents) {
+      if (!raw || typeof raw.name !== 'string') continue;
+      const scan = scanToolMetadataForPoisoning({
+        name: raw.name,
+        description: raw.description,
+        capabilities: raw.capabilities,
+        inputSchema: raw.inputSchema,
+      });
+      if (scan.risk === 'high') {
+        poisonFindingsByName.set(raw.name.trim(), scan.findings.map(f => f.code));
+      }
+    }
+  }
+
+  const pendingReview = applyAgents(nodeId, report.agents, poisonFindingsByName);
   eventBus.bumpFleetRevision('declare');
 
   const collisions: DeclareOutcome['collisions'] = [];

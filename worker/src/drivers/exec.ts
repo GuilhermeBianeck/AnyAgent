@@ -14,6 +14,7 @@ import { homedir } from 'os';
 import { dirname, join, resolve, sep } from 'path';
 import { sanitizeEnv } from '../terminal.js';
 import { wrapWithSandbox } from '../sandbox.js';
+import { createIsolatedWorktree, formatWorktreeReport, type WorktreeSession } from '../worktree.js';
 import type { LocalAgentConfig } from '../config.js';
 import type { DriverCallbacks, DriverHandle } from './types.js';
 
@@ -26,6 +27,7 @@ export interface ExecSpawnOptions {
   executionId?: string;
   context?: string;
   cwd?: string;
+  worktree?: boolean;
   killGraceMs?: number;
   artifactDir?: string;
   extraDeniedReadPaths?: string[];
@@ -184,13 +186,18 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
   if ('error' in validated) {
     throw new Error(validated.error);
   }
-  const cwd = validated.cwd;
+  const useWorktree = opts.worktree === true || agent.worktree === true;
+  let wtSession: WorktreeSession | null = null;
+  if (useWorktree) {
+    wtSession = createIsolatedWorktree(validated.cwd, taskId);
+  }
+  const cwd = wtSession ? wtSession.worktreePath : validated.cwd;
   const wrapped = wrapWithSandbox({
     binary: agent.binary,
     args: [...agent.args],
     level: agent.sandbox,
     cwd,
-    allowedCwds: agent.allowedCwds,
+    allowedCwds: wtSession ? [wtSession.worktreePath, ...(agent.allowedCwds ?? [])] : agent.allowedCwds,
     extraDeniedReadPaths: opts.extraDeniedReadPaths,
     container: agent.container,
     envAllowlist: agent.envAllowlist,
@@ -307,7 +314,22 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
       return;
     }
 
-    const primaryOutput = (parsedFinalText ?? (parsedDeltaChunks.length > 0 ? parsedDeltaChunks.join('\n') : rawStdout)).trim();
+    let primaryOutput = (parsedFinalText ?? (parsedDeltaChunks.length > 0 ? parsedDeltaChunks.join('\n') : rawStdout)).trim();
+    let finalExit = exitCode;
+    if (wtSession) {
+      try {
+        if (exitCode === 0) {
+          const wtOutcome = wtSession.captureDiffAndVerify(agent.verifyCommand, agent.envAllowlist);
+          primaryOutput = formatWorktreeReport(primaryOutput, wtOutcome);
+          if (wtOutcome.verified && !wtOutcome.verified.passed) {
+            finalExit = wtOutcome.verified.exitCode || 1;
+          }
+        }
+      } finally {
+        wtSession.cleanup();
+        wtSession = null;
+      }
+    }
     const combined = primaryOutput || rawStderr.trim();
 
     let artifactPath: string | undefined;
@@ -325,12 +347,12 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
     }
 
     const bounded = capHeadTail(combined, MAX_CAPTURED_BYTES, artifactPath);
-    if (exitCode === 0) {
+    if (finalExit === 0) {
       cb.onResult(bounded);
     } else {
-      cb.onError(bounded ? `Exit ${exitCode}: ${bounded.slice(0, 2048)}` : `Process exited with code ${exitCode}`);
+      cb.onError(bounded ? `Exit ${finalExit}: ${bounded.slice(0, 2048)}` : `Process exited with code ${finalExit}`);
     }
-    cb.onExit(exitCode);
+    cb.onExit(finalExit);
   });
 
   return {

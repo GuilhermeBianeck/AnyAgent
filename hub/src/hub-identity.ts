@@ -196,3 +196,31 @@ export function signJwsCompact(payload: string | Buffer): string {
   }).toString('base64url');
   return `${protectedB64}.${payloadB64}.${sig}`;
 }
+
+/** Sign an arbitrary UTF-8 canonical string using the Hub's persistent Ed25519 key (hex output). */
+export function signHubPayloadHex(canonicalUtf8: string): string {
+  const k = loadOrCreateHubKey();
+  return cryptoSign(null, Buffer.from(canonicalUtf8, 'utf-8'), {
+    key: Buffer.from(k.privateKeyHex, 'hex'),
+    format: 'der',
+    type: 'pkcs8',
+  }).toString('hex');
+}
+
+/** Verify an Ed25519 hex signature over a UTF-8 canonical string against an SPKI DER public key hex. */
+export function verifyHubPayloadHex(
+  canonicalUtf8: string,
+  signatureHex: string,
+  publicKeyHex = getHubIdentity().publicKeyHex,
+): boolean {
+  try {
+    return cryptoVerify(
+      null,
+      Buffer.from(canonicalUtf8, 'utf-8'),
+      { key: Buffer.from(publicKeyHex, 'hex'), format: 'der', type: 'spki' },
+      Buffer.from(signatureHex, 'hex'),
+    );
+  } catch {
+    return false;
+  }
+}
