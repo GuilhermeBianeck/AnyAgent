@@ -29,6 +29,7 @@ import {
 import { isNodeOnline } from './gateway.js';
 import { listPendingReviews, approvePendingAgent, rejectPendingAgent } from './declare.js';
 import { createToken, listTokens, revokeToken, TokenError } from './tokens.js';
+import { createMagicLink } from './console-auth.js';
 import type { PolicyAction, TaskSource } from './types.js';
 
 const MAX_BODY_BYTES = 1_048_576;
@@ -38,6 +39,7 @@ export interface AdminSocketOptions {
   wsPort?: number;
   wsSecret?: string;
   useTls?: boolean;
+  consoleUrl?: string;
 }
 
 export interface AdminSocketHandle {
@@ -430,6 +432,21 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'GET' && pathname === '/v1/audit') {
         const limit = Math.max(1, Math.min(500, parseInt(urlObj.searchParams.get('limit') ?? '50', 10) || 50));
         sendJson(res, 200, { records: recentAudit(limit) });
+        return;
+      }
+
+      // --- Operator Console Single-Use Magic Link (Phase 4 — P4.1) ---
+      if (method === 'POST' && pathname === '/v1/console/magic-link') {
+        const body = await readJsonBody(req);
+        const uiPort = parseInt(process.env.UI_PORT ?? '3030', 10) || 3030;
+        const uiHost = process.env.UI_HOST?.trim() || '127.0.0.1';
+        const defaultBase = `${useTls ? 'https' : 'http'}://${uiHost === '0.0.0.0' ? '127.0.0.1' : uiHost}:${uiPort}`;
+        const base = typeof body.baseUrl === 'string' && body.baseUrl.trim()
+          ? body.baseUrl.trim()
+          : (opts.consoleUrl || process.env.UI_PUBLIC_URL?.trim() || defaultBase);
+        const label = typeof body.label === 'string' && body.label.trim() ? body.label.trim().slice(0, 64) : 'operator';
+        const link = createMagicLink(base, label);
+        sendJson(res, 200, link);
         return;
       }
 

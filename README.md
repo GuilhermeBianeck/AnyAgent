@@ -26,9 +26,9 @@ Run agents on your machines — Claude Code, local LLMs, shell scripts, anything
 
 ```
  Claude Code ─── MCP ───→  AnyAgent Hub  ←── WebSocket ──── Workers
- Cursor                        │ ↕ │                      (any machine)
- Any MCP client           CLI   Telegram
-                       (manage from anywhere)
+ Cursor                       │  ↕  │                     (any machine)
+ Any MCP client        Console  ctl  Chat/ntfy
+                       (:3030) (sock) (optional)
 ```
 
 ### Why AnyAgent?
@@ -75,10 +75,11 @@ When it's done, reopen Claude Code. Ctrl+C stops both processes.
 Available subcommands:
 
 ```bash
-anyagent hub             # run a hub (ws :8080, MCP :3000, headless admin.sock)
+anyagent hub             # run a hub (ws :8080, MCP :3000, Operator Console :3030, headless admin.sock)
 anyagent worker          # run a worker (reads anyagent.yaml or ./.env)
 anyagent worker join URI --recipe ollama,codex  # pair + apply SHA-256 verified recipes
 anyagent ctl status      # headless control over admin.sock (workers, agents, run, logs -f, pair, policy, pause/panic)
+anyagent ctl console-link # mint a single-use Operator Console magic login link (works on localhost, LAN & Firefox)
 anyagent service install hub  # install SEA-aware launchd (macOS) or systemd --user (Linux) service
 anyagent recipes list    # list, show, verify, or apply curated worker recipes
 anyagent pair            # print a fresh pair code
@@ -213,7 +214,23 @@ The hub speaks **MCP 2026-07-28** (stateless core, `server/discover`, `resultTyp
 
 ## Management
 
-AnyAgent has two management interfaces with full feature parity. Use either or both.
+AnyAgent ships three complementary control surfaces sharing one EventBus & Admin control plane — use any combination:
+
+### Operator Console (Web App + Installable PWA on `:3030`)
+
+Enabled by default on loopback (`http://127.0.0.1:3030`, disabled with `UI_ENABLED=0`). Zero external CDNs, **~15 KB gzipped**, embedded directly inside the Hub and single-file binary:
+
+- **Pragmatic Tiered Auth (zero LAN/Firefox lockout):**
+  1. Run `anyagent ctl console-link` (or pass `--url http://<LAN_IP>:3030`) to mint a single-use 5-minute magic login link → `HttpOnly; SameSite=Strict` sliding session cookie (default 14 days, persisted in SQLite).
+  2. Sign in with `MCP_TOKEN` directly from the Console login card.
+  3. Zero-click Tailscale Serve auth (`Tailscale-User-Login`) when `UI_TRUST_TAILSCALE_PROXY=1` on loopback (with optional `UI_TAILSCALE_ALLOWED_USERS`).
+  4. Optional HTTPS/localhost WebAuthn Passkeys + mutation-only step-up (`UI_REQUIRE_STEPUP=1`).
+- **Full Cockpit Capabilities:**
+  - **Fleet Topology & 1-Click Join QR:** Live concurrency slot bars, driver/sandbox badges, offline SVG QR for `anyagent://join/<token>`, worker revoke.
+  - **Task Launcher & Live Inspector:** Dispatch `route` or `agent@node` with optional `session_id`/`cwd`, real-time SSE stdout/stderr streaming (`<100ms`), interactive PTY nudge & `Ctrl+C` input bar, syntax-highlighted unified git diff output, Cancel & Retry.
+  - **WYSIWYS Governance Inbox:** Pending task approvals (`Approve` / `Trust` / `Deny`), quarantined agent side-by-side Approved vs. Proposed diff with `definition_hash` TOCTOU guard, and Declarative Policy Rules CRUD.
+  - **Tokens & Client Config Wizard:** Mint/revoke `node_id`-bound scoped tokens + 1-click config snippets for Claude Code, Cursor, Codex, Goose, and A2A/OAuth 2.1 (`smart`/`compact`/`explicit` modes).
+  - **Searchable Audit Explorer, Emergency Controls & Wakeups:** Global Pause/Resume, PANIC STOP ALL, standard Web Push (VAPID P-256), plus self-hosted `ntfy` and `Gotify` wakeup alerts. Keyboard shortcuts: `1`–`6` switch tabs, `/` focuses Task Launcher, `Esc` closes modals.
 
 ### CLI (always available)
 
@@ -297,6 +314,14 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `TLS_CERT_FILE` / `TLS_KEY_FILE` | — | Optional PEM cert + key enabling native `wss://` (gateway) and `https://` (MCP/A2A) |
 | `DISCORD_WEBHOOK_URL` | — | Optional Discord webhook for EventBus approval/quarantine/presence embeds |
 | `SLACK_WEBHOOK_URL` | — | Optional Slack webhook for EventBus Block Kit alerts |
+| `NTFY_URL` / `NTFY_TOKEN` | — | Optional self-hosted `ntfy` topic URL (+ Bearer token) for approval/quarantine/disconnect wakeups |
+| `GOTIFY_URL` / `GOTIFY_TOKEN` | — | Optional self-hosted `Gotify` server URL + app token for wakeup alerts |
+| `UI_ENABLED` | `1` | Embedded Operator Console Web App + PWA (`0` to disable) |
+| `UI_HOST` / `UI_PORT` | `127.0.0.1` / `3030` | Bind address and port for Operator Console (loopback-default; set `0.0.0.0` for LAN/Tailscale/Docker) |
+| `UI_PUBLIC_URL` | `http://127.0.0.1:<UI_PORT>` | Base URL used by `anyagent ctl console-link` when minting magic links |
+| `UI_SESSION_DAYS` | `14` | Sliding `HttpOnly; SameSite=Strict` console session TTL in days (`1`–`30`) |
+| `UI_TRUST_TAILSCALE_PROXY` | `0` | Set `=1` to trust `Tailscale-User-Login` from strict loopback peers (`UI_TAILSCALE_ALLOWED_USERS` allowlist optional) |
+| `UI_REQUIRE_STEPUP` | `0` | Set `=1` to require fresh passkey or `MCP_TOKEN` step-up on privilege-widening mutations |
 
 ### A2A (Agent2Agent), opt-in
 

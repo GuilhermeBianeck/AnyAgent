@@ -304,6 +304,35 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_oauth_tokens_client ON oauth_tokens(client_id);
 `);
 
+// Phase 4: Operator Console sessions, WebAuthn passkeys & Web Push subscriptions
+db.exec(`
+  CREATE TABLE IF NOT EXISTS console_sessions (
+    session_sha256 TEXT PRIMARY KEY,
+    principal TEXT NOT NULL,
+    auth_method TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    stepped_up_until TEXT,
+    revoked INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    last_seen_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS console_passkeys (
+    credential_id TEXT PRIMARY KEY,
+    public_key_spki TEXT NOT NULL,
+    counter INTEGER NOT NULL DEFAULT 0,
+    label TEXT NOT NULL DEFAULT 'Passkey',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+
+  CREATE TABLE IF NOT EXISTS console_push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`);
+
 // Scoped MCP tokens (AR-5). Only the SHA-256 of a token is stored.
 db.exec(`
   CREATE TABLE IF NOT EXISTS mcp_tokens (
@@ -1260,4 +1289,109 @@ export function getOAuthTokenByHash(tokenSha256: string, tokenType: 'access' | '
 
 export function revokeOAuthToken(tokenSha256: string): boolean {
   return db.prepare(`UPDATE oauth_tokens SET revoked = 1 WHERE token_sha256 = ? AND revoked = 0`).run(tokenSha256).changes > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4: Operator Console Sessions, Passkeys & Web Push Subscriptions
+// ---------------------------------------------------------------------------
+
+export interface ConsoleSessionRow {
+  session_sha256: string;
+  principal: string;
+  auth_method: string;
+  expires_at: string;
+  stepped_up_until: string | null;
+  revoked: number;
+  created_at: string;
+  last_seen_at: string;
+}
+
+export interface ConsolePasskeyRow {
+  credential_id: string;
+  public_key_spki: string;
+  counter: number;
+  label: string;
+  created_at: string;
+}
+
+export interface ConsolePushSubscriptionRow {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: string;
+}
+
+export function insertConsoleSession(row: {
+  session_sha256: string;
+  principal: string;
+  auth_method: string;
+  expires_at: string;
+  stepped_up_until?: string | null;
+}): void {
+  db.prepare(
+    `INSERT INTO console_sessions (session_sha256, principal, auth_method, expires_at, stepped_up_until)
+     VALUES (?, ?, ?, ?, ?)`
+  ).run(row.session_sha256, row.principal, row.auth_method, row.expires_at, row.stepped_up_until ?? null);
+}
+
+export function getConsoleSessionByHash(sessionSha256: string): ConsoleSessionRow | undefined {
+  return db.prepare(
+    `SELECT * FROM console_sessions WHERE session_sha256 = ? AND revoked = 0`
+  ).get(sessionSha256) as ConsoleSessionRow | undefined;
+}
+
+export function slideConsoleSession(sessionSha256: string, newExpiresAt: string): void {
+  db.prepare(
+    `UPDATE console_sessions SET expires_at = ?, last_seen_at = datetime('now') WHERE session_sha256 = ? AND revoked = 0`
+  ).run(newExpiresAt, sessionSha256);
+}
+
+export function markConsoleSessionSteppedUp(sessionSha256: string, untilIso: string): void {
+  db.prepare(
+    `UPDATE console_sessions SET stepped_up_until = ?, last_seen_at = datetime('now') WHERE session_sha256 = ? AND revoked = 0`
+  ).run(untilIso, sessionSha256);
+}
+
+export function revokeConsoleSession(sessionSha256: string): boolean {
+  return db.prepare(
+    `UPDATE console_sessions SET revoked = 1 WHERE session_sha256 = ? AND revoked = 0`
+  ).run(sessionSha256).changes > 0;
+}
+
+export function insertConsolePasskey(row: Omit<ConsolePasskeyRow, 'created_at'>): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO console_passkeys (credential_id, public_key_spki, counter, label)
+     VALUES (?, ?, ?, ?)`
+  ).run(row.credential_id, row.public_key_spki, row.counter, row.label);
+}
+
+export function listConsolePasskeys(): ConsolePasskeyRow[] {
+  return db.prepare(`SELECT * FROM console_passkeys ORDER BY created_at DESC`).all() as ConsolePasskeyRow[];
+}
+
+export function getConsolePasskey(credentialId: string): ConsolePasskeyRow | undefined {
+  return db.prepare(`SELECT * FROM console_passkeys WHERE credential_id = ?`).get(credentialId) as ConsolePasskeyRow | undefined;
+}
+
+export function updateConsolePasskeyCounter(credentialId: string, counter: number): void {
+  db.prepare(`UPDATE console_passkeys SET counter = ? WHERE credential_id = ?`).run(counter, credentialId);
+}
+
+export function deleteConsolePasskey(credentialId: string): boolean {
+  return db.prepare(`DELETE FROM console_passkeys WHERE credential_id = ?`).run(credentialId).changes > 0;
+}
+
+export function upsertConsolePushSubscription(row: Omit<ConsolePushSubscriptionRow, 'created_at'>): void {
+  db.prepare(
+    `INSERT OR REPLACE INTO console_push_subscriptions (endpoint, p256dh, auth)
+     VALUES (?, ?, ?)`
+  ).run(row.endpoint, row.p256dh, row.auth);
+}
+
+export function listConsolePushSubscriptions(): ConsolePushSubscriptionRow[] {
+  return db.prepare(`SELECT * FROM console_push_subscriptions ORDER BY created_at DESC`).all() as ConsolePushSubscriptionRow[];
+}
+
+export function deleteConsolePushSubscription(endpoint: string): boolean {
+  return db.prepare(`DELETE FROM console_push_subscriptions WHERE endpoint = ?`).run(endpoint).changes > 0;
 }

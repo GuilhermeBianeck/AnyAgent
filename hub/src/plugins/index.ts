@@ -5,11 +5,13 @@
 
 import { createDiscordPlugin } from './discord.js';
 import { createSlackPlugin } from './slack.js';
+import { createWakeupPlugin } from './ntfy.js';
 import type { ChatPlugin } from './types.js';
 
 export type { ChatPlugin } from './types.js';
 export { createDiscordPlugin } from './discord.js';
 export { createSlackPlugin } from './slack.js';
+export { createWakeupPlugin } from './ntfy.js';
 
 export async function startChatPlugins(): Promise<{ plugins: ChatPlugin[]; stopAll: () => Promise<void> }> {
   const plugins: ChatPlugin[] = [];
@@ -23,6 +25,18 @@ export async function startChatPlugins(): Promise<{ plugins: ChatPlugin[]; stopA
   const slackUrl = process.env.SLACK_WEBHOOK_URL?.trim();
   if (slackUrl) {
     plugins.push(createSlackPlugin({ webhookUrl: slackUrl, notifyMcp }));
+  }
+
+  const ntfyUrl = process.env.NTFY_URL?.trim();
+  const gotifyUrl = process.env.GOTIFY_URL?.trim();
+  const gotifyToken = process.env.GOTIFY_TOKEN?.trim();
+  if (ntfyUrl || (gotifyUrl && gotifyToken)) {
+    plugins.push(createWakeupPlugin({
+      ntfyUrl,
+      ntfyToken: process.env.NTFY_TOKEN?.trim(),
+      gotifyUrl,
+      gotifyToken,
+    }));
   }
 
   for (const p of plugins) {

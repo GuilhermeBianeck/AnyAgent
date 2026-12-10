@@ -137,6 +137,7 @@ SUBCOMMANDS
   revoke <node_id>                   Revoke and disconnect a worker
   audit [--limit N]                  Show recent MCP/A2A audit records
   logs [-f]                          Stream live EventBus events (SSE)
+  console-link [--url http://...]    Mint a one-time Operator Console magic login link
   pause | resume | panic             Pause/resume dispatch or panic-kill all tasks
 `);
 }
@@ -344,6 +345,20 @@ export async function runCtl(argv: string[]): Promise<number> {
 
     case 'logs': {
       return await streamEvents(opts.socketPath, opts.json);
+    }
+
+    case 'console-link': {
+      const baseUrl = getFlag(args, '--url');
+      const r = await adminRequest<{ url?: string; expiresAt?: string; error?: string }>(
+        opts.socketPath,
+        'POST',
+        '/v1/console/magic-link',
+        baseUrl ? { baseUrl } : {},
+      );
+      if (opts.json || r.status >= 400) return out(r.data, r.status);
+      console.log(`Console login link (single-use, expires ${r.data.expiresAt ?? ''}):`);
+      console.log(`  ${r.data.url ?? ''}`);
+      return 0;
     }
 
     case 'pause':

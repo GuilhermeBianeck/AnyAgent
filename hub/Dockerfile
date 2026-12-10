@@ -22,9 +22,10 @@ VOLUME /app/data
 
 ENV ANYAGENT_HEADLESS=1
 ENV MCP_HOST=0.0.0.0
+ENV UI_HOST=0.0.0.0
 
 USER app
-EXPOSE 8080 3000
+EXPOSE 8080 3000 3030
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD node -e "fetch('http://127.0.0.1:' + (process.env.MCP_PORT || 3000) + '/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"

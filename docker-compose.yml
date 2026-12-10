@@ -6,10 +6,12 @@ services:
     environment:
       # Bind all interfaces inside the container namespace; host exposure stays loopback-only below (V16).
       MCP_HOST: "0.0.0.0"
+      UI_HOST: "0.0.0.0"
       ANYAGENT_HEADLESS: "1"
     ports:
       - "127.0.0.1:8080:8080"
       - "127.0.0.1:3000:3000"
+      - "127.0.0.1:3030:3030"
     volumes:
       - hub-data:/app/data
       - hub-logs:/app/logs

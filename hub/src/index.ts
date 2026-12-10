@@ -10,6 +10,7 @@ import { createMcpServer, onMcpTask, onApprovalPending } from './mcp.js';
 import { hasScopedTokens, flushTokenTouches } from './tokens.js';
 import { startCli } from './cli.js';
 import { startAdminSocket, type AdminSocketHandle } from './admin-socket.js';
+import { startConsoleServer, type ConsoleServerHandle } from './console.js';
 import { startChatPlugins } from './plugins/index.js';
 import { failStaleTasks, clearAllSessions, cleanOldTasks, expireStaleApprovals } from './db.js';
 import { escapeHtml } from './format.js';
@@ -23,6 +24,9 @@ const WS_PORT = parseInt(process.env.WS_PORT ?? '8080', 10);
 const WS_SECRET = process.env.WS_SECRET;
 const MCP_PORT = parseInt(process.env.MCP_PORT ?? '3000', 10);
 const MCP_TOKEN = process.env.MCP_TOKEN;
+const UI_ENABLED = process.env.UI_ENABLED !== '0';
+const UI_PORT = parseInt(process.env.UI_PORT ?? '3030', 10);
+const UI_HOST = process.env.UI_HOST?.trim() || '127.0.0.1';
 
 if (BOT_TOKEN && !ALLOWED_USER_ID) throw new Error('ALLOWED_USER_ID env var required when BOT_TOKEN is set');
 const allowedUserId = parseInt(ALLOWED_USER_ID ?? '0', 10);
@@ -39,10 +43,14 @@ const buildInfo = getBuildInfo();
 console.log(`[hub] AnyAgent v${buildInfo.version} on ${buildInfo.node}`);
 emitEvent('hub.started', { detail: `v${buildInfo.version}` });
 
+// Operator Console (Phase 4 — loopback-default :3030, installable PWA cockpit)
+let consoleHandle: ConsoleServerHandle | null = null;
+const useTls = Boolean(process.env.TLS_CERT_FILE && process.env.TLS_KEY_FILE);
+const consoleBaseUrl = `${useTls ? 'https' : 'http'}://${UI_HOST === '0.0.0.0' ? '127.0.0.1' : UI_HOST}:${UI_PORT}`;
+
 // Headless Unix Admin Socket (`$ANYAGENT_HUB_DIR/run/admin.sock`, mode 0600) — V1/V2/V14
 let adminHandle: AdminSocketHandle | null = null;
-const useTls = Boolean(process.env.TLS_CERT_FILE && process.env.TLS_KEY_FILE);
-startAdminSocket({ wsPort: WS_PORT, wsSecret: WS_SECRET, useTls })
+startAdminSocket({ wsPort: WS_PORT, wsSecret: WS_SECRET, useTls, consoleUrl: process.env.UI_PUBLIC_URL?.trim() || consoleBaseUrl })
   .then((handle) => {
     adminHandle = handle;
     console.log(`[hub] Admin socket listening on ${handle.socketPath}`);
@@ -50,6 +58,23 @@ startAdminSocket({ wsPort: WS_PORT, wsSecret: WS_SECRET, useTls })
   .catch((err) => {
     console.error('[hub] Failed to start admin socket:', err instanceof Error ? err.message : String(err));
   });
+
+if (UI_ENABLED) {
+  startConsoleServer({
+    port: UI_PORT,
+    host: UI_HOST,
+    adminToken: MCP_TOKEN,
+    wsPort: WS_PORT,
+    wsSecret: WS_SECRET,
+    mcpPort: MCP_PORT,
+  })
+    .then((handle) => {
+      consoleHandle = handle;
+    })
+    .catch((err) => {
+      console.error('[hub] Failed to start Operator Console:', err instanceof Error ? err.message : String(err));
+    });
+}
 
 // Modular Chat Plugins (Discord, Slack) subscribed to EventBus (P1.3)
 const chatPluginsPromise = startChatPlugins();
@@ -65,6 +90,7 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
     emitEvent('hub.stopped', { detail: sig });
     void Promise.allSettled([
       chatPluginsPromise.then(p => p.stopAll()),
+      consoleHandle?.close(),
       adminHandle?.close(),
     ]).finally(() => {
       process.exit(0);
