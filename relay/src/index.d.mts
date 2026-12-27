@@ -14,4 +14,6 @@ export function startBlindRelayServer(opts?: {
   host?: string;
   ttlMs?: number;
   publishToken?: string;
+  maxChannels?: number;
+  maxSubscribers?: number;
 }): Promise<BlindRelayHandle>;

@@ -40,6 +40,9 @@ import {
 import { handleOAuthRequest, oauthEnabled, OAUTH_PROTECTED_RESOURCE_PATH } from './oauth.js';
 import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
 import { listMemories, removeMemory, saveMemory, searchMemories } from './memory.js';
+import {
+  API_SECURITY_HEADERS, extractClientIp, mcpAuthFailLimiter, withTlsHeaders,
+} from './http-security.js';
 import type { PrivacyShieldMode } from './privacy-shield.js';
 
 export type McpToolMode = 'smart' | 'compact' | 'explicit';
@@ -1586,8 +1589,17 @@ export function mcpServerRunning(): boolean {
 
 const LOOPBACK_HOST_RE = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i;
 
-function isOriginAllowed(origin: string | undefined): boolean {
+function isOriginAllowed(origin: string | undefined, hostHeader?: string): boolean {
   if (!origin) return true;
+  if (hostHeader) {
+    try {
+      if (new URL(origin).host.toLowerCase() === hostHeader.trim().toLowerCase()) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
   const allowed = (process.env.MCP_ALLOWED_ORIGINS ?? '')
     .split(',')
     .map(s => s.trim())
@@ -1639,8 +1651,13 @@ export function createMcpServer(
   const nodeHandler = toNodeHandler(mcpHandler, { maxRequestBodySize: MAX_BODY_SIZE });
 
   const requestHandler = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
-    if (!isOriginAllowed(req.headers.origin)) {
-      res.writeHead(403, { 'Content-Type': 'application/json' });
+    const secHeaders = withTlsHeaders(API_SECURITY_HEADERS, useTls);
+    for (const [hk, hv] of Object.entries(secHeaders)) {
+      res.setHeader(hk, hv);
+    }
+
+    if (!isOriginAllowed(req.headers.origin, req.headers.host)) {
+      res.writeHead(403, { ...secHeaders, 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Origin not allowed' }));
       return;
     }
@@ -1770,9 +1787,25 @@ export function createMcpServer(
     }
 
     // ---- Authenticated MCP & A2A endpoints (Bearer: admin, scoped, or OAuth 2.1) ----
+    const clientIp = extractClientIp(req);
+    const authRl = mcpAuthFailLimiter.isBlocked(clientIp);
+    if (authRl.blocked) {
+      res.writeHead(429, {
+        ...secHeaders,
+        'Content-Type': 'application/json',
+        'Retry-After': String(authRl.retryAfterSec),
+      });
+      res.end(JSON.stringify({ error: 'Too many failed authentication attempts', retryAfterSec: authRl.retryAfterSec }));
+      return;
+    }
+
     const scope = resolveBearer(req.headers.authorization, adminToken);
     if (!scope) {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      // Only penalize invalid non-empty Authorization headers (unauthenticated discovery probes without Authorization don't lock out the IP)
+      if (req.headers.authorization) {
+        mcpAuthFailLimiter.record(clientIp);
+      }
+      const headers: Record<string, string> = { ...secHeaders, 'Content-Type': 'application/json' };
       if (oauthEnabled()) {
         headers['WWW-Authenticate'] = `Bearer resource_metadata="${baseUrl}${OAUTH_PROTECTED_RESOURCE_PATH}"`;
       }

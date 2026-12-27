@@ -324,21 +324,78 @@ export function consumeWebAuthnChallenge(challengeId: string, expectedPurpose: P
   return entry.challenge;
 }
 
+const LOOPBACK_HOSTNAME_SET = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
+
+function extractHostParts(rawHost: string): { hostname: string; port: string } | null {
+  const trimmed = rawHost.trim().toLowerCase();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(`http://${trimmed}`);
+    return { hostname: u.hostname.toLowerCase(), port: u.port };
+  } catch {
+    return null;
+  }
+}
+
+function isOriginAllowedForHost(clientOrigin: string | undefined, expectedHost?: string): boolean {
+  if (!clientOrigin) return !expectedHost;
+  let parsed: URL;
+  try {
+    parsed = new URL(clientOrigin);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (!expectedHost) return true;
+  const exp = extractHostParts(expectedHost);
+  if (!exp) return false;
+  const actualHost = parsed.hostname.toLowerCase();
+  if (actualHost === exp.hostname && parsed.port === exp.port) return true;
+  if (
+    LOOPBACK_HOSTNAME_SET.has(actualHost) &&
+    LOOPBACK_HOSTNAME_SET.has(exp.hostname) &&
+    parsed.port === exp.port
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isRpIdHashValidForHost(rpIdHash: Buffer, expectedHost?: string): boolean {
+  if (!expectedHost) return true;
+  const exp = extractHostParts(expectedHost);
+  if (!exp) return false;
+  const candidates = LOOPBACK_HOSTNAME_SET.has(exp.hostname)
+    ? ['localhost', '127.0.0.1', '::1', exp.hostname]
+    : [exp.hostname];
+  for (const candidate of candidates) {
+    const expectedHash = createHash('sha256').update(candidate).digest();
+    if (rpIdHash.length === expectedHash.length && timingSafeEqual(rpIdHash, expectedHash)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function registerPasskeyCredential(params: {
   challengeId: string;
   credentialId: string;
   publicKeySpkiBase64: string;
   clientDataJSONBase64: string;
   label?: string;
+  expectedHost?: string;
 }): { ok: boolean; error?: string } {
   const expectedChallenge = consumeWebAuthnChallenge(params.challengeId, 'register');
   if (!expectedChallenge) return { ok: false, error: 'Invalid or expired registration challenge' };
   try {
     const clientData = JSON.parse(Buffer.from(params.clientDataJSONBase64, 'base64url').toString('utf-8')) as {
-      type?: string; challenge?: string;
+      type?: string; challenge?: string; origin?: string;
     };
     if (clientData.type !== 'webauthn.create' || clientData.challenge !== expectedChallenge) {
       return { ok: false, error: 'WebAuthn clientDataJSON challenge/type mismatch' };
+    }
+    if (!isOriginAllowedForHost(clientData.origin, params.expectedHost)) {
+      return { ok: false, error: 'WebAuthn clientDataJSON origin mismatch' };
     }
     // Validate SPKI DER public key parses cleanly
     const spkiBuf = Buffer.from(params.publicKeySpkiBase64, 'base64url');
@@ -362,6 +419,7 @@ export function verifyPasskeyAssertion(params: {
   authenticatorDataBase64: string;
   clientDataJSONBase64: string;
   signatureBase64: string;
+  expectedHost?: string;
 }): { ok: boolean; error?: string; label?: string } {
   const expectedChallenge = consumeWebAuthnChallenge(params.challengeId, params.purpose);
   if (!expectedChallenge) return { ok: false, error: 'Invalid or expired assertion challenge' };
@@ -370,12 +428,18 @@ export function verifyPasskeyAssertion(params: {
 
   try {
     const clientDataBytes = Buffer.from(params.clientDataJSONBase64, 'base64url');
-    const clientData = JSON.parse(clientDataBytes.toString('utf-8')) as { type?: string; challenge?: string };
+    const clientData = JSON.parse(clientDataBytes.toString('utf-8')) as { type?: string; challenge?: string; origin?: string };
     if (clientData.type !== 'webauthn.get' || clientData.challenge !== expectedChallenge) {
       return { ok: false, error: 'WebAuthn assertion challenge mismatch' };
     }
+    if (!isOriginAllowedForHost(clientData.origin, params.expectedHost)) {
+      return { ok: false, error: 'WebAuthn assertion origin mismatch' };
+    }
     const authData = Buffer.from(params.authenticatorDataBase64, 'base64url');
     if (authData.length < 37) return { ok: false, error: 'Malformed authenticatorData' };
+    if (!isRpIdHashValidForHost(authData.subarray(0, 32), params.expectedHost)) {
+      return { ok: false, error: 'WebAuthn rpIdHash mismatch' };
+    }
     const flags = authData[32];
     if ((flags & 0x01) === 0) return { ok: false, error: 'User presence flag not set' };
     const signCount = authData.readUInt32BE(33);

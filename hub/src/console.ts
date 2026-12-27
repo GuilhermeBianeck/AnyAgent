@@ -62,6 +62,9 @@ import {
 import { getPrivacyShieldMode, isLocalPrivateAgent, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
 import { getInjectionGuardMode, setInjectionGuardMode, type InjectionGuardMode } from './injection-guard.js';
 import { getRecentReceipts, getReceiptsForTask, verifyReceiptChain } from './receipts.js';
+import {
+  CONSOLE_SECURITY_HEADERS, consoleAuthFailLimiter, extractClientIp, withTlsHeaders,
+} from './http-security.js';
 import type { PolicyAction } from './types.js';
 
 const MAX_BODY_BYTES = 262_144;
@@ -110,17 +113,12 @@ export interface ConsoleServerHandle {
   close(): Promise<void>;
 }
 
-const SECURITY_HEADERS: Record<string, string> = {
-  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'",
-  'X-Frame-Options': 'DENY',
-  'X-Content-Type-Options': 'nosniff',
-  'Referrer-Policy': 'no-referrer',
-};
+const SECURITY_HEADERS: Record<string, string> = { ...CONSOLE_SECURITY_HEADERS };
 
-function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>): void {
+function sendJson(res: ServerResponse, status: number, body: unknown, extraHeaders?: Record<string, string>, useTls = false): void {
   if (res.headersSent || res.destroyed) return;
   res.writeHead(status, {
-    ...SECURITY_HEADERS,
+    ...withTlsHeaders(SECURITY_HEADERS, useTls),
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     ...(extraHeaders ?? {}),
@@ -128,9 +126,9 @@ function sendJson(res: ServerResponse, status: number, body: unknown, extraHeade
   res.end(JSON.stringify(body));
 }
 
-function sendAsset(res: ServerResponse, contentType: string, body: string, cache = 'no-cache'): void {
+function sendAsset(res: ServerResponse, contentType: string, body: string, cache = 'no-cache', useTls = false): void {
   res.writeHead(200, {
-    ...SECURITY_HEADERS,
+    ...withTlsHeaders(SECURITY_HEADERS, useTls),
     'Content-Type': contentType,
     'Cache-Control': cache,
   });
@@ -290,45 +288,53 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
     const method = req.method ?? 'GET';
     const urlObj = new URL(req.url ?? '/', 'http://localhost');
     const pathname = urlObj.pathname;
+    const clientIp = extractClientIp(req);
+    const reqHeaders = withTlsHeaders(SECURITY_HEADERS, useTls);
 
     try {
       // --- Static PWA & SPA assets (unauthenticated shell; all data/actions require auth) ---
       if (method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-        sendAsset(res, 'text/html; charset=utf-8', CONSOLE_HTML);
+        sendAsset(res, 'text/html; charset=utf-8', CONSOLE_HTML, 'no-cache', useTls);
         return;
       }
       if (method === 'GET' && pathname === '/styles.css') {
-        sendAsset(res, 'text/css; charset=utf-8', CONSOLE_CSS);
+        sendAsset(res, 'text/css; charset=utf-8', CONSOLE_CSS, 'no-cache', useTls);
         return;
       }
       if (method === 'GET' && pathname === '/app.js') {
-        sendAsset(res, 'application/javascript; charset=utf-8', CONSOLE_JS);
+        sendAsset(res, 'application/javascript; charset=utf-8', CONSOLE_JS, 'no-cache', useTls);
         return;
       }
       if (method === 'GET' && pathname === '/manifest.webmanifest') {
-        sendAsset(res, 'application/manifest+json; charset=utf-8', CONSOLE_MANIFEST);
+        sendAsset(res, 'application/manifest+json; charset=utf-8', CONSOLE_MANIFEST, 'no-cache', useTls);
         return;
       }
       if (method === 'GET' && pathname === '/sw.js') {
-        sendAsset(res, 'application/javascript; charset=utf-8', CONSOLE_SW_JS);
+        sendAsset(res, 'application/javascript; charset=utf-8', CONSOLE_SW_JS, 'no-cache', useTls);
         return;
       }
       if (method === 'GET' && pathname === '/icon.svg') {
-        sendAsset(res, 'image/svg+xml; charset=utf-8', CONSOLE_ICON_SVG, 'public, max-age=86400');
+        sendAsset(res, 'image/svg+xml; charset=utf-8', CONSOLE_ICON_SVG, 'public, max-age=86400', useTls);
         return;
       }
 
-      // --- Tiered Authentication Routes ---
+      // --- Tiered Authentication Routes (with per-IP brute-force protection) ---
       if (method === 'GET' && pathname === '/auth/magic') {
+        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
+        if (rl.blocked) {
+          sendJson(res, 429, { error: 'Too many failed authentication attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
+          return;
+        }
         const token = urlObj.searchParams.get('token') ?? '';
         const consumed = token ? consumeMagicLink(token) : null;
         if (!consumed) {
-          res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+          consoleAuthFailLimiter.record(clientIp);
+          res.writeHead(401, { ...reqHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
           res.end('<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Invalid or expired magic link</h2><p>Generate a fresh link with <code>anyagent ctl console-link</code>.</p><p><a href="/">Back to Console</a></p></body></html>');
           return;
         }
         res.writeHead(302, {
-          ...SECURITY_HEADERS,
+          ...reqHeaders,
           Location: '/',
           'Set-Cookie': buildSessionCookie(consumed.rawSessionId, useTls),
           'Cache-Control': 'no-store',
@@ -339,14 +345,20 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
 
       if (method === 'POST' && pathname === '/auth/login') {
         if (!checkCsrf(req)) {
-          sendJson(res, 403, { error: 'CSRF validation failed' });
+          sendJson(res, 403, { error: 'CSRF validation failed' }, undefined, useTls);
+          return;
+        }
+        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
+        if (rl.blocked) {
+          sendJson(res, 429, { error: 'Too many failed login attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
           return;
         }
         const body = await readJsonBody(req);
         const presented = typeof body.adminToken === 'string' ? body.adminToken : '';
         const session = loginWithAdminToken(presented, adminToken);
         if (!session) {
-          sendJson(res, 401, { error: 'Invalid admin token (MCP_TOKEN)' });
+          consoleAuthFailLimiter.record(clientIp);
+          sendJson(res, 401, { error: 'Invalid admin token (MCP_TOKEN)' }, undefined, useTls);
           return;
         }
         sendJson(
@@ -354,6 +366,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           200,
           { ok: true, principal: session.principal },
           { 'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls) },
+          useTls,
         );
         return;
       }
@@ -399,6 +412,11 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       if (method === 'POST' && pathname === '/auth/saml/acs') {
         const saml = getSamlConfig();
         if (!saml) { sendJson(res, 404, { error: 'SAML 2.0 SSO is not configured' }); return; }
+        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
+        if (rl.blocked) {
+          sendJson(res, 429, { error: 'Too many failed SAML attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
+          return;
+        }
         const chunks: Buffer[] = [];
         let total = 0;
         for await (const c of req) {
@@ -415,13 +433,20 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           samlResponse = new URLSearchParams(rawBody).get('SAMLResponse') ?? '';
         }
         if (!samlResponse) { sendJson(res, 400, { error: 'Missing SAMLResponse' }); return; }
-        const verified = verifySamlResponse(samlResponse, saml);
+        let verified;
+        try {
+          verified = verifySamlResponse(samlResponse, saml);
+        } catch (err) {
+          consoleAuthFailLimiter.record(clientIp);
+          throw err;
+        }
         const session = createConsoleSession(verified.principal, 'saml', true, verified.role);
         sendJson(
           res,
           200,
           { ok: true, principal: session.principal },
           { 'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls) },
+          useTls,
         );
         return;
       }
@@ -462,7 +487,12 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       }
 
       if (method === 'POST' && pathname === '/api/auth/passkey/login/verify') {
-        if (!checkCsrf(req)) { sendJson(res, 403, { error: 'CSRF validation failed' }); return; }
+        if (!checkCsrf(req)) { sendJson(res, 403, { error: 'CSRF validation failed' }, undefined, useTls); return; }
+        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
+        if (rl.blocked) {
+          sendJson(res, 429, { error: 'Too many failed passkey login attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
+          return;
+        }
         const body = await readJsonBody(req);
         const verified = verifyPasskeyAssertion({
           challengeId: String(body.challengeId ?? ''),
@@ -471,14 +501,20 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           authenticatorDataBase64: String(body.authenticatorData ?? ''),
           clientDataJSONBase64: String(body.clientDataJSON ?? ''),
           signatureBase64: String(body.signature ?? ''),
+          expectedHost: req.headers.host,
         });
-        if (!verified.ok) { sendJson(res, 401, { error: verified.error ?? 'Passkey login failed' }); return; }
+        if (!verified.ok) {
+          consoleAuthFailLimiter.record(clientIp);
+          sendJson(res, 401, { error: verified.error ?? 'Passkey login failed' }, undefined, useTls);
+          return;
+        }
         const session = createConsoleSession(`passkey:${verified.label ?? 'operator'}`, 'passkey', true);
         sendJson(
           res,
           200,
           { ok: true, principal: session.principal },
           { 'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls) },
+          useTls,
         );
         return;
       }
@@ -517,6 +553,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           publicKeySpkiBase64: String(body.publicKeySpki ?? ''),
           clientDataJSONBase64: String(body.clientDataJSON ?? ''),
           label: typeof body.label === 'string' ? body.label : undefined,
+          expectedHost: req.headers.host,
         });
         sendJson(res, resReg.ok ? 201 : 400, resReg);
         return;
@@ -535,6 +572,11 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       }
 
       if (method === 'POST' && pathname === '/api/auth/step-up') {
+        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
+        if (rl.blocked) {
+          sendJson(res, 429, { error: 'Too many failed step-up attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
+          return;
+        }
         const body = await readJsonBody(req);
         if (!principal.sessionHash) {
           sendJson(res, 200, { ok: true, steppedUp: true });
@@ -548,8 +590,10 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
             authenticatorDataBase64: String(body.authenticatorData ?? ''),
             clientDataJSONBase64: String(body.clientDataJSON ?? ''),
             signatureBase64: body.signature,
+            expectedHost: req.headers.host,
           });
           if (!verified.ok) {
+            consoleAuthFailLimiter.record(clientIp);
             sendJson(res, 401, { error: verified.error ?? 'Passkey step-up failed' });
             return;
           }
@@ -559,6 +603,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         }
         const presented = typeof body.adminToken === 'string' ? body.adminToken : '';
         if (!verifyAdminToken(presented, adminToken)) {
+          consoleAuthFailLimiter.record(clientIp);
           sendJson(res, 401, { error: 'Invalid admin token for step-up' });
           return;
         }

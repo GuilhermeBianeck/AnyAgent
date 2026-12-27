@@ -185,7 +185,7 @@ struct RawDoc {
 
 pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String> {
     let doc: RawDoc =
-        serde_yaml::from_str(yaml_text).map_err(|e| format!("Failed to parse anyagent.yaml: {e}"))?;
+        serde_norway::from_str(yaml_text).map_err(|e| format!("Failed to parse anyagent.yaml: {e}"))?;
 
     let mut agents = Vec::new();
     let mut mcp_proxies = Vec::new();

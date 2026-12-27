@@ -19,8 +19,20 @@ const CHANNEL_RE = /^[A-Za-z0-9_-]{16,64}$/;
 const B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const MAX_ENVELOPE_BYTES = 16_384;
 const MAX_PER_CHANNEL = 50;
+const MAX_CHANNELS = 4096;
+const MAX_RATE_BUCKETS = 8192;
+const MAX_SUBSCRIBERS_TOTAL = 1024;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = 120;
+
+const RELAY_SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  'X-Frame-Options': 'DENY',
+  'X-Content-Type-Options': 'nosniff',
+  'Referrer-Policy': 'no-referrer',
+  'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=()',
+  'Cross-Origin-Resource-Policy': 'same-origin',
+};
 
 function safeTokenEqual(a, b) {
   const ha = createHash('sha256').update(a).digest();
@@ -57,12 +69,16 @@ export async function startBlindRelayServer(opts = {}) {
   const ttlMs = opts.ttlMs ?? ((parseInt(process.env.RELAY_TTL_SECONDS ?? '900', 10) || 900) * 1000);
   const publishToken = opts.publishToken ?? process.env.RELAY_PUBLISH_TOKEN?.trim() ?? '';
 
+  const maxChannels = opts.maxChannels ?? MAX_CHANNELS;
+  const maxSubscribers = opts.maxSubscribers ?? MAX_SUBSCRIBERS_TOTAL;
+
   /** @type {Map<string, Array<{ seq: number; receivedAt: number; envelope: object }>>} */
   const channels = new Map();
   /** @type {Map<string, Set<import('node:http').ServerResponse>>} */
   const subscribers = new Map();
   /** @type {Map<string, number[]>} */
   const rateBuckets = new Map();
+  let totalSubscribers = 0;
   let nextSeq = 1;
 
   const pruneChannel = (channelId) => {
@@ -75,21 +91,27 @@ export async function startBlindRelayServer(opts = {}) {
     return fresh;
   };
 
-  const checkRate = (channelId) => {
+  const checkRate = (key) => {
     const now = Date.now();
-    const bucket = (rateBuckets.get(channelId) ?? []).filter(t => now - t < RATE_LIMIT_WINDOW_MS);
+    const bucket = (rateBuckets.get(key) ?? []).filter(t => now - t < RATE_LIMIT_WINDOW_MS);
     if (bucket.length >= RATE_LIMIT_MAX) return false;
     bucket.push(now);
-    rateBuckets.set(channelId, bucket);
+    rateBuckets.delete(key);
+    rateBuckets.set(key, bucket);
+    while (rateBuckets.size > MAX_RATE_BUCKETS) {
+      const oldest = rateBuckets.keys().next().value;
+      if (oldest === undefined) break;
+      rateBuckets.delete(oldest);
+    }
     return true;
   };
 
   const sendJson = (res, status, body) => {
     if (res.headersSent || res.destroyed) return;
     res.writeHead(status, {
+      ...RELAY_SECURITY_HEADERS,
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
-      'X-Content-Type-Options': 'nosniff',
     });
     res.end(JSON.stringify(body));
   };
@@ -113,6 +135,7 @@ export async function startBlindRelayServer(opts = {}) {
       }
 
       if (method === 'POST') {
+        const clientIp = (req.socket?.remoteAddress ?? 'unknown').replace(/^::ffff:/, '');
         if (publishToken) {
           const auth = String(req.headers.authorization ?? '');
           const token = auth.startsWith('Bearer ') ? auth.slice(7).trim() : '';
@@ -121,9 +144,20 @@ export async function startBlindRelayServer(opts = {}) {
             return;
           }
         }
-        if (!checkRate(channelId)) {
+        if (!checkRate(`ch:${channelId}`) || !checkRate(`ip:${clientIp}`)) {
           sendJson(res, 429, { error: 'Rate limit exceeded' });
           return;
+        }
+        if (!channels.has(channelId) && channels.size >= maxChannels) {
+          // Prune expired channels first; if still at capacity, evict oldest channel (FIFO) so RAM stays strictly bounded
+          for (const existingId of [...channels.keys()]) {
+            pruneChannel(existingId);
+            if (channels.size < maxChannels) break;
+          }
+          if (!channels.has(channelId) && channels.size >= maxChannels) {
+            const oldestCh = channels.keys().next().value;
+            if (oldestCh !== undefined) channels.delete(oldestCh);
+          }
         }
         try {
           const chunks = [];
@@ -177,7 +211,12 @@ export async function startBlindRelayServer(opts = {}) {
         sendJson(res, 400, { error: 'Invalid opaque channelId' });
         return;
       }
+      if (totalSubscribers >= maxSubscribers) {
+        sendJson(res, 503, { error: 'Relay subscriber capacity reached' });
+        return;
+      }
       res.writeHead(200, {
+        ...RELAY_SECURITY_HEADERS,
         'Content-Type': 'text/event-stream',
         'Cache-Control': 'no-cache, no-transform',
         Connection: 'keep-alive',
@@ -190,13 +229,19 @@ export async function startBlindRelayServer(opts = {}) {
       }
       if (!subscribers.has(channelId)) subscribers.set(channelId, new Set());
       subscribers.get(channelId).add(res);
+      totalSubscribers++;
       const keepalive = setInterval(() => {
         if (!res.destroyed) res.write(': keepalive\n\n');
       }, 20_000);
       keepalive.unref();
+      let cleaned = false;
       req.on('close', () => {
+        if (cleaned) return;
+        cleaned = true;
         clearInterval(keepalive);
-        subscribers.get(channelId)?.delete(res);
+        if (subscribers.get(channelId)?.delete(res)) {
+          totalSubscribers = Math.max(0, totalSubscribers - 1);
+        }
         if (subscribers.get(channelId)?.size === 0) subscribers.delete(channelId);
       });
       return;

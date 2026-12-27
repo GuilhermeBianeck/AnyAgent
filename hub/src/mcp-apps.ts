@@ -52,11 +52,19 @@ export function renderTaskCardHtml(): string {
     const outEl = document.getElementById('out');
     const actionsEl = document.getElementById('actions');
     let currentTaskId = '';
+    const ALLOWED_STATUS = new Set(['completed', 'working', 'input_required', 'failed', 'cancelled']);
+    function resolveParentOrigin() {
+      try {
+        if (document.referrer) return new URL(document.referrer).origin;
+      } catch {}
+      return '*';
+    }
     function render(data) {
       if (!data || typeof data !== 'object') return;
-      currentTaskId = data.taskId || currentTaskId;
-      const st = data.taskStatus || data.status || 'working';
-      rootStatus.textContent = data.status || st;
+      currentTaskId = typeof data.taskId === 'string' ? data.taskId : currentTaskId;
+      const rawSt = String(data.taskStatus || data.status || 'working');
+      const st = ALLOWED_STATUS.has(rawSt) ? rawSt : 'working';
+      rootStatus.textContent = String(data.status || st);
       rootStatus.className = 'badge ' + st;
       titleEl.textContent = (data.agent ? data.agent + (data.node ? '@' + data.node : '') : 'Task') + (currentTaskId ? ' · ' + currentTaskId : '');
       const bits = [];
@@ -71,7 +79,7 @@ export function renderTaskCardHtml(): string {
       actionsEl.hidden = !currentTaskId || terminal;
     }
     function callHostTool(name, args) {
-      window.parent.postMessage({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } }, '*');
+      window.parent.postMessage({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } }, resolveParentOrigin());
     }
     document.getElementById('refreshBtn').addEventListener('click', () => {
       if (currentTaskId) callHostTool('anyagent_task_status', { task_id: currentTaskId });

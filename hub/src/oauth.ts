@@ -24,6 +24,10 @@ import {
   insertOAuthToken, getOAuthTokenByHash, revokeOAuthToken,
   type OAuthTokenRow,
 } from './db.js';
+import {
+  API_SECURITY_HEADERS, OAUTH_FORM_SECURITY_HEADERS, extractClientIp,
+  oauthAuthFailLimiter, oauthRegisterLimiter,
+} from './http-security.js';
 import type { TokenScope } from './tokens.js';
 
 export const OAUTH_PROTECTED_RESOURCE_PATH = '/.well-known/oauth-protected-resource';
@@ -94,9 +98,86 @@ export function buildAuthorizationServerMetadata(baseUrl: string): Record<string
   };
 }
 
-function oauthError(res: ServerResponse, status: number, error: string, description: string): void {
-  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+function oauthError(res: ServerResponse, status: number, error: string, description: string, extraHeaders?: Record<string, string>): void {
+  res.writeHead(status, {
+    ...API_SECURITY_HEADERS,
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+    ...(extraHeaders ?? {}),
+  });
   res.end(JSON.stringify({ error, error_description: description }));
+}
+
+interface PendingOAuthCsrf {
+  clientId: string;
+  redirectUri: string;
+  codeChallenge: string;
+  expiresAt: number;
+}
+
+const OAUTH_CSRF_TTL_MS = 10 * 60_000;
+const OAUTH_CSRF_MAX = 2048;
+const oauthCsrfTokens = new Map<string, PendingOAuthCsrf>();
+
+function issueOAuthCsrfToken(clientId: string, redirectUri: string, codeChallenge: string): string {
+  const now = Date.now();
+  for (const [k, v] of oauthCsrfTokens) {
+    if (v.expiresAt <= now) oauthCsrfTokens.delete(k);
+  }
+  const token = `oacsrf_${randomBytes(24).toString('base64url')}`;
+  oauthCsrfTokens.set(sha256Hex(token), {
+    clientId,
+    redirectUri,
+    codeChallenge,
+    expiresAt: now + OAUTH_CSRF_TTL_MS,
+  });
+  while (oauthCsrfTokens.size > OAUTH_CSRF_MAX) {
+    const oldest = oauthCsrfTokens.keys().next().value;
+    if (oldest === undefined) break;
+    oauthCsrfTokens.delete(oldest);
+  }
+  return token;
+}
+
+function consumeOAuthCsrfToken(
+  presented: string,
+  clientId: string,
+  redirectUri: string,
+  codeChallenge: string,
+): boolean {
+  if (!presented) return false;
+  const hash = sha256Hex(presented.trim());
+  const entry = oauthCsrfTokens.get(hash);
+  if (!entry) return false;
+  oauthCsrfTokens.delete(hash);
+  if (entry.expiresAt <= Date.now()) return false;
+  return (
+    entry.clientId === clientId &&
+    entry.redirectUri === redirectUri &&
+    entry.codeChallenge === codeChallenge
+  );
+}
+
+function isSameOriginFormRequest(req: IncomingMessage): boolean {
+  const host = req.headers.host?.trim().toLowerCase();
+  if (!host) return false;
+  const origin = req.headers.origin?.trim();
+  if (origin) {
+    try {
+      return new URL(origin).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  const referer = req.headers.referer?.trim();
+  if (referer) {
+    try {
+      return new URL(referer).host.toLowerCase() === host;
+    } catch {
+      return false;
+    }
+  }
+  return true;
 }
 
 function parseScopeFlags(scopeStr: string): { normalized: string; readonly: boolean; allowContext: boolean } {
@@ -182,32 +263,40 @@ export async function handleOAuthRequest(
   const method = req.method ?? 'GET';
 
   if (method === 'GET' && (path === OAUTH_PROTECTED_RESOURCE_PATH || path === `${OAUTH_PROTECTED_RESOURCE_PATH}/mcp`)) {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+    res.writeHead(200, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
     res.end(JSON.stringify(buildProtectedResourceMetadata(baseUrl)));
     return true;
   }
 
   if (method === 'GET' && path === OAUTH_AUTH_SERVER_PATH) {
-    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
+    res.writeHead(200, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' });
     res.end(JSON.stringify(buildAuthorizationServerMetadata(baseUrl)));
     return true;
   }
 
-  // Dynamic Client Registration (RFC 7591)
+  const clientIp = extractClientIp(req);
+
+  // Dynamic Client Registration (RFC 7591) — rate-limited per IP against SQLite table flooding
   if (path === OAUTH_REGISTER_PATH) {
     if (method !== 'POST') {
-      res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
+      res.writeHead(405, { ...API_SECURITY_HEADERS, Allow: 'POST', 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Method not allowed' }));
       return true;
     }
+    const rl = oauthRegisterLimiter.isBlocked(clientIp);
+    if (rl.blocked) {
+      oauthError(res, 429, 'slow_down', 'Too many dynamic client registrations from this IP', { 'Retry-After': String(rl.retryAfterSec) });
+      return true;
+    }
+    oauthRegisterLimiter.record(clientIp);
     const body = await parseFormOrJsonBody(req);
     if (!body) {
       oauthError(res, 400, 'invalid_client_metadata', 'Request body must be valid JSON');
       return true;
     }
     const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.filter((u): u is string => typeof u === 'string') : [];
-    if (redirectUris.length === 0 || !redirectUris.every(isValidRedirectUri)) {
-      oauthError(res, 400, 'invalid_redirect_uri', 'redirect_uris must be a non-empty array of loopback HTTP, HTTPS, or native app URIs');
+    if (redirectUris.length === 0 || redirectUris.length > 16 || !redirectUris.every(isValidRedirectUri)) {
+      oauthError(res, 400, 'invalid_redirect_uri', 'redirect_uris must be a non-empty array (max 16) of loopback HTTP, HTTPS, or native app URIs');
       return true;
     }
     const clientName = typeof body.client_name === 'string' ? body.client_name.slice(0, 120) : 'mcp-client';
@@ -220,7 +309,7 @@ export async function handleOAuthRequest(
       grant_types: JSON.stringify(['authorization_code', 'refresh_token']),
       scope: scopeInfo.normalized,
     });
-    res.writeHead(201, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    res.writeHead(201, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
     res.end(JSON.stringify({
       client_id: clientId,
       client_name: clientName,
@@ -233,7 +322,7 @@ export async function handleOAuthRequest(
     return true;
   }
 
-  // Authorization Endpoint (GET consent form, POST operator approval)
+  // Authorization Endpoint (GET consent form with anti-clickjacking CSP + single-use CSRF token, POST operator approval)
   if (path === OAUTH_AUTHORIZE_PATH) {
     if (method === 'GET') {
       const parsed = new URL(fullUrl, baseUrl);
@@ -251,12 +340,18 @@ export async function handleOAuthRequest(
         return true;
       }
       const client = getOAuthClient(clientId)!;
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      const csrfToken = issueOAuthCsrfToken(clientId, redirectUri, codeChallenge);
+      res.writeHead(200, {
+        ...OAUTH_FORM_SECURITY_HEADERS,
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+      });
       res.end(`<!doctype html><html><head><meta charset="utf-8"><title>Authorize AnyAgent Client</title></head>
 <body style="font-family:system-ui,sans-serif;max-width:460px;margin:48px auto;padding:16px">
   <h2>Authorize ${escapeHtml(client.client_name || clientId)}</h2>
   <p>Requested scopes: <code>${escapeHtml(scope)}</code></p>
   <form method="POST" action="${OAUTH_AUTHORIZE_PATH}">
+    <input type="hidden" name="csrf_token" value="${escapeHtml(csrfToken)}">
     <input type="hidden" name="client_id" value="${escapeHtml(clientId)}">
     <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
     <input type="hidden" name="response_type" value="code">
@@ -273,29 +368,51 @@ export async function handleOAuthRequest(
     }
 
     if (method === 'POST') {
+      const rl = oauthAuthFailLimiter.isBlocked(clientIp);
+      if (rl.blocked) {
+        oauthError(res, 429, 'slow_down', 'Too many failed OAuth authorization attempts', { 'Retry-After': String(rl.retryAfterSec) });
+        return true;
+      }
       const body = await parseFormOrJsonBody(req);
       if (!body) {
         oauthError(res, 400, 'invalid_request', 'Invalid request body');
         return true;
       }
-      // Require operator proof via adminToken (Authorization Bearer OR form field admin_token)
-      const bearerHeader = req.headers.authorization;
-      const presentedAdmin = bearerHeader?.startsWith('Bearer ')
-        ? bearerHeader.slice('Bearer '.length).trim()
-        : typeof body.admin_token === 'string'
-          ? body.admin_token.trim()
-          : '';
-      if (!adminToken || !presentedAdmin || !safeEqual(presentedAdmin, adminToken)) {
-        oauthError(res, 401, 'access_denied', 'Valid Hub admin token required to approve OAuth authorization');
-        return true;
-      }
-
       const clientId = String(body.client_id ?? '');
       const redirectUri = String(body.redirect_uri ?? '');
       const responseType = String(body.response_type ?? '');
       const codeChallenge = String(body.code_challenge ?? '');
       const codeChallengeMethod = String(body.code_challenge_method ?? '');
       const state = typeof body.state === 'string' ? body.state : '';
+
+      // Browser HTML form submissions (non-JSON / no Authorization: Bearer header) MUST pass same-origin + single-use CSRF token
+      const bearerHeader = req.headers.authorization;
+      const isBearerApiCall = Boolean(bearerHeader?.startsWith('Bearer '));
+      const contentType = (req.headers['content-type'] ?? '').toLowerCase();
+      const isJsonApiCall = contentType.includes('application/json');
+      if (!isBearerApiCall && !isJsonApiCall) {
+        if (!isSameOriginFormRequest(req)) {
+          oauthError(res, 403, 'csrf_failed', 'Cross-origin OAuth form submission rejected');
+          return true;
+        }
+        const presentedCsrf = typeof body.csrf_token === 'string' ? body.csrf_token : '';
+        if (!consumeOAuthCsrfToken(presentedCsrf, clientId, redirectUri, codeChallenge)) {
+          oauthError(res, 403, 'csrf_failed', 'Missing or expired OAuth consent form CSRF token');
+          return true;
+        }
+      }
+
+      // Require operator proof via adminToken (Authorization Bearer OR form field admin_token)
+      const presentedAdmin = isBearerApiCall
+        ? bearerHeader!.slice('Bearer '.length).trim()
+        : typeof body.admin_token === 'string'
+          ? body.admin_token.trim()
+          : '';
+      if (!adminToken || !presentedAdmin || !safeEqual(presentedAdmin, adminToken)) {
+        oauthAuthFailLimiter.record(clientIp);
+        oauthError(res, 401, 'access_denied', 'Valid Hub admin token required to approve OAuth authorization');
+        return true;
+      }
 
       const err = validateAuthorizeParams(clientId, redirectUri, responseType, codeChallenge, codeChallengeMethod);
       if (err) {
@@ -330,19 +447,19 @@ export async function handleOAuthRequest(
 
       const accept = (req.headers.accept ?? '').toLowerCase();
       if (accept.includes('application/json')) {
-        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.writeHead(200, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify({ code, ...(state ? { state } : {}), redirect_uri: redirectUri }));
         return true;
       }
       const target = new URL(redirectUri);
       target.searchParams.set('code', code);
       if (state) target.searchParams.set('state', state);
-      res.writeHead(302, { Location: target.toString(), 'Cache-Control': 'no-store' });
+      res.writeHead(302, { ...API_SECURITY_HEADERS, Location: target.toString(), 'Cache-Control': 'no-store' });
       res.end();
       return true;
     }
 
-    res.writeHead(405, { Allow: 'GET, POST', 'Content-Type': 'application/json' });
+    res.writeHead(405, { ...API_SECURITY_HEADERS, Allow: 'GET, POST', 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Method not allowed' }));
     return true;
   }
@@ -350,8 +467,13 @@ export async function handleOAuthRequest(
   // Token Endpoint (authorization_code with PKCE S256 + refresh_token rotation)
   if (path === OAUTH_TOKEN_PATH) {
     if (method !== 'POST') {
-      res.writeHead(405, { Allow: 'POST', 'Content-Type': 'application/json' });
+      res.writeHead(405, { ...API_SECURITY_HEADERS, Allow: 'POST', 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Method not allowed' }));
+      return true;
+    }
+    const rl = oauthAuthFailLimiter.isBlocked(clientIp);
+    if (rl.blocked) {
+      oauthError(res, 429, 'slow_down', 'Too many failed token exchange attempts', { 'Retry-After': String(rl.retryAfterSec) });
       return true;
     }
     const body = await parseFormOrJsonBody(req);
@@ -372,16 +494,19 @@ export async function handleOAuthRequest(
         return true;
       }
       if (!PKCE_RE.test(codeVerifier)) {
+        oauthAuthFailLimiter.record(clientIp);
         oauthError(res, 400, 'invalid_grant', 'Invalid PKCE code_verifier format');
         return true;
       }
 
       const row = consumeOAuthCode(sha256Hex(code));
       if (!row) {
+        oauthAuthFailLimiter.record(clientIp);
         oauthError(res, 400, 'invalid_grant', 'Authorization code invalid or already used');
         return true;
       }
       if (row.client_id !== clientId || row.redirect_uri !== redirectUri) {
+        oauthAuthFailLimiter.record(clientIp);
         oauthError(res, 400, 'invalid_grant', 'client_id or redirect_uri mismatch');
         return true;
       }
@@ -393,6 +518,7 @@ export async function handleOAuthRequest(
       // Mandatory PKCE S256 verification
       const computedChallenge = createHash('sha256').update(codeVerifier).digest('base64url');
       if (!safeEqual(computedChallenge, row.code_challenge)) {
+        oauthAuthFailLimiter.record(clientIp);
         oauthError(res, 400, 'invalid_grant', 'PKCE code_verifier verification failed');
         return true;
       }
@@ -404,7 +530,7 @@ export async function handleOAuthRequest(
         readonly: row.readonly,
         allowContext: row.allow_context,
       });
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+      res.writeHead(200, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache' });
       res.end(JSON.stringify(issued));
       return true;
     }
@@ -419,6 +545,7 @@ export async function handleOAuthRequest(
       const hash = sha256Hex(refreshToken);
       const row = getOAuthTokenByHash(hash, 'refresh');
       if (!row || row.client_id !== clientId || Date.parse(row.expires_at) <= Date.now()) {
+        oauthAuthFailLimiter.record(clientIp);
         oauthError(res, 400, 'invalid_grant', 'Refresh token invalid, revoked, or expired');
         return true;
       }
@@ -431,7 +558,7 @@ export async function handleOAuthRequest(
         readonly: row.readonly,
         allowContext: row.allow_context,
       });
-      res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+      res.writeHead(200, { ...API_SECURITY_HEADERS, 'Content-Type': 'application/json', 'Cache-Control': 'no-store', Pragma: 'no-cache' });
       res.end(JSON.stringify(issued));
       return true;
     }

@@ -64,7 +64,9 @@ self.addEventListener('push', (event) => {
 
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
-  event.waitUntil(self.clients.openWindow(event.notification.data?.url || '/'));
+  const rawUrl = event.notification.data?.url;
+  const safePath = typeof rawUrl === 'string' && /^\\/(?!\\/)/.test(rawUrl) ? rawUrl : '/';
+  event.waitUntil(self.clients.openWindow(safePath));
 });
 `;
 
@@ -443,6 +445,13 @@ export const CONSOLE_HTML = `<!doctype html>
           <h2>
             <span>Pending Task Approvals</span>
             <div class="row">
+              <span class="muted" style="font-size:12px">Injection Firewall:</span>
+              <select id="injectionModeSelect" style="width:auto" title="Auto-quarantine poisoned MCP tools &amp; block cross-agent prompt injection">
+                <option value="quarantine">quarantine + block high</option>
+                <option value="block">block all</option>
+                <option value="warn">warn only</option>
+                <option value="off">off</option>
+              </select>
               <span class="muted" style="font-size:12px">Privacy Shield:</span>
               <select id="privacyModeSelect" style="width:auto" title="Protect secrets before sending prompts to cloud models">
                 <option value="pseudonymize">pseudonymize (reversible)</option>
@@ -466,6 +475,14 @@ export const CONSOLE_HTML = `<!doctype html>
         <div class="card">
           <h2>Quarantined Agent Reviews (WYSIWYS Definition Diffs)</h2>
           <div id="reviewsList" class="stack"></div>
+        </div>
+
+        <div class="card stack">
+          <h2>
+            <span>Ed25519 Verifiable Execution Receipt Chain</span>
+            <button type="button" id="verifyReceiptsBtn" class="btn sm primary">Verify Chain Integrity</button>
+          </h2>
+          <div id="receiptChainStatus" class="mono muted">Checking cryptographic hash chain...</div>
         </div>
 
         <div class="card stack">
@@ -778,6 +795,14 @@ export const CONSOLE_JS = `(() => {
       )).join('');
 
     $('privacyModeSelect').value = state.privacyShieldMode || 'redact';
+    if ($('injectionModeSelect')) $('injectionModeSelect').value = state.injectionGuardMode || 'quarantine';
+    if ($('receiptChainStatus') && state.receiptChain) {
+      const rc = state.receiptChain;
+      $('receiptChainStatus').className = 'mono ' + (rc.valid ? 'st-ok' : 'st-error');
+      $('receiptChainStatus').textContent = rc.valid
+        ? 'VALID · ' + rc.checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
+        : 'TAMPER DETECTED · ' + (rc.reason || 'signature or chain hash mismatch');
+    }
 
     // 3. Tasks table
     const tb = $('tasksTableBody');
@@ -1072,6 +1097,24 @@ export const CONSOLE_JS = `(() => {
     try {
       await api('/api/privacy/mode', { method: 'POST', body: { mode: $('privacyModeSelect').value } });
       toast('Privacy Shield updated: ' + $('privacyModeSelect').value);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('injectionModeSelect')?.addEventListener('change', async () => {
+    try {
+      await api('/api/injection/mode', { method: 'POST', body: { mode: $('injectionModeSelect').value } });
+      toast('Injection Firewall updated: ' + $('injectionModeSelect').value);
+    } catch (err) { toast(err.message); }
+  });
+
+  $('verifyReceiptsBtn')?.addEventListener('click', async () => {
+    try {
+      const rc = await api('/api/receipts/verify', { method: 'POST' });
+      $('receiptChainStatus').className = 'mono ' + (rc.valid ? 'st-ok' : 'st-error');
+      $('receiptChainStatus').textContent = rc.valid
+        ? 'VALID · ' + rc.checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
+        : 'TAMPER DETECTED · ' + (rc.reason || 'signature or chain hash mismatch');
+      toast(rc.valid ? 'Receipt chain verified (' + rc.checked + ')' : 'Receipt tamper detected!');
     } catch (err) { toast(err.message); }
   });
 

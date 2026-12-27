@@ -27,8 +27,9 @@ pub struct WorkerKeypair {
 
 impl WorkerKeypair {
     pub fn generate() -> Self {
-        let mut csprng = OsRng;
-        let signing = SigningKey::generate(&mut csprng);
+        let mut seed = [0u8; 32];
+        OsRng.fill_bytes(&mut seed);
+        let signing = SigningKey::from_bytes(&seed);
         Self { signing }
     }
 

@@ -214,7 +214,28 @@ export function toA2aTask(task: TaskRow): Record<string, unknown> {
 // Signed Push Webhooks (Phase 2 — P2.2)
 // ---------------------------------------------------------------------------
 
-function isWebhookUrlAllowed(rawUrl: string): boolean {
+function parseIpv4(host: string): [number, number, number, number] | null {
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!m) return null;
+  const octets = [Number(m[1]), Number(m[2]), Number(m[3]), Number(m[4])] as [number, number, number, number];
+  if (octets.some(o => o < 0 || o > 255)) return null;
+  return octets;
+}
+
+function unwrapIpv6MappedIpv4(host: string): string {
+  // Node URL normalizes ::ffff:169.254.169.254 into ::ffff:a9fe:a9fe in hostname!
+  const hexMatch = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+  if (hexMatch) {
+    const hi = parseInt(hexMatch[1], 16);
+    const lo = parseInt(hexMatch[2], 16);
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+  }
+  const dottedMatch = host.match(/^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i);
+  if (dottedMatch) return dottedMatch[1];
+  return host;
+}
+
+export function isWebhookUrlAllowed(rawUrl: string): boolean {
   let u: URL;
   try {
     u = new URL(rawUrl);
@@ -222,14 +243,55 @@ function isWebhookUrlAllowed(rawUrl: string): boolean {
     return false;
   }
   if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
-  // Block cloud metadata & link-local SSRF targets
-  if (host === '169.254.169.254' || host.startsWith('169.254.') || host.startsWith('fe80:') || host === 'metadata.google.internal') {
+  if (u.username || u.password) return false;
+
+  const rawHost = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!rawHost) return false;
+  const host = unwrapIpv6MappedIpv4(rawHost);
+
+  // Always block cloud metadata, unspecified, and link-local SSRF targets
+  if (
+    host === '0.0.0.0' ||
+    host === '::' ||
+    host === '169.254.169.254' ||
+    host === '100.100.100.200' ||
+    host === 'fd00:ec2::254' ||
+    host.startsWith('169.254.') ||
+    host.startsWith('fe80:') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata' ||
+    host === 'instance-data'
+  ) {
     return false;
   }
-  const isLoopback = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-  if (process.env.AIRGAP === '1' && !isLoopback) {
-    return false;
+
+  const ipv4 = parseIpv4(host);
+  const isLoopback =
+    host === 'localhost' ||
+    host === '::1' ||
+    (ipv4 !== null && ipv4[0] === 127);
+
+  if (process.env.AIRGAP === '1') {
+    return isLoopback;
+  }
+  if (isLoopback) {
+    return process.env.A2A_ALLOW_LOOPBACK_WEBHOOKS !== '0';
+  }
+
+  // Block RFC1918 / CGNAT / IPv6 ULA private networks unless explicitly opted in
+  const allowPrivate = process.env.A2A_ALLOW_PRIVATE_WEBHOOKS === '1';
+  if (!allowPrivate) {
+    if (ipv4) {
+      const [a, b] = ipv4;
+      if (a === 0 || a === 10) return false;
+      if (a === 172 && b >= 16 && b <= 31) return false;
+      if (a === 192 && b === 168) return false;
+      if (a === 169 && b === 254) return false;
+      if (a === 100 && b >= 64 && b <= 127) return false;
+    }
+    if (/^f[cd][0-9a-f]{2}:/i.test(host)) {
+      return false;
+    }
   }
   return true;
 }
@@ -283,6 +345,7 @@ async function deliverPushNotification(cfg: A2aPushConfigRow, task: TaskRow): Pr
       method: 'POST',
       headers,
       body: payload,
+      redirect: 'error',
       signal: controller.signal,
     });
   } catch (err) {
