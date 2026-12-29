@@ -7,20 +7,20 @@ class Anyagent < Formula
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-darwin-arm64.tar.gz"
-      sha256 "277d1f7cc2b8d7532676a93c79f18bd8e8ba7ec0a323b075990335e8944dfd03"
+      sha256 "4fbd52fc1911b20002ac64c0c6de845e6f013e780b612a53660e92018e15c105"
     else
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-darwin-x64.tar.gz"
-      sha256 "b1831fc5fed2ab2978451f436c9f364c9ef782bb913611501af06eec8cb0bde0"
+      sha256 "0b7689bb8beb8746afa32b726158424deaa347db0ccea926b667bece7664a471"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-linux-arm64.tar.gz"
-      sha256 "525250ce88c6a430df0f635447ee038076b6dbbb3eab35b364ca8f477c5446c2"
+      sha256 "ab2553e0d19895d0d22b4937ae00e7bc755bc30b52914d03ad79273f82c24fcf"
     else
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-linux-x64.tar.gz"
-      sha256 "6f1d6b9771d312b2895530b97c2339a30c99680f77484eea5d339c0e0e7601ee"
+      sha256 "45de0d7081fab37434ca4c569cc44d6cb148d594bd43c562e241f34730c802b6"
     end
   end
 
