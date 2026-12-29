@@ -18,7 +18,8 @@ permissions:
 jobs:
   mcp-registry:
     name: Official MCP Registry (GHCR OCI + GitHub OIDC)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
@@ -31,10 +32,9 @@ jobs:
           TAG="$RAW_TAG"
           if [[ "$TAG" != v* ]]; then TAG="v1.1.0"; fi
           REPO="$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
-          docker run --privileged --rm tonistiigi/binfmt --install all
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx create --use --name anyagent-reg-builder || docker buildx use anyagent-reg-builder
-          docker buildx build --platform linux/amd64,linux/arm64 --push \
+          docker buildx build --platform linux/amd64 --push \
             --label "io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
             --annotation "index:io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
             --annotation "manifest:io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
