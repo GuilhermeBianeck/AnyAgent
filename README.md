@@ -203,7 +203,7 @@ See [`anyagent.yaml.example`](anyagent.yaml.example) and [`recipes/`](recipes/) 
 | [`worker/`](worker/) | Node 20+ full-featured Worker (`exec`, `pty`, `http`, `mcp-proxy`, ephemeral Git worktrees + dirty-tree patch sync, Seatbelt/`bwrap`/OCI sandboxes) |
 | [`worker-lite/`](worker-lite/) | `1.9 MB` static Rust Worker (`< 3 MB` RSS) with full 4-driver, OS/container sandbox, and verified Git worktree parity |
 | [`cli/`](cli/) | Unified `anyagent` CLI & Node 22 Single-Executable Application (SEA) bundler (`hub`, `worker`, `ctl`, `quickstart`, `recipes`, `doctor`, `service`, `wire-mcp`, `demo-security`) |
-| [`sdk/`](sdk/) | TypeScript Worker SDK (Protocol v3 mutual-Ed25519 handshake, task handles, structured outputs) |
+| [`sdk/`](sdk/) | TypeScript Worker SDK (`npm install @gbianeck/anyagent-sdk` — Protocol v3 mutual-Ed25519 handshake, task handles, structured outputs) |
 | [`python-sdk/`](python-sdk/) | Async Python Worker SDK (`anyagent-worker`) for PyTorch, vLLM, ComfyUI, and ML pipelines |
 | [`recipes/`](recipes/) | SHA-256 manifest-pinned worker recipes bundled directly into the CLI & SEA binary |
 

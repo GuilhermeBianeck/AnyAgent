@@ -52,7 +52,8 @@ jobs:
 
   pypi:
     name: PyPI (anyagent-worker via Trusted Publishing or PYPI_API_TOKEN)
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     continue-on-error: true
     permissions:
       contents: read
@@ -74,8 +75,9 @@ jobs:
           skip-existing: true
 
   npm:
-    name: npm (@guilhermebianeck/anyagent-sdk via Trusted Publishing or NPM_TOKEN)
-    runs-on: ubuntu-24.04
+    name: npm (@gbianeck/anyagent-sdk via Trusted Publishing or NPM_TOKEN)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     continue-on-error: true
     permissions:
       contents: read
@@ -89,7 +91,7 @@ jobs:
           node-version: '22.x'
           registry-url: 'https://registry.npmjs.org'
 
-      - name: Build & publish @guilhermebianeck/anyagent-sdk
+      - name: Build & publish @gbianeck/anyagent-sdk
         working-directory: sdk
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
@@ -100,7 +102,7 @@ jobs:
           node -e '
             const fs = require("fs");
             const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            p.name = "@guilhermebianeck/anyagent-sdk";
+            p.name = "@gbianeck/anyagent-sdk";
             p.license = "MIT";
             p.description = "TypeScript Worker SDK for AnyAgent Protocol v3 (mutual Ed25519, zero inbound ports)";
             p.repository = { type: "git", url: "git+https://github.com/GuilhermeBianeck/AnyAgent.git", directory: "sdk" };
