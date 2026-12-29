@@ -1,26 +1,26 @@
 class Anyagent < Formula
   desc "Self-hosted, privacy-first, model-agnostic MCP & A2A bridge for distributed agents"
   homepage "https://github.com/GuilhermeBianeck/AnyAgent"
-  version "1.0.0"
+  version "1.0.1"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-darwin-arm64"
-      sha256 "REPLACE_WITH_DARWIN_ARM64_SHA256"
+      sha256 "277d1f7cc2b8d7532676a93c79f18bd8e8ba7ec0a323b075990335e8944dfd03"
     else
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-darwin-x64"
-      sha256 "REPLACE_WITH_DARWIN_X64_SHA256"
+      sha256 "b1831fc5fed2ab2978451f436c9f364c9ef782bb913611501af06eec8cb0bde0"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-linux-arm64"
-      sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      sha256 "525250ce88c6a430df0f635447ee038076b6dbbb3eab35b364ca8f477c5446c2"
     else
       url "https://github.com/GuilhermeBianeck/AnyAgent/releases/download/v#{version}/anyagent-linux-x64"
-      sha256 "REPLACE_WITH_LINUX_X64_SHA256"
+      sha256 "6f1d6b9771d312b2895530b97c2339a30c99680f77484eea5d339c0e0e7601ee"
     end
   end
 
