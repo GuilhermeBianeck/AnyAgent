@@ -798,9 +798,10 @@ export const CONSOLE_JS = `(() => {
     if ($('injectionModeSelect')) $('injectionModeSelect').value = state.injectionGuardMode || 'quarantine';
     if ($('receiptChainStatus') && state.receiptChain) {
       const rc = state.receiptChain;
+      const checked = rc.checkedCount ?? rc.checked ?? 0;
       $('receiptChainStatus').className = 'mono ' + (rc.valid ? 'st-ok' : 'st-error');
       $('receiptChainStatus').textContent = rc.valid
-        ? 'VALID · ' + rc.checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
+        ? 'VALID · ' + checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
         : 'TAMPER DETECTED · ' + (rc.reason || 'signature or chain hash mismatch');
     }
 
@@ -961,9 +962,9 @@ export const CONSOLE_JS = `(() => {
       return;
     }
     body.innerHTML = data.records.map((r) => (
-      '<tr><td class="mono muted">' + esc((r.ts || '').slice(11, 19)) + '</td><td class="mono">' + esc(r.token) + '</td><td class="mono">' + esc(r.tool) + '</td>' +
+      '<tr><td class="mono muted">' + esc((r.t || r.ts || '').slice(11, 19)) + '</td><td class="mono">' + esc(r.token) + '</td><td class="mono">' + esc(r.tool) + '</td>' +
       '<td class="mono">' + esc((r.agent || '-') + (r.node ? '@' + r.node : '')) + '</td>' +
-      '<td class="st-' + esc(r.outcome) + '">' + esc(r.outcome) + '</td><td class="mono">' + esc(r.durationMs) + 'ms</td></tr>'
+      '<td class="st-' + esc(r.outcome) + '">' + esc(r.outcome) + '</td><td class="mono">' + esc(r.duration_ms ?? r.durationMs ?? 0) + 'ms</td></tr>'
     )).join('');
   }
 
@@ -1110,11 +1111,12 @@ export const CONSOLE_JS = `(() => {
   $('verifyReceiptsBtn')?.addEventListener('click', async () => {
     try {
       const rc = await api('/api/receipts/verify', { method: 'POST' });
+      const checked = rc.checkedCount ?? rc.checked ?? 0;
       $('receiptChainStatus').className = 'mono ' + (rc.valid ? 'st-ok' : 'st-error');
       $('receiptChainStatus').textContent = rc.valid
-        ? 'VALID · ' + rc.checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
+        ? 'VALID · ' + checked + ' Ed25519-signed hash-chained execution receipt(s) verified'
         : 'TAMPER DETECTED · ' + (rc.reason || 'signature or chain hash mismatch');
-      toast(rc.valid ? 'Receipt chain verified (' + rc.checked + ')' : 'Receipt tamper detected!');
+      toast(rc.valid ? 'Receipt chain verified (' + checked + ')' : 'Receipt tamper detected!');
     } catch (err) { toast(err.message); }
   });
 
@@ -1171,8 +1173,8 @@ export const CONSOLE_JS = `(() => {
     const a1 = online[0] ? online[0].name + '@' + online[0].nodeAlias : 'route';
     const a2 = online[1] ? online[1].name + '@' + online[1].nodeAlias : a1;
     $('pipeSteps').value = JSON.stringify([
-      { name: 'Step 1 · Draft & Analyze', agent: a1, prompt: 'Solve and explain clearly:\n{{input}}' },
-      { name: 'Step 2 · Independent Critique & Polish', agent: a2, prompt: 'Critique and improve this draft:\n{{prev}}' },
+      { name: 'Step 1 · Draft & Analyze', agent: a1, prompt: 'Solve and explain clearly:\\n{{input}}' },
+      { name: 'Step 2 · Independent Critique & Polish', agent: a2, prompt: 'Critique and improve this draft:\\n{{prev}}' },
     ], null, 2);
   });
 

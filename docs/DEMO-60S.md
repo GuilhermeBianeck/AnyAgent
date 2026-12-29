@@ -1,6 +1,8 @@
 # 60-Second Multi-Vendor Demo
 
 > **"Call your GPU box's Ollama/ComfyUI + VPS's Codex + Mac Studio's Xcode MCP from Claude Code on your laptop — zero cloud, zero inbound ports, rug-pull pinned."**
+>
+> **Full 0-to-1 Video Walkthrough (2m 33s, 1080p + Voiceover):** Watch [`docs/demo/anyagent-walkthrough.mp4`](demo/anyagent-walkthrough.mp4) ([captions `.srt`](demo/anyagent-walkthrough.srt), [poster](demo/anyagent-poster.png)) for an end-to-end live demonstration fixing a Stripe webhook timestamp-replay vulnerability across a MacBook (`Node` worker) and a Linux GPU box (`1.9 MB` Rust `anyagent-worker-lite` at `< 3 MB` RSS) behind AnyAgent's MCP Tool-Poisoning Firewall, Reversible RAM Privacy Vault, Verified Git-Worktree Council, and Ed25519 Execution Receipts.
 
 ---
 

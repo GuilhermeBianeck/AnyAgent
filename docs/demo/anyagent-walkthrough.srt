@@ -1,0 +1,47 @@
+1
+00:00:00,000 --> 00:00:13,417
+Goal: Fix a Stripe webhook replay bug across a MacBook + Linux GPU box — with zero leaked secrets or poisoned MCP tools.
+
+2
+00:00:13,417 --> 00:00:26,246
+1. Install standalone binary in one command & run 'anyagent demo-security' (<20ms offline check).
+
+3
+00:00:26,246 --> 00:00:40,427
+2. Start Hub & pair MacBook + 1.9 MB Rust worker-lite (<3 MB RAM) over outbound mutual-Ed25519.
+
+4
+00:00:40,427 --> 00:00:51,541
+Embedded 15 KB Operator Console (:3030): live multi-machine topology, slot bars & Ed25519 Join QR.
+
+5
+00:00:51,541 --> 00:01:05,302
+3. Active MCP Firewall detects hidden Unicode Tags + <IMPORTANT> SSH exfil & auto-quarantines the tool.
+
+6
+00:01:05,302 --> 00:01:18,343
+4. Real bug in billing-service: negative timestamps bypass Stripe replay check (+ live keys in prompt).
+
+7
+00:01:18,343 --> 00:01:30,464
+PRIVACY_SHIELD=pseudonymize swaps secrets for __AA_VAULT_*__ tokens & rehydrates returned code in RAM.
+
+8
+00:01:30,464 --> 00:01:44,634
+Parallel isolated 'git worktree' sandboxes run 'node --test': ranked by deterministic PASS vs FAIL.
+
+9
+00:01:44,634 --> 00:01:55,031
+Inspect unified Git diff in Live Runs while main working tree stays spotless; apply verified fix.
+
+10
+00:01:55,031 --> 00:02:08,215
+5. Offline-verifiable Ed25519 hash-chained receipts ('anyagent ctl receipts verify') detect any log tamper.
+
+11
+00:02:08,215 --> 00:02:21,427
+Mint node-scoped tokens & 1-click configs for Claude Code, Cursor, Codex, Goose & ChatGPT (<1,300 tokens).
+
+12
+00:02:21,427 --> 00:02:33,463
+100% MIT Open Source · Install in 1 command -> 'anyagent quickstart' · github.com/GuilhermeBianeck/AnyAgent

@@ -16,6 +16,7 @@ import { testHubDir } from './helpers/isolate.js';
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import vm from 'node:vm';
 import { statSync } from 'node:fs';
 import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -269,6 +270,9 @@ test('P4.1 PWA assets serve with strict CSP/headers, zero CDN deps, <1.5MB gzipp
       const manifest = JSON.parse(body);
       assert.equal(manifest.display, 'standalone');
       assert.ok(Array.isArray(manifest.icons) && manifest.icons.length > 0);
+    }
+    if (p === '/app.js' || p === '/sw.js') {
+      assert.doesNotThrow(() => new vm.Script(body, { filename: p }), `${p} must be valid JavaScript syntax`);
     }
   }
 

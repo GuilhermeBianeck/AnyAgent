@@ -6,6 +6,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick Start</a> &middot;
+  <a href="docs/demo/anyagent-walkthrough.mp4">2m33s Video Walkthrough</a> &middot;
   <a href="#mcp-tools">MCP Tools</a> &middot;
   <a href="#management">Management</a> &middot;
   <a href="#configuration">Configuration</a> &middot;
@@ -31,6 +32,18 @@ Bridge your heterogeneous private hardware — **Mac (Apple Silicon) + Linux GPU
  Any MCP client        Console  ctl  Chat/ntfy
                        (:3030) (sock) (optional)
 ```
+
+<p align="center">
+  <a href="docs/demo/anyagent-walkthrough.mp4">
+    <img src="docs/demo/anyagent-poster.png" alt="Watch the 2m33s AnyAgent 0-to-1 Video Walkthrough" width="100%" />
+  </a>
+  <br />
+  <sub>
+    <strong>▶ <a href="docs/demo/anyagent-walkthrough.mp4">Watch the full 2m 33s 1080p walkthrough video (MP4 with voiceover)</a></strong>
+    &middot; <a href="docs/demo/anyagent-walkthrough.srt">Subtitles (.srt)</a>
+    &middot; Real split-hardware scenario: fixing a Stripe webhook replay bug across a MacBook + Linux Rust GPU worker without leaking secrets or trusting poisoned MCP tools.
+  </sub>
+</p>
 
 ### What AnyAgent Genuinely Offers That Claude, ChatGPT, Cursor, OpenRouter & LiteLLM Do Not
 
