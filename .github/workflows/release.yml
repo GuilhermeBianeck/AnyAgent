@@ -185,6 +185,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           REPO="$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          docker run --privileged --rm tonistiigi/binfmt --install all
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx create --use --name anyagent-builder || docker buildx use anyagent-builder
           docker buildx build --platform linux/amd64,linux/arm64 --push \

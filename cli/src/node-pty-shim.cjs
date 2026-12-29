@@ -175,8 +175,8 @@ function loadFromSea(name) {
 
   const nodePath = extractAsset(cacheDir, `${name}.node`, `${name}.node`, 0o600);
 
-  // spawn-helper is only needed for the main 'pty' addon on Unix.
-  if (name === 'pty' && process.platform !== 'win32') {
+  // spawn-helper is only built and used by node-pty on macOS (see binding.gyp OS=="mac").
+  if (name === 'pty' && process.platform === 'darwin') {
     try {
       // 0o700 — the binary needs the executable bit so posix_spawnp can run it.
       extractAsset(cacheDir, 'spawn-helper', 'spawn-helper', 0o700);

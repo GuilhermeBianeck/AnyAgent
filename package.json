@@ -1,6 +1,6 @@
 {
   "name": "anyagent-monorepo",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Self-hosted, privacy-first, model-agnostic multi-machine agent bridge (MCP 2026-07-28, A2A v1.0+, 4-driver workers, Python SDK).",
   "license": "MIT",

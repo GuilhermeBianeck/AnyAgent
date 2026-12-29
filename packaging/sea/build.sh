@@ -67,27 +67,43 @@ if [ ! -d worker/node_modules/node-pty ]; then
   (cd worker && npm ci --silent) || (cd worker && npm install --silent)
 fi
 
-# --- locate the node-pty prebuild directory for this target ---------------
-# On Unix we need two files: pty.node (addon) + spawn-helper (executable).
-# On Windows node-pty uses a different stack (not shipped via SEA yet).
-if [ -d "$REPO_ROOT/worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}" ]; then
-  PREBUILD_DIR_REL="worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}"
-elif [ -d "$REPO_ROOT/node_modules/node-pty/prebuilds/${OS}-${ARCH}" ]; then
-  PREBUILD_DIR_REL="node_modules/node-pty/prebuilds/${OS}-${ARCH}"
-else
-  PREBUILD_DIR_REL="worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}"
-fi
-PTY_PREBUILD_ABS="$(cd "$REPO_ROOT/$PREBUILD_DIR_REL" 2>/dev/null && pwd)/pty.node"
-SPAWN_HELPER_ABS="$(cd "$REPO_ROOT/$PREBUILD_DIR_REL" 2>/dev/null && pwd)/spawn-helper"
-if [ ! -f "$PTY_PREBUILD_ABS" ] || [ ! -f "$SPAWN_HELPER_ABS" ]; then
-  echo "node-pty prebuild missing for $OS-$ARCH." >&2
-  echo "Looked in: $PREBUILD_DIR_REL" >&2
-  echo "Available:" >&2
-  ls "$REPO_ROOT/worker/node_modules/node-pty/prebuilds/" 2>&1 | sed 's/^/  /' >&2
+# --- locate node-pty native addon (and macOS-only spawn-helper) ------------
+# macOS ships prebuilds/<os>-<arch>/{pty.node,spawn-helper}; Linux compiles
+# build/Release/pty.node via node-gyp during `npm ci` and has no spawn-helper
+# (Linux pty.cc calls forkpty() directly; see node-pty binding.gyp).
+PTY_PREBUILD_ABS=""
+for candidate in \
+  "$REPO_ROOT/worker/node_modules/node-pty/prebuilds/${OS}-${ARCH}/pty.node" \
+  "$REPO_ROOT/worker/node_modules/node-pty/build/Release/pty.node" \
+  "$REPO_ROOT/node_modules/node-pty/prebuilds/${OS}-${ARCH}/pty.node" \
+  "$REPO_ROOT/node_modules/node-pty/build/Release/pty.node"; do
+  if [ -f "$candidate" ]; then
+    PTY_PREBUILD_ABS="$candidate"
+    break
+  fi
+done
+
+if [ -z "$PTY_PREBUILD_ABS" ] || [ ! -f "$PTY_PREBUILD_ABS" ]; then
+  echo "node-pty native addon (pty.node) missing for $OS-$ARCH." >&2
   exit 1
 fi
-echo -e "${GREEN}✓${NC} pty.node prebuild: ${DIM}$PTY_PREBUILD_ABS${NC}"
-echo -e "${GREEN}✓${NC} spawn-helper:      ${DIM}$SPAWN_HELPER_ABS${NC}"
+echo -e "${GREEN}✓${NC} pty.node:          ${DIM}$PTY_PREBUILD_ABS${NC}"
+
+SPAWN_HELPER_ABS=""
+PTY_DIR="$(dirname "$PTY_PREBUILD_ABS")"
+if [ -f "$PTY_DIR/spawn-helper" ]; then
+  SPAWN_HELPER_ABS="$PTY_DIR/spawn-helper"
+elif [ -f "$REPO_ROOT/worker/node_modules/node-pty/build/Release/spawn-helper" ]; then
+  SPAWN_HELPER_ABS="$REPO_ROOT/worker/node_modules/node-pty/build/Release/spawn-helper"
+fi
+
+if [ "$OS" = "darwin" ]; then
+  if [ -z "$SPAWN_HELPER_ABS" ] || [ ! -f "$SPAWN_HELPER_ABS" ]; then
+    echo "macOS spawn-helper missing alongside $PTY_PREBUILD_ABS." >&2
+    exit 1
+  fi
+  echo -e "${GREEN}✓${NC} spawn-helper:      ${DIM}$SPAWN_HELPER_ABS${NC}"
+fi
 
 # --- 1. typecheck cli (catch type errors before bundle) ----------------------
 echo -e "${DIM}typecheck cli...${NC}"
@@ -118,6 +134,10 @@ echo -e "${GREEN}✓${NC} cedar_wasm_bg.wasm: ${DIM}$CEDAR_WASM_ABS${NC}"
 # We keep the tracked sea-config.json minimal; this generated file lives in
 # build/ and is gitignored.
 GEN_CONFIG="$SCRIPT_DIR/build/sea-config.generated.json"
+SPAWN_HELPER_JSON_LINE=""
+if [ -n "$SPAWN_HELPER_ABS" ] && [ -f "$SPAWN_HELPER_ABS" ]; then
+  SPAWN_HELPER_JSON_LINE="    \"spawn-helper\": \"$SPAWN_HELPER_ABS\","
+fi
 cat > "$GEN_CONFIG" <<EOF
 {
   "main": "main.cjs",
@@ -127,7 +147,7 @@ cat > "$GEN_CONFIG" <<EOF
   "useCodeCache": true,
   "assets": {
     "pty.node": "$PTY_PREBUILD_ABS",
-    "spawn-helper": "$SPAWN_HELPER_ABS",
+$SPAWN_HELPER_JSON_LINE
     "cedar_wasm_bg.wasm": "$CEDAR_WASM_ABS"
   }
 }
