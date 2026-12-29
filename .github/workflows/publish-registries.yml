@@ -1,0 +1,111 @@
+name: publish-registries
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: "OCI / release version tag (e.g. v1.1.0)"
+        required: false
+        default: "v1.1.0"
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  packages: write
+  id-token: write
+
+jobs:
+  mcp-registry:
+    name: Official MCP Registry (GHCR OCI + GitHub OIDC)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build and push OCI-labeled Hub image to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_LOWER: ${{ github.repository }}
+          RAW_TAG: ${{ inputs.version_tag || github.ref_name }}
+        run: |
+          TAG="$RAW_TAG"
+          if [[ "$TAG" != v* ]]; then TAG="v1.1.0"; fi
+          REPO="$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
+          docker run --privileged --rm tonistiigi/binfmt --install all
+          echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker buildx create --use --name anyagent-reg-builder || docker buildx use anyagent-reg-builder
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --label "io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
+            --annotation "index:io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
+            --annotation "manifest:io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
+            -t "ghcr.io/${REPO}/hub:${TAG}" \
+            -t "ghcr.io/${REPO}/hub:latest" \
+            ./hub
+
+      - name: Validate & publish server.json via GitHub OIDC
+        run: |
+          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
+          chmod +x ./mcp-publisher
+          ./mcp-publisher validate
+          ./mcp-publisher login github-oidc
+          ./mcp-publisher publish --skip-existing
+
+  pypi:
+    name: PyPI (anyagent-worker via Trusted Publishing or PYPI_API_TOKEN)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build Python sdist and wheel
+        run: |
+          pip install --quiet build
+          python3 -m build python-sdk --outdir dist-pypi
+          ls -lh dist-pypi
+
+      - name: Publish to PyPI (OIDC Trusted Publishing / Token)
+        uses: pypa/gh-action-pypi-publish@ed0c53931b1dc9bd32cbe73a98c7f6766f8a527e # release/v1
+        with:
+          packages-dir: dist-pypi
+          password: ${{ secrets.PYPI_API_TOKEN }}
+          skip-existing: true
+
+  npm:
+    name: npm (@guilhermebianeck/anyagent-sdk via Trusted Publishing or NPM_TOKEN)
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node 22 for npmjs.org
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22.x'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Build & publish @guilhermebianeck/anyagent-sdk
+        working-directory: sdk
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          npm ci
+          npm run build
+          # Rewrite public package scope cleanly at publish time without altering internal workspace lockfiles
+          node -e '
+            const fs = require("fs");
+            const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            p.name = "@guilhermebianeck/anyagent-sdk";
+            p.license = "MIT";
+            p.description = "TypeScript Worker SDK for AnyAgent Protocol v3 (mutual Ed25519, zero inbound ports)";
+            p.repository = { type: "git", url: "git+https://github.com/GuilhermeBianeck/AnyAgent.git", directory: "sdk" };
+            p.publishConfig = { access: "public" };
+            p.files = ["dist", "README.md"];
+            fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
+          '
+          npm publish --provenance --access public

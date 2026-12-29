@@ -18,6 +18,7 @@
   <img src="https://img.shields.io/badge/node-%3E%3D22.5-brightgreen" alt="Node.js >= 22.5" />
   <img src="https://img.shields.io/badge/rust-worker--lite%20%3C3MB-DEA584" alt="Rust Worker-Lite <3 MB RSS" />
   <img src="https://img.shields.io/badge/MCP-Streamable%20HTTP-purple" alt="MCP Compatible" />
+  <a href="https://glama.ai/mcp/servers/GuilhermeBianeck/AnyAgent"><img src="https://glama.ai/mcp/servers/GuilhermeBianeck/AnyAgent/badges/score.svg" alt="AnyAgent MCP Server on Glama" /></a>
 </p>
 
 ---
@@ -56,6 +57,8 @@
   5. **Offline-Verifiable Ed25519 Execution Receipts:** Every dispatch, policy denial, and output hash is recorded in an Ed25519-signed hash-chained receipt (`anyagent ctl receipts verify`).
 
 > Full competitive analysis: [`docs/REALITY-CHECK-2026-12.md`](docs/REALITY-CHECK-2026-12.md).
+>
+> **Try & Inspect AnyAgent on Glama:** Browse AnyAgent's MCP tool definitions, check its quality score on [Glama (`GuilhermeBianeck/AnyAgent`)](https://glama.ai/mcp/servers/GuilhermeBianeck/AnyAgent), or test the Streamable HTTP endpoint interactively with the [Glama MCP Inspector](https://glama.ai/mcp/inspector).
 
 ---
 
