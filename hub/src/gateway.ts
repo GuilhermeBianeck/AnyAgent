@@ -21,6 +21,7 @@ import {
   getDefaultAgentByChatId,
   deleteDefaultAgentByChatId,
   updateTaskStatus,
+  updateNodeRoutingMetadata,
   getRunningTasksByNodeId,
   getTask,
   getTaskByExecutionId,
@@ -30,7 +31,7 @@ import { escapeHtml } from './format.js';
 import { emit as emitEvent } from './events.js';
 import { eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
-import { rehydrateVaultOutput } from './privacy-shield.js';
+import { clearStashedRawIntent, rehydrateVaultOutput } from './privacy-shield.js';
 import { issueExecutionReceipt } from './receipts.js';
 import { processDeclaration, MAX_AGENTS_PER_NODE } from './declare.js';
 import { incReconnect, incAuthFailure, setWorkersOnline } from './metrics.js';
@@ -57,9 +58,11 @@ interface WorkerSession {
   wsId: string;
   nodeId?: string;
   authenticated: boolean;
+  protocolVersion?: number;
   challenge?: string;
   heartbeatTimer?: ReturnType<typeof setInterval>;
   authTimer?: ReturnType<typeof setTimeout>;
+  pairExpiryTimer?: ReturnType<typeof setTimeout>;
   pongReceived?: boolean;
   remoteAddress?: string;
   hasProxyHeaders?: boolean;
@@ -246,7 +249,16 @@ export function sendSpawn(
   args: string[] = [],
   taskId?: string,
   context?: string,
-  opts?: { agentName?: string; interactive?: boolean; executionId?: string; toolArgs?: Record<string, unknown>; cwd?: string; worktree?: boolean; verifyCmd?: string },
+  opts?: {
+    agentName?: string;
+    interactive?: boolean;
+    executionId?: string;
+    toolArgs?: Record<string, unknown>;
+    cwd?: string;
+    worktree?: boolean;
+    verifyCmd?: string | string[];
+    basePatch?: string;
+  },
 ): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
@@ -266,12 +278,17 @@ export function sendSpawn(
     toolArgs: opts?.toolArgs,
     ...(opts?.cwd ? { cwd: opts.cwd } : {}),
     ...(opts?.worktree ? { worktree: true } : {}),
-    ...(opts?.verifyCmd ? { verifyCmd: opts.verifyCmd } : {}),
+    ...(opts?.verifyCmd !== undefined && (Array.isArray(opts.verifyCmd) ? opts.verifyCmd.length > 0 : Boolean(opts.verifyCmd))
+      ? { verifyCmd: opts.verifyCmd }
+      : {}),
+    ...(opts?.basePatch ? { basePatch: opts.basePatch } : {}),
     interactive: opts?.interactive,
   };
   sendJson(session.ws, makeRpc('spawn', msg));
   return true;
 }
+
+export const spawnTask = sendSpawn;
 
 /**
  * Synchronously terminate and purge a revoked worker's live WebSocket so it
@@ -333,12 +350,22 @@ export function getActiveSessionByChatId(chatId: number): ActiveSession | undefi
   return { nodeId: row.node_id, chatId: row.chat_id, agentName: row.agent_name ?? undefined };
 }
 
-export function sendTtyInput(nodeId: string, data: string): boolean {
+export function sendTtyInput(nodeId: string, data: string, taskId?: string): boolean {
   const id = nodeMap.get(nodeId);
   if (!id) return false;
   const session = sessions.get(id);
   if (!session?.authenticated) return false;
-  session.ws.send(Buffer.from(data), { binary: true });
+  if (taskId || (session.protocolVersion ?? 0) >= 3) {
+    const taskRow = taskId ? getTask(taskId) : undefined;
+    const executionId = taskRow?.execution_id ?? undefined;
+    sendJson(session.ws, makeRpc('stdin', {
+      data,
+      ...(taskId ? { taskId } : {}),
+      ...(executionId ? { executionId } : {}),
+    }));
+  } else {
+    session.ws.send(Buffer.from(data), { binary: true });
+  }
   touchSession(nodeId);
   return true;
 }
@@ -567,6 +594,7 @@ export function createGateway(
     ws.on('close', () => {
       if (session.heartbeatTimer) clearInterval(session.heartbeatTimer);
       if (session.authTimer) clearTimeout(session.authTimer);
+      if (session.pairExpiryTimer) clearTimeout(session.pairExpiryTimer);
       pendingPairs.delete(connId);
       if (session.nodeId) {
         const disconnectedNodeId = session.nodeId;
@@ -706,16 +734,24 @@ async function handleMessage(
         name: cleanName,
         description: cleanDesc,
         clientNonce: typeof params.clientNonce === 'string' && params.clientNonce.length <= 128 ? params.clientNonce : undefined,
+        remoteAddress: session.remoteAddress,
+        requestedAt: new Date().toISOString(),
       });
       deletePairCode(params.code);
 
-      // Auto-approve only for direct loopback connections with no proxy headers (V10).
-      const autoApprove =
+      // Valid single-use operator-minted pair_codes (`createJoinOffer` / `insertPairCode`)
+      // ARE explicit operator authorization (like `tailscale up --auth-key`), so
+      // auto-approve immediately on any interface (loopback, LAN, Tailscale, WAN)
+      // unless manual approval was explicitly requested (`auto_approve === 0` or
+      // `PAIR_REQUIRE_MANUAL_APPROVAL=1`).
+      const operatorCodeAutoApprove =
+        codeRow.auto_approve !== 0 && process.env.PAIR_REQUIRE_MANUAL_APPROVAL !== '1';
+      const loopbackAutoApprove =
         process.env.AUTO_APPROVE_LOOPBACK === '1' &&
         isStrictLoopbackAddr(session.remoteAddress) &&
         !session.hasProxyHeaders;
-      if (autoApprove) {
-        console.log(`[gateway] Auto-approving loopback pairing for ${cleanName || connId.slice(0, 8)}`);
+      if (operatorCodeAutoApprove || loopbackAutoApprove) {
+        console.log(`[gateway] Auto-approving operator-authorized pairing for ${cleanName || connId.slice(0, 8)} (${session.remoteAddress ?? 'remote'})`);
         const nodeId = approvePair(connId);
         if (!nodeId) {
           sendJson(session.ws, makeError(req.id, -32002, 'Auto-approve failed'));
@@ -723,14 +759,20 @@ async function handleMessage(
         break;
       }
 
-      // Notify management interface(s) about the pairing request
-      if (pairingRequestCallbacks.length > 0) {
-        for (const cb of pairingRequestCallbacks) cb(connId, cleanName, cleanDesc);
-      } else {
-        console.warn('[gateway] Pairing request received but no management interface registered');
-        sendJson(session.ws, makeError(req.id, -32002, 'No management interface available'));
-        pendingPairs.delete(connId);
+      // Interactive/manual pairing queue: notify any registered TTY/Telegram listeners
+      // AND hold cleanly in `pendingPairs` for `admin.sock` (`/v1/pair/pending`,
+      // `/v1/pair/decide`) and Operator Console — NEVER fail with -32002 on headless Hubs!
+      session.pairExpiryTimer = setTimeout(() => {
+        if (pendingPairs.has(connId)) {
+          rejectPair(connId);
+        }
+      }, 10 * 60_000);
+      session.pairExpiryTimer.unref();
+
+      for (const cb of pairingRequestCallbacks) {
+        try { cb(connId, cleanName, cleanDesc); } catch { /* isolate */ }
       }
+      console.log(`[gateway] Queued pending manual pairing request ${connId} (${cleanName || 'unnamed'})`);
       break;
     }
 
@@ -983,14 +1025,36 @@ async function handleMessage(
       if (taskForOutput.status !== 'running') {
         break;
       }
-      // Update task status based on output type (cap text size to MAX_RESULT_BYTES)
+      // Update task status based on output type (cap text size to MAX_RESULT_BYTES, keep worktree_diff uncapped)
       if (params.type === 'result') {
-        const payload = params.payload as { text?: string };
-        const rawText = truncateText(typeof payload.text === 'string' ? payload.text : '');
+        const payload = params.payload as { text?: string; worktreeDiff?: string; diff?: string };
+        const fullText = typeof payload.text === 'string' ? payload.text : '';
+        let extractedDiff =
+          typeof payload.worktreeDiff === 'string' && payload.worktreeDiff.length > 0
+            ? payload.worktreeDiff
+            : typeof payload.diff === 'string' && payload.diff.length > 0
+              ? payload.diff
+              : '';
+        if (!extractedDiff && fullText.includes('[WORKTREE DIFF')) {
+          const wtMatch = fullText.match(/\[WORKTREE DIFF[^\]]*\]\r?\n([\s\S]+)$/);
+          if (wtMatch?.[1]) {
+            extractedDiff = wtMatch[1].trimEnd();
+          }
+        }
+        const MAX_DIFF_BYTES = 16 * 1024 * 1024;
+        if (extractedDiff.length > MAX_DIFF_BYTES) {
+          extractedDiff = extractedDiff.slice(0, MAX_DIFF_BYTES);
+        }
+        const rehydratedDiff = extractedDiff ? rehydrateVaultOutput(params.taskId, extractedDiff, false) : '';
+        const rawText = truncateText(fullText);
         const text = rehydrateVaultOutput(params.taskId, rawText, true);
+        clearStashedRawIntent(params.taskId);
         taskTtyCapture.delete(params.taskId);
         markCompletedByOutput(params.taskId);
-        updateTaskStatus(params.taskId, 'complete', { result_summary: text });
+        updateTaskStatus(params.taskId, 'complete', {
+          result_summary: text,
+          ...(rehydratedDiff ? { worktree_diff: rehydratedDiff } : {}),
+        });
         try {
           issueExecutionReceipt({
             taskId: params.taskId,
@@ -1007,6 +1071,7 @@ async function handleMessage(
       } else if (params.type === 'error') {
         const payload = params.payload as { message?: string };
         const message = truncateText(typeof payload.message === 'string' ? payload.message : 'Unknown error', 4096);
+        clearStashedRawIntent(params.taskId);
         taskTtyCapture.delete(params.taskId);
         markCompletedByOutput(params.taskId);
         updateTaskStatus(params.taskId, 'failed', { error: message });
@@ -1073,8 +1138,16 @@ async function handleMessage(
       }
       // Sanitize + apply to the registry (declare.ts). Rejected or cleaned
       // agents are reported back so the worker operator sees why.
-      const outcome = processDeclaration(session.nodeId, params);
       const pv = params.protocolVersion ?? 1;
+      session.protocolVersion = pv;
+      if (params.platform || Array.isArray(params.allowedCwds) || (params.projects && typeof params.projects === 'object')) {
+        updateNodeRoutingMetadata(session.nodeId, {
+          platform: params.platform,
+          allowedCwds: params.allowedCwds,
+          projects: params.projects,
+        });
+      }
+      const outcome = processDeclaration(session.nodeId, params);
       console.log(`[gateway] Node ${session.nodeId} declared ${outcome.accepted.length} agent(s), protocol v${pv}`);
 
       sendJson(session.ws, makeResult(req.id, {
@@ -1104,6 +1177,7 @@ export function approvePair(connId: string): string | null {
   const session = sessions.get(connId);
   if (session) {
     if (session.authTimer) clearTimeout(session.authTimer);
+    if (session.pairExpiryTimer) clearTimeout(session.pairExpiryTimer);
     session.nodeId = nodeId;
     session.authenticated = true;
     nodeMap.set(nodeId, connId);
@@ -1134,7 +1208,50 @@ export function rejectPair(connId: string): void {
   pendingPairs.delete(connId);
   const session = sessions.get(connId);
   if (session) {
+    if (session.pairExpiryTimer) clearTimeout(session.pairExpiryTimer);
     sendJson(session.ws, makeRpc('pair_result', { success: false, error: 'Rejected by admin' }));
     session.ws.close();
   }
+}
+
+export interface PendingPairingSummary {
+  requestId: string;
+  connId: string;
+  name: string;
+  description: string;
+  publicKeyFingerprint: string;
+  remoteAddress?: string;
+  requestedAt: string;
+}
+
+export function listPendingPairings(): PendingPairingSummary[] {
+  const list: PendingPairingSummary[] = [];
+  for (const [connId, p] of pendingPairs.entries()) {
+    const fp = createHash('sha256').update(Buffer.from(p.publicKey, 'hex')).digest('hex').slice(0, 16);
+    list.push({
+      requestId: connId,
+      connId,
+      name: p.name ?? '',
+      description: p.description ?? '',
+      publicKeyFingerprint: fp,
+      remoteAddress: p.remoteAddress,
+      requestedAt: p.requestedAt ?? new Date().toISOString(),
+    });
+  }
+  return list;
+}
+
+export function decidePendingPairing(
+  requestId: string,
+  approved: boolean,
+): { ok: boolean; requestId: string; approved: boolean; nodeId?: string } {
+  if (!pendingPairs.has(requestId)) {
+    return { ok: false, requestId, approved };
+  }
+  if (approved) {
+    const nodeId = approvePair(requestId);
+    return { ok: Boolean(nodeId), requestId, approved: true, ...(nodeId ? { nodeId } : {}) };
+  }
+  rejectPair(requestId);
+  return { ok: true, requestId, approved: false };
 }

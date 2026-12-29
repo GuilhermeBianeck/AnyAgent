@@ -7,7 +7,7 @@ agents:
   - name: goose
     driver: exec
     binary: goose
-    args: ["run", "--no-session", "-t"]
+    args: ["run", "--no-session", "--text", "{{prompt}}"]
     parser: plain
     description: Goose developer agent CLI
     capabilities: [coding, automation, research]

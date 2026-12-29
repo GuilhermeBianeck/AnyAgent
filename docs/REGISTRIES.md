@@ -14,8 +14,8 @@ AnyAgent ships machine-readable discovery artifacts ready for every major MCP re
 ## Pre-Release Verification Checklist
 
 ```bash
-# 1. Verify all 5 Node packages, prod audits, Python SDK live E2E, and signed recipes
-npm run verify
+# 1. Verify all Node packages, prod audits, Rust worker-lite, Python SDK live E2E, and signed recipes
+npm run verify:all
 
 # 2. Verify live Hub discovery endpoints
 curl -s http://127.0.0.1:3000/.well-known/mcp/server-card.json | jq .

@@ -198,15 +198,21 @@ function loadFromSea(name) {
 
 function loadFromDisk(name) {
   // Reproduces node-pty's original search order for when the shim runs outside
-  // SEA context (e.g., `node dist/main.cjs` during local dev).
+  // SEA context (e.g., `node dist/main.cjs` or `node packaging/sea/build/main.cjs` during local dev).
   const dirs = ['build/Release', 'build/Debug', `prebuilds/${process.platform}-${process.arch}`];
-  const relatives = ['..', '.'];
+  const relatives = [
+    '..',
+    '.',
+    path.resolve(__dirname, '../../../worker/node_modules/node-pty'),
+    path.resolve(__dirname, '../../worker/node_modules/node-pty'),
+    path.resolve(__dirname, '../worker/node_modules/node-pty'),
+  ];
   let lastError;
   for (const d of dirs) {
     for (const r of relatives) {
-      const dir = r + '/' + d + '/';
+      const dir = path.isAbsolute(r) ? path.join(r, d) + path.sep : r + '/' + d + '/';
       try {
-        return { dir, module: require(dir + '/' + name + '.node') };
+        return { dir, module: require(path.join(dir, name + '.node')) };
       } catch (e) {
         lastError = e;
       }

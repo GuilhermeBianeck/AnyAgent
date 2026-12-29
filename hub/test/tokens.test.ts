@@ -53,21 +53,22 @@ test('admin token sees every tool', async () => {
   assert.deepEqual(await toolNames('admin-secret'), [
     'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop', 'anyagent_context',
     'anyagent_list_agents', 'anyagent_memory', 'anyagent_orchestrate', 'anyagent_route',
-    'anyagent_shell', 'anyagent_shell_gpu', 'anyagent_task_cancel', 'anyagent_task_status',
+    'anyagent_shell', 'anyagent_shell_gpu', 'anyagent_task_cancel', 'anyagent_task_input', 'anyagent_task_status',
   ]);
 });
 
 test('a name@alias token gets only that explicit tool — no short form or operator context by default', async () => {
   assert.deepEqual(await toolNames(laptopOnly), [
     'anyagent_claude_laptop', 'anyagent_list_agents', 'anyagent_orchestrate', 'anyagent_route',
-    'anyagent_task_cancel', 'anyagent_task_status',
+    'anyagent_task_cancel', 'anyagent_task_input', 'anyagent_task_status',
   ]);
 });
 
 test('a bare-name token gets the short form and every machine for that name', async () => {
   assert.deepEqual(await toolNames(claudeAny), [
     'anyagent_claude', 'anyagent_claude_gpu', 'anyagent_claude_laptop',
-    'anyagent_list_agents', 'anyagent_orchestrate', 'anyagent_route', 'anyagent_task_cancel', 'anyagent_task_status',
+    'anyagent_list_agents', 'anyagent_orchestrate', 'anyagent_route',
+    'anyagent_task_cancel', 'anyagent_task_input', 'anyagent_task_status',
   ]);
 });
 

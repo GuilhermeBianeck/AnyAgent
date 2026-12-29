@@ -15,12 +15,12 @@
  */
 
 import {
-  getAllAgents, getNodeById, getQueuedTasksByNodeId, nodeDisplayAlias,
+  getAllAgents, getHubKv, getNodeById, getQueuedTasksByNodeId, nodeDisplayAlias,
 } from './db.js';
 import { isNodeOnline } from './gateway.js';
 import { scheduler } from './scheduler.js';
 import { eventBus } from './event-bus.js';
-import type { AgentRow, RoutingMethod } from './types.js';
+import type { AgentRow, NodeRow, RoutingMethod } from './types.js';
 
 const MAX_QUEUE_DEPTH = () => parseInt(process.env.MAX_QUEUE_DEPTH ?? '3', 10) || 3;
 
@@ -188,6 +188,208 @@ eventBus.on('task.state_changed', (evt) => {
 });
 
 // ---------------------------------------------------------------------------
+// Logical Project Path Mapping & `cwd`-Aware Node Compatibility
+// ---------------------------------------------------------------------------
+
+type ProjectMapConfig = Record<string, string | Record<string, string>>;
+
+function loadProjectMap(): ProjectMapConfig {
+  const raw = process.env.ANYAGENT_PROJECT_MAP?.trim() || getHubKv('project_map')?.trim() || '';
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      return parsed as ProjectMapConfig;
+    }
+  } catch { /* ignore malformed JSON */ }
+  return {};
+}
+
+function parseNodeAllowedCwds(node: NodeRow | undefined): string[] {
+  if (!node?.allowed_cwds) return [];
+  try {
+    const arr = JSON.parse(node.allowed_cwds);
+    return Array.isArray(arr) ? arr.filter((s): s is string => typeof s === 'string' && s.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+function parseNodeProjects(node: NodeRow | undefined): Record<string, string> {
+  if (!node?.projects_json) return {};
+  try {
+    const obj = JSON.parse(node.projects_json);
+    return obj && typeof obj === 'object' && !Array.isArray(obj) ? (obj as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function inferNodePlatform(node: NodeRow | undefined, alias: string): 'darwin' | 'linux' | 'win32' | undefined {
+  const explicit = (node?.platform ?? '').trim().toLowerCase();
+  if (explicit === 'darwin' || explicit === 'macos' || explicit === 'osx') return 'darwin';
+  if (explicit === 'linux') return 'linux';
+  if (explicit === 'win32' || explicit === 'windows') return 'win32';
+  const hay = `${alias} ${node?.name ?? ''} ${node?.description ?? ''}`.toLowerCase();
+  if (/\b(?:mac|macbook|macos|darwin|osx|imac|mac_pro|mac-pro|mac_studio|mac-studio|mac_mini|mac-mini|mac_laptop|mac-laptop)\b/.test(hay)) {
+    return 'darwin';
+  }
+  if (/\b(?:linux|ubuntu|debian|fedora|rhel|centos|nixos|arch|alpine)\b/.test(hay)) {
+    return 'linux';
+  }
+  if (/\b(?:win32|windows|wsl2?)\b/.test(hay) && !/\blinux\b/.test(hay)) {
+    return 'win32';
+  }
+  return undefined;
+}
+
+function lookupLogicalProjectForNode(
+  projectKey: string,
+  node: NodeRow | undefined,
+  alias: string,
+  projectMap: ProjectMapConfig,
+): { mappedPath?: string; explicitlyExcluded?: boolean } {
+  const key = projectKey.trim();
+  if (!key) return {};
+
+  const nodeProjects = parseNodeProjects(node);
+  if (nodeProjects[key]) {
+    return { mappedPath: nodeProjects[key] };
+  }
+
+  const entry = projectMap[key];
+  if (typeof entry === 'string' && entry.trim()) {
+    return { mappedPath: entry.trim() };
+  }
+  if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+    const normAlias = alias.toLowerCase().replace(/[-_]+/g, '_');
+    for (const [k, v] of Object.entries(entry)) {
+      if (k === '*') continue;
+      if (k === node?.node_id || k.toLowerCase() === alias.toLowerCase() || k.toLowerCase().replace(/[-_]+/g, '_') === normAlias) {
+        if (typeof v === 'string' && v.trim()) return { mappedPath: v.trim() };
+      }
+    }
+    if (typeof entry['*'] === 'string' && entry['*'].trim()) {
+      return { mappedPath: entry['*'].trim() };
+    }
+    return { explicitlyExcluded: true };
+  }
+
+  // Fallback: match logical project name against basename of worker's declared `allowedCwds`
+  const allowedCwds = parseNodeAllowedCwds(node);
+  const hit = allowedCwds.find((dir) => {
+    const clean = dir.replace(/[\\/]+$/, '');
+    const base = clean.split(/[\\/]/).pop() ?? '';
+    return base.toLowerCase() === key.toLowerCase();
+  });
+  if (hit) return { mappedPath: hit };
+
+  return {};
+}
+
+function extractLogicalProjectKey(rawCwd?: string, project?: string): string | undefined {
+  const c = rawCwd?.trim() ?? '';
+  if (c.startsWith('project:')) return c.slice('project:'.length).trim() || undefined;
+  if (c.startsWith('@') && !c.includes('/') && !c.includes('\\')) return c.slice(1).trim() || undefined;
+  if (c && !c.startsWith('/') && !c.startsWith('~') && !c.startsWith('.') && !/^[A-Za-z]:[\\/]/.test(c) && !c.includes('/') && !c.includes('\\')) {
+    return c;
+  }
+  if (!c && project?.trim()) return project.trim();
+  return undefined;
+}
+
+/**
+ * Resolve a caller's `cwd` (or logical `project` name via `ANYAGENT_PROJECT_MAP` /
+ * worker `allowedCwds`) to the concrete filesystem path on `nodeId`.
+ */
+export function resolveNodeCwd(rawCwd: string | undefined, nodeId: string, project?: string): string | undefined {
+  const node = getNodeById(nodeId);
+  const alias = node ? nodeDisplayAlias(node) : nodeId.replace(/^node_/, '').slice(0, 8);
+  const projectMap = loadProjectMap();
+  const logicalKey = extractLogicalProjectKey(rawCwd, project);
+  if (logicalKey) {
+    const found = lookupLogicalProjectForNode(logicalKey, node, alias, projectMap);
+    if (found.mappedPath) return found.mappedPath;
+  }
+  return rawCwd?.trim() || undefined;
+}
+
+export function evaluateCwdCompatibility(
+  nodeId: string,
+  cwd?: string,
+  project?: string,
+): { compatible: boolean; scoreDelta: number; reason?: string } {
+  const trimmedCwd = cwd?.trim() ?? '';
+  const trimmedProj = project?.trim() ?? '';
+  if (!trimmedCwd && !trimmedProj) {
+    return { compatible: true, scoreDelta: 0 };
+  }
+
+  const node = getNodeById(nodeId);
+  const alias = node ? nodeDisplayAlias(node) : nodeId.replace(/^node_/, '').slice(0, 8);
+  const projectMap = loadProjectMap();
+
+  const logicalKey = extractLogicalProjectKey(trimmedCwd || undefined, trimmedProj || undefined);
+  if (logicalKey) {
+    const projLookup = lookupLogicalProjectForNode(logicalKey, node, alias, projectMap);
+    if (projLookup.mappedPath) {
+      return { compatible: true, scoreDelta: 25, reason: `project "${logicalKey}" mapped on ${alias}` };
+    }
+    if (projLookup.explicitlyExcluded) {
+      return { compatible: false, scoreDelta: -60, reason: `project "${logicalKey}" not mapped on ${alias}` };
+    }
+  }
+
+  if (!trimmedCwd) {
+    return { compatible: true, scoreDelta: 0 };
+  }
+
+  const effectivePath = logicalKey
+    ? (lookupLogicalProjectForNode(logicalKey, node, alias, projectMap).mappedPath ?? trimmedCwd)
+    : trimmedCwd;
+
+  // 1. Check declared worker `allowedCwds` prefixes when present
+  const allowedCwds = parseNodeAllowedCwds(node);
+  if (allowedCwds.length > 0 && (effectivePath.startsWith('/') || effectivePath.startsWith('~') || /^[A-Za-z]:[\\/]/.test(effectivePath))) {
+    const normTarget = effectivePath.replace(/\/+$/, '');
+    const withinAllowed = allowedCwds.some((root) => {
+      const normRoot = root.replace(/\/+$/, '');
+      return normTarget === normRoot || normTarget.startsWith(`${normRoot}/`) || normTarget.startsWith(`${normRoot}\\`);
+    });
+    if (withinAllowed) {
+      return { compatible: true, scoreDelta: 25, reason: `cwd allowed on ${alias}` };
+    }
+    return { compatible: false, scoreDelta: -80, reason: `cwd outside allowedCwds on ${alias}` };
+  }
+
+  // 2. Check OS path-convention compatibility (`/Users/...` macOS vs `/home/...` Linux vs `C:\...` Windows)
+  const platform = inferNodePlatform(node, alias);
+  if (platform) {
+    const isMacPath = /^\/(?:Users|Volumes|Applications|Library)\//.test(effectivePath);
+    const isLinuxHomePath = /^\/home\//.test(effectivePath);
+    const isWinPath = /^[A-Za-z]:[\\/]/.test(effectivePath);
+
+    if (isMacPath) {
+      return platform === 'darwin'
+        ? { compatible: true, scoreDelta: 20, reason: `macOS path matches ${alias}` }
+        : { compatible: false, scoreDelta: -60, reason: `macOS path incompatible with ${platform} node ${alias}` };
+    }
+    if (isLinuxHomePath) {
+      return platform === 'linux'
+        ? { compatible: true, scoreDelta: 20, reason: `Linux path matches ${alias}` }
+        : { compatible: false, scoreDelta: -60, reason: `Linux path incompatible with ${platform} node ${alias}` };
+    }
+    if (isWinPath) {
+      return platform === 'win32'
+        ? { compatible: true, scoreDelta: 20, reason: `Windows path matches ${alias}` }
+        : { compatible: false, scoreDelta: -60, reason: `Windows path incompatible with ${platform} node ${alias}` };
+    }
+  }
+
+  return { compatible: true, scoreDelta: 0 };
+}
+
+// ---------------------------------------------------------------------------
 // 3-Stage Hybrid Router
 // ---------------------------------------------------------------------------
 
@@ -307,6 +509,7 @@ function prepareCandidate(agent: AgentRow): PreparedCandidate {
 export function routeIntent(
   intent: string,
   allow?: (agent: AgentRow) => boolean,
+  opts?: { cwd?: string; project?: string },
 ): HybridRoutingResult {
   // Stage 1 — Hard Eligibility
   const allAllowed = getAllAgents().filter(a => !allow || allow(a));
@@ -321,9 +524,19 @@ export function routeIntent(
   }
 
   const preparedAll = onlineAgents.map(prepareCandidate);
+  // Filter out cwd-incompatible nodes when at least one cwd-compatible online node exists!
+  const cwdChecks = new Map<string, ReturnType<typeof evaluateCwdCompatibility>>();
+  for (const c of preparedAll) {
+    if (!cwdChecks.has(c.agent.node_id)) {
+      cwdChecks.set(c.agent.node_id, evaluateCwdCompatibility(c.agent.node_id, opts?.cwd, opts?.project));
+    }
+  }
+  const cwdCompatible = preparedAll.filter(c => cwdChecks.get(c.agent.node_id)?.compatible !== false);
+  const cwdFilteredPool = cwdCompatible.length > 0 ? cwdCompatible : preparedAll;
+
   const maxQueue = MAX_QUEUE_DEPTH();
-  const nonFull = preparedAll.filter(c => c.freeSlots > 0 || c.queueDepth < maxQueue);
-  const pool = nonFull.length > 0 ? nonFull : preparedAll;
+  const nonFull = cwdFilteredPool.filter(c => c.freeSlots > 0 || c.queueDepth < maxQueue);
+  const pool = nonFull.length > 0 ? nonFull : cwdFilteredPool;
 
   if (pool.length === 1) {
     const only = pool[0];
@@ -395,9 +608,15 @@ export function routeIntent(
     const nameLower = c.agent.name.toLowerCase();
     const aliasLower = c.alias.toLowerCase();
     const qualified = `${nameLower}@${aliasLower}`;
+    const qualifiedHyphen = `${nameLower}@${aliasLower.replace(/_/g, '-')}`;
 
-    // 2a. Exact agent@alias or agent name mention
-    if (rawTokens.includes(qualified) || new RegExp(`\\b${escapeRegex(qualified)}\\b`, 'i').test(intentLower)) {
+    // 2a. Exact agent@alias (including hyphen/underscore variant) or agent name mention
+    if (
+      rawTokens.includes(qualified) ||
+      rawTokens.includes(qualifiedHyphen) ||
+      new RegExp(`\\b${escapeRegex(qualified)}\\b`, 'i').test(intentLower) ||
+      (qualifiedHyphen !== qualified && new RegExp(`\\b${escapeRegex(qualifiedHyphen)}\\b`, 'i').test(intentLower))
+    ) {
       matchScore += 100;
       exactMention = true;
       reasons.push(`exact mention ${qualified} (+100)`);
@@ -405,6 +624,12 @@ export function routeIntent(
       matchScore += 60;
       exactMention = true;
       reasons.push(`exact name ${nameLower} (+60)`);
+    }
+
+    const cwdEval = cwdChecks.get(c.agent.node_id);
+    if (cwdEval && cwdEval.scoreDelta !== 0) {
+      matchScore += cwdEval.scoreDelta;
+      if (cwdEval.reason) reasons.push(cwdEval.reason);
     }
 
     // 2b. Capability tag matches (exact stemmed & meaningful prefix >= 4 chars)

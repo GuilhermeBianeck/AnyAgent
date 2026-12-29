@@ -24,12 +24,10 @@ jobs:
           node-version: '22.x'
           cache: npm
           cache-dependency-path: |
-            protocol/package-lock.json
             hub/package-lock.json
             sdk/package-lock.json
             worker/package-lock.json
             cli/package-lock.json
-            relay/package-lock.json
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -51,14 +49,6 @@ jobs:
           cargo test --manifest-path worker-lite/Cargo.toml
           cargo build --release --manifest-path worker-lite/Cargo.toml
 
-      - name: Protocol — install, build, audit, test
-        working-directory: protocol
-        run: |
-          npm ci
-          npm run build
-          npm audit --audit-level=low
-          npm test
-
       - name: SDK — install, build, audit, test
         working-directory: sdk
         run: |
@@ -66,13 +56,6 @@ jobs:
           npm run build
           npm audit --audit-level=low
           npm test
-
-      - name: Relay — audit & syntax check
-        working-directory: relay
-        run: |
-          npm ci
-          npm audit --audit-level=low
-          node --check src/index.mjs
 
       - name: Hub — install, build, typecheck tests, audit, test
         working-directory: hub

@@ -102,6 +102,60 @@ function getArg(argv: string[], flag: string): string | undefined {
   return idx !== -1 && idx + 1 < argv.length ? argv[idx + 1] : undefined;
 }
 
+/**
+ * Look up a specific active DriverHandle by `taskId` or `executionId`.
+ * When `taskId` or `executionId` is supplied, returns ONLY the matching handle
+ * (or `undefined` if already exited) so PTY stdin / Ctrl+C never broadcasts
+ * across unrelated concurrent tasks.
+ */
+export function findScopedHandle(
+  activeHandles: ReadonlyMap<string, DriverHandle>,
+  taskId?: string,
+  executionId?: string,
+): { key: string; handle: DriverHandle } | undefined {
+  if (executionId) {
+    const direct = activeHandles.get(executionId);
+    if (direct) return { key: executionId, handle: direct };
+    for (const [key, handle] of activeHandles) {
+      if (handle.executionId === executionId) return { key, handle };
+    }
+  }
+  if (taskId) {
+    const direct = activeHandles.get(taskId);
+    if (direct) return { key: taskId, handle: direct };
+    for (const [key, handle] of activeHandles) {
+      if (handle.taskId === taskId) return { key, handle };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Route incoming PTY stdin data to active handle(s).
+ * Strictly task-scoped whenever `taskId` or `executionId` is provided.
+ */
+export function routeStdinToHandles(
+  activeHandles: ReadonlyMap<string, DriverHandle>,
+  data: string,
+  taskId?: string,
+  executionId?: string,
+): number {
+  if (taskId || executionId) {
+    const found = findScopedHandle(activeHandles, taskId, executionId);
+    if (!found) return 0;
+    found.handle.write?.(data);
+    return 1;
+  }
+  let count = 0;
+  for (const h of activeHandles.values()) {
+    if (h.write) {
+      h.write(data);
+      count++;
+    }
+  }
+  return count;
+}
+
 export async function runWorker(opts: RunWorkerOptions = {}): Promise<void> {
   const argv = opts.argv ?? process.argv;
   const allowHelp = opts.allowHelp !== false;
@@ -262,8 +316,8 @@ Environment variables:
         onProgress(current, total, label) {
           worker.sendProgress(current, total, label, spawnedTaskId, spawnedExecId);
         },
-        onResult(markdown) {
-          worker.sendResult(markdown, spawnedTaskId, spawnedExecId);
+        onResult(markdown, extra) {
+          worker.sendResult(markdown, spawnedTaskId, spawnedExecId, extra);
         },
         onError(message) {
           worker.sendError(message, spawnedTaskId, spawnedExecId);
@@ -278,8 +332,25 @@ Environment variables:
 
       try {
         let handle: DriverHandle;
+        const normalizedVerifyCmd = Array.isArray(params.verifyCmd)
+          ? params.verifyCmd
+          : typeof params.verifyCmd === 'string' && params.verifyCmd.trim()
+            ? params.verifyCmd.trim().split(/\s+/)
+            : undefined;
         if (agent.driver === 'exec') {
-          handle = spawnExecDriver({ agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd, worktree: params.worktree }, callbacks);
+          handle = spawnExecDriver(
+            {
+              agent,
+              taskId: spawnedTaskId,
+              executionId: spawnedExecId,
+              context: params.context,
+              cwd: params.cwd,
+              worktree: params.worktree,
+              verifyCmd: normalizedVerifyCmd,
+              basePatch: params.basePatch,
+            },
+            callbacks,
+          );
         } else if (agent.driver === 'pty') {
           handle = spawnPtyDriver(
             { agent, taskId: spawnedTaskId, executionId: spawnedExecId, context: params.context, cwd: params.cwd, interactive: params.interactive },
@@ -310,12 +381,12 @@ Environment variables:
       }
     },
 
-    onKill(executionId?: string) {
-      if (executionId) {
-        const h = activeHandles.get(executionId);
-        if (h) {
-          activeHandles.delete(executionId);
-          h.kill();
+    onKill(executionId?: string, taskId?: string) {
+      if (executionId || taskId) {
+        const found = findScopedHandle(activeHandles, taskId, executionId);
+        if (found) {
+          activeHandles.delete(found.key);
+          found.handle.kill();
         }
         return;
       }
@@ -325,9 +396,9 @@ Environment variables:
       }
     },
 
-    onResize(cols: number, rows: number, executionId?: string) {
-      if (executionId) {
-        activeHandles.get(executionId)?.resize?.(cols, rows);
+    onResize(cols: number, rows: number, executionId?: string, taskId?: string) {
+      if (executionId || taskId) {
+        findScopedHandle(activeHandles, taskId, executionId)?.handle.resize?.(cols, rows);
         return;
       }
       for (const h of activeHandles.values()) {
@@ -335,10 +406,8 @@ Environment variables:
       }
     },
 
-    onInput(data: string) {
-      for (const h of activeHandles.values()) {
-        h.write?.(data);
-      }
+    onInput(data: string, taskId?: string, executionId?: string) {
+      routeStdinToHandles(activeHandles, data, taskId, executionId);
     },
   });
 

@@ -4,7 +4,7 @@
   "recipes": {
     "aider": {
       "file": "aider.yaml",
-      "sha256": "6f51dcfd8107f7d2ceda59394fa4a744efade2cf017d9925588aac172046db88",
+      "sha256": "9dc40451fb7b7cca668288d4b062b95e76db00cb830791dd69be8abf6c576157",
       "driver": "exec",
       "description": "Aider git-native AI pair programmer",
       "capabilities": [
@@ -16,7 +16,7 @@
     },
     "claude-code": {
       "file": "claude-code.yaml",
-      "sha256": "14f7617beba996bb8061c3b4d56fe02187e66c98621fb534af31ae27ec27e2ba",
+      "sha256": "e94d50e2b419f12cd188dcd03974f927073da4e3f86d57bf05dbcdd930228477",
       "driver": "exec",
       "description": "Claude Code coding agent (stream-json progress)",
       "capabilities": [
@@ -29,7 +29,7 @@
     },
     "codex": {
       "file": "codex.yaml",
-      "sha256": "b92c400b96f14b6a0b134f24f4e06d2b34be9ab1ac55f688fffeae9007d28d48",
+      "sha256": "3fc7b2a725bd6bb5eded1bb51cc28429361ce4905de29b4afb70e02550fe4ae3",
       "driver": "exec",
       "description": "OpenAI Codex CLI coding agent",
       "capabilities": [
@@ -53,7 +53,7 @@
     },
     "gemini-cli": {
       "file": "gemini-cli.yaml",
-      "sha256": "9e22735c01de895bf24d07019287fff47572577121a38f6aa47044ed03abf391",
+      "sha256": "6b16a104995afdce329670d368baa68b297f27217e4d50e2ab72740f081b1649",
       "driver": "exec",
       "description": "Google Gemini CLI coding and research agent",
       "capabilities": [
@@ -65,7 +65,7 @@
     },
     "goose": {
       "file": "goose.yaml",
-      "sha256": "5d77ce37a518ccb1e393d5e32fd456fed295d22d38a823e43ac9270798a4af47",
+      "sha256": "3e652cc1f7192d269536643d79342273d3d1ddcd3ce2d4cb24b62a2227bd9e21",
       "driver": "exec",
       "description": "Block Goose headless developer agent",
       "capabilities": [
@@ -76,7 +76,7 @@
     },
     "ollama": {
       "file": "ollama.yaml",
-      "sha256": "db0ab41e88869fdac417fdb14e427c4ee4275fb6aa7dede4d15bc8b46bd7da60",
+      "sha256": "4c160d6752ac608bc5b4916ba6be21fb23e2dbb1230e437cd0f80fcb0a56538f",
       "driver": "http",
       "description": "Local Ollama LLM inference (/api/chat streaming)",
       "capabilities": [

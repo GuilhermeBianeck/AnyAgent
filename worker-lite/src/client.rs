@@ -5,7 +5,8 @@
 
 use crate::config::{upsert_dotenv_0600, LoadedWorkerSettings, LocalAgentConfig};
 use crate::drivers::{
-    spawn_exec_task, spawn_http_task, spawn_pty_task, McpProxyManager, TaskControl, WorkerOutbound,
+    spawn_exec_task_ext, spawn_http_task, spawn_pty_task, McpProxyManager, TaskControl,
+    WorkerOutbound,
 };
 use crate::protocol::{
     random_nonce_hex, verify_hub_signature, AgentDeclaration, WorkerKeypair, PROTOCOL_VERSION,
@@ -35,6 +36,46 @@ struct RunningTask {
     task_id: String,
     execution_id: Option<String>,
     ctrl_tx: mpsc::UnboundedSender<TaskControl>,
+}
+
+fn route_scoped_stdin(
+    tasks: &HashMap<String, RunningTask>,
+    data: &[u8],
+    target_task_id: Option<&str>,
+    target_exec_id: Option<&str>,
+) -> usize {
+    if let Some(eid) = target_exec_id.filter(|s| !s.is_empty()) {
+        if let Some(t) = tasks.get(eid) {
+            let _ = t.ctrl_tx.send(TaskControl::Stdin(data.to_vec()));
+            return 1;
+        }
+        for t in tasks.values() {
+            if t.execution_id.as_deref() == Some(eid) {
+                let _ = t.ctrl_tx.send(TaskControl::Stdin(data.to_vec()));
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if let Some(tid) = target_task_id.filter(|s| !s.is_empty()) {
+        if let Some(t) = tasks.get(tid) {
+            let _ = t.ctrl_tx.send(TaskControl::Stdin(data.to_vec()));
+            return 1;
+        }
+        let mut count = 0;
+        for t in tasks.values() {
+            if t.task_id == tid {
+                let _ = t.ctrl_tx.send(TaskControl::Stdin(data.to_vec()));
+                count += 1;
+            }
+        }
+        return count;
+    }
+    if let Some(t) = tasks.values().next() {
+        let _ = t.ctrl_tx.send(TaskControl::Stdin(data.to_vec()));
+        return 1;
+    }
+    0
 }
 
 fn to_declarations(agents: &[LocalAgentConfig]) -> Vec<AgentDeclaration> {
@@ -306,6 +347,20 @@ async fn connect_once(
                             let context = params.get("context").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let cwd = params.get("cwd").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let worktree = params.get("worktree").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let base_patch = params.get("basePatch").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            let verify_cmd: Option<Vec<String>> = match params.get("verifyCmd") {
+                                Some(Value::Array(arr)) => {
+                                    let v: Vec<String> = arr
+                                        .iter()
+                                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                                        .collect();
+                                    if v.is_empty() { None } else { Some(v) }
+                                }
+                                Some(Value::String(s)) if !s.trim().is_empty() => {
+                                    Some(s.split_whitespace().map(|p| p.to_string()).collect())
+                                }
+                                _ => None,
+                            };
                             let tool_args = params.get("toolArgs").cloned();
 
                             // Fail-closed local agent resolution (SEC-03: never execute arbitrary Hub binary/args/verifyCommand)
@@ -336,7 +391,7 @@ async fn connect_once(
                                 "http" => spawn_http_task(agent, task_id.clone(), execution_id.clone(), context, out_tx.clone(), ctrl_rx, done_tx),
                                 "pty" => spawn_pty_task(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, out_tx.clone(), ctrl_rx, done_tx),
                                 "mcp-proxy" => proxy_mgr.spawn_proxy_task(agent, task_id.clone(), execution_id.clone(), context, tool_args, out_tx.clone(), done_tx),
-                                _ => spawn_exec_task(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, out_tx.clone(), ctrl_rx, done_tx),
+                                _ => spawn_exec_task_ext(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, verify_cmd, base_patch, out_tx.clone(), ctrl_rx, done_tx),
                             };
 
                             match spawn_res {
@@ -368,6 +423,18 @@ async fn connect_once(
                                         })));
                                     }
                                 }
+                            }
+                        } else if method == "stdin" {
+                            let data_str = params
+                                .get("data")
+                                .or_else(|| params.get("text"))
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("");
+                            if !data_str.is_empty() {
+                                let target_task = params.get("taskId").and_then(|x| x.as_str());
+                                let target_exec = params.get("executionId").and_then(|x| x.as_str());
+                                let guard = active_tasks.lock().await;
+                                route_scoped_stdin(&guard, data_str.as_bytes(), target_task, target_exec);
                             }
                         } else if method == "kill" {
                             let target_exec = params.get("executionId").and_then(|x| x.as_str());
@@ -405,4 +472,46 @@ async fn connect_once(
 
     writer.abort();
     Ok(reason)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_stdin_routes_only_to_matching_task_and_never_broadcasts() {
+        let (tx_a, mut rx_a) = mpsc::unbounded_channel::<TaskControl>();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel::<TaskControl>();
+        let mut map = HashMap::new();
+        map.insert(
+            "exec_a".to_string(),
+            RunningTask {
+                task_id: "task_a".to_string(),
+                execution_id: Some("exec_a".to_string()),
+                ctrl_tx: tx_a,
+            },
+        );
+        map.insert(
+            "exec_b".to_string(),
+            RunningTask {
+                task_id: "task_b".to_string(),
+                execution_id: Some("exec_b".to_string()),
+                ctrl_tx: tx_b,
+            },
+        );
+
+        let sent = route_scoped_stdin(&map, b"hello_b\n", Some("task_b"), None);
+        assert_eq!(sent, 1);
+        assert!(rx_a.try_recv().is_err(), "task_a must not receive task_b stdin");
+        match rx_b.try_recv().expect("task_b should receive stdin") {
+            TaskControl::Stdin(bytes) => assert_eq!(bytes, b"hello_b\n"),
+            _ => panic!("expected TaskControl::Stdin"),
+        }
+
+        // Unknown taskId must return 0 and never broadcast Ctrl+C
+        let missed = route_scoped_stdin(&map, b"\x03", Some("task_gone"), None);
+        assert_eq!(missed, 0);
+        assert!(rx_a.try_recv().is_err());
+        assert!(rx_b.try_recv().is_err());
+    }
 }

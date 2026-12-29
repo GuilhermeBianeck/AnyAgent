@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anyagent-worker"
-version = "0.3.0"
+version = "1.1.0"
 description = "Async Python Worker SDK for AnyAgent Protocol v3 (mutual Ed25519, parallel TaskHandle, zero inbound ports)"
 readme = "README.md"
 license = { text = "MIT" }

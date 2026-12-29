@@ -19,6 +19,7 @@ test('quickstart discovers ALL installed CLIs, local Ollama HTTP models, and opt
   const yaml = renderQuickstartYaml(discovered);
   assert.match(yaml, /maxConcurrency: 4/);
   assert.match(yaml, /format: ollama/);
-  assert.match(yaml, /Authorization: "OPENAI_BEARER_HEADER"/);
+  assert.match(yaml, /Authorization: "OPENAI_API_KEY"/);
+  assert.ok(!yaml.includes('OPENAI_BEARER_HEADER'), 'must not rely on ephemeral child-only OPENAI_BEARER_HEADER');
   assert.ok(!yaml.includes('sk-test-never-written-to-yaml'), 'API key must never be written into anyagent.yaml');
 });

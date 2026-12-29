@@ -20,7 +20,7 @@
 import esbuild from 'esbuild';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
-import { readFileSync, mkdirSync, existsSync, copyFileSync } from 'fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, chmodSync } from 'fs';
 
 // This script lives in cli/ so `import esbuild from 'esbuild'` resolves against
 // cli/node_modules. The output still goes to packaging/sea/build/ so the SEA
@@ -39,6 +39,33 @@ mkdirSync(outDir, { recursive: true });
 // Read version from hub/package.json so builds are self-identifying
 const hubPkg = JSON.parse(readFileSync(join(repoRoot, 'hub', 'package.json'), 'utf-8'));
 const version = hubPkg.version ?? '0.0.0';
+
+// Build embedded recipes payload (`manifest.json` + all `recipes/*.yaml` raw texts)
+// so standalone SEA binaries (`anyagent recipes ...` and `anyagent worker join --recipe ...`)
+// work from any directory without requiring an on-disk git checkout.
+const recipesDir = join(repoRoot, 'recipes');
+const recipesManifestPath = join(recipesDir, 'manifest.json');
+if (!existsSync(recipesManifestPath)) {
+  throw new Error(`[bundle] Missing recipes manifest: ${recipesManifestPath}`);
+}
+const recipesManifestRaw = readFileSync(recipesManifestPath, 'utf-8');
+const recipesManifestParsed = JSON.parse(recipesManifestRaw);
+const embeddedRecipeFiles = {};
+for (const [recipeName, entry] of Object.entries(recipesManifestParsed.recipes ?? {})) {
+  if (!entry || typeof entry.file !== 'string') {
+    throw new Error(`[bundle] Invalid recipe entry "${recipeName}" in recipes/manifest.json`);
+  }
+  const recipeFilePath = join(recipesDir, entry.file);
+  if (!existsSync(recipeFilePath)) {
+    throw new Error(`[bundle] Missing recipe YAML for "${recipeName}": ${recipeFilePath}`);
+  }
+  embeddedRecipeFiles[entry.file] = readFileSync(recipeFilePath, 'utf-8');
+}
+const embeddedRecipesPayload = {
+  manifestRaw: recipesManifestRaw,
+  files: embeddedRecipeFiles,
+};
+console.log(`[bundle] embedded ${Object.keys(embeddedRecipeFiles).length} recipes from ${recipesDir}`);
 
 // Resolve node-pty/lib/utils.js to our shim so `require('./utils')` from
 // inside node-pty's bundled code returns the SEA-asset loader. Without this
@@ -155,6 +182,7 @@ await esbuild.build({
   define: {
     // Injected into cli/src/main.ts
     __ANYAGENT_VERSION__: JSON.stringify(version),
+    __ANYAGENT_EMBEDDED_RECIPES_PAYLOAD__: JSON.stringify(embeddedRecipesPayload),
   },
   plugins: [nodePtyShimPlugin, cedarWasmShimPlugin],
   // SEA wants a single file — don't split
@@ -166,6 +194,15 @@ await esbuild.build({
   minify: false,
   logLevel: 'info',
 });
+
+// Also mirror bundle + cedar wasm + ESM entry into cli/dist/ so `node cli/dist/main.js` works directly
+const cliDistDir = join(__dirname, 'dist');
+mkdirSync(cliDistDir, { recursive: true });
+copyFileSync(outFile, join(cliDistDir, 'main.cjs'));
+copyFileSync(cedarWasmBinaryPath, join(cliDistDir, 'cedar_wasm_bg.wasm'));
+const cliDistMainJs = join(cliDistDir, 'main.js');
+writeFileSync(cliDistMainJs, "#!/usr/bin/env node\nimport './main.cjs';\n", { mode: 0o755 });
+try { chmodSync(cliDistMainJs, 0o755); } catch { /* ignore */ }
 
 // Report size
 const { statSync } = await import('fs');

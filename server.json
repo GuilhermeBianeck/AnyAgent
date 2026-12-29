@@ -3,7 +3,7 @@
   "name": "io.github.guilhermebianeck/anyagent",
   "title": "AnyAgent — Multi-Machine Self-Hosted MCP & A2A Bridge",
   "description": "Self-hosted, privacy-first, model-agnostic bridge exposing remote CLI agents (Claude Code, Codex, Gemini), local LLMs (Ollama, vLLM, ComfyUI), and remote stdio MCP servers (Xcode, Postgres) over mutual-Ed25519 WSS with zero inbound ports.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "repository": {
     "url": "https://github.com/GuilhermeBianeck/AnyAgent",
     "source": "github"
@@ -12,7 +12,7 @@
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "ghcr.io/guilhermebianeck/anyagent/hub:1.0.0",
+      "identifier": "ghcr.io/guilhermebianeck/anyagent/hub:v1.1.0",
       "transport": {
         "type": "streamable-http",
         "url": "http://127.0.0.1:3000/mcp"

@@ -7,8 +7,8 @@ agents:
   - name: claude
     driver: exec
     binary: claude
-    args: ["-p", "--output-format", "stream-json", "--verbose"]
-    parser: claude-stream-json
+    args: ["-p", "--permission-mode", "acceptEdits"]
+    parser: auto
     description: Claude Code CLI coding assistant
     capabilities: [coding, refactoring, debugging, git, review]
     concurrency: 2

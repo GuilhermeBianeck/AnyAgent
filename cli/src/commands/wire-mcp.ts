@@ -24,6 +24,7 @@ interface Args {
   config?: string;
   print?: boolean;
   name?: string;
+  create?: boolean;
 }
 
 function parseArgs(argv: string[]): Args {
@@ -39,6 +40,7 @@ function parseArgs(argv: string[]): Args {
       case '--config': out.config = next; i++; break;
       case '--name': out.name = next; i++; break;
       case '--print': out.print = true; break;
+      case '--create': out.create = true; break;
       default:
         if (a.startsWith('--')) {
           console.error(`[wire-mcp] unknown flag: ${a}`);
@@ -46,6 +48,24 @@ function parseArgs(argv: string[]): Args {
     }
   }
   return out;
+}
+
+/**
+ * Standardize MCP HTTP server URL to end with `/mcp` when no explicit endpoint
+ * path was given (e.g. `http://127.0.0.1:3000` -> `http://127.0.0.1:3000/mcp`).
+ */
+export function normalizeMcpUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  try {
+    const u = new URL(trimmed);
+    if (!u.pathname || u.pathname === '/') {
+      u.pathname = '/mcp';
+    }
+    return u.toString();
+  } catch {
+    const noSlash = trimmed.replace(/\/+$/, '');
+    return noSlash.endsWith('/mcp') ? noSlash : `${noSlash}/mcp`;
+  }
 }
 
 function candidateConfigs(): Array<{ path: string; client: string }> {
@@ -108,10 +128,11 @@ export async function runWireMcp(argv: string[]): Promise<number> {
     console.error('[wire-mcp] --url and a token (--token, --token-env VAR, --token-stdin, or ANYAGENT_MCP_TOKEN) are required');
     return 1;
   }
+  const normalizedUrl = normalizeMcpUrl(args.url);
   const name = args.name ?? 'anyagent';
 
   if (args.print) {
-    process.stdout.write(renderSnippet(name, args.url, token) + '\n');
+    process.stdout.write(renderSnippet(name, normalizedUrl, token) + '\n');
     return 0;
   }
 
@@ -122,11 +143,14 @@ export async function runWireMcp(argv: string[]): Promise<number> {
     for (const c of candidateConfigs()) {
       if (existsSync(c.path)) { target = c; break; }
     }
+    if (!target && args.create) {
+      target = { path: join(homedir(), '.claude.json'), client: 'Claude Code (global)' };
+    }
     if (!target) {
       // Do not silently drop bearer tokens into a repo-local ./.mcp.json that
       // might be committed to git (SEC-16). Exit 2 so callers can guide the user.
       console.error('[wire-mcp] No supported global MCP client config found (~/.claude.json or ~/.cursor/mcp.json).');
-      console.error('[wire-mcp] Pass --config /path/to/config.json to write to a specific file, or --print to copy the JSON snippet.');
+      console.error('[wire-mcp] Pass --config /path/to/config.json (or --create for ~/.claude.json), or --print to copy the JSON snippet.');
       return 2;
     }
   }
@@ -153,7 +177,7 @@ export async function runWireMcp(argv: string[]): Promise<number> {
 
   mcpServers[name] = {
     type: 'http',
-    url: args.url,
+    url: normalizedUrl,
     headers: { Authorization: `Bearer ${token}` },
   };
   existing.mcpServers = mcpServers;

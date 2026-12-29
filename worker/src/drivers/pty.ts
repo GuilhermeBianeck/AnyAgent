@@ -21,6 +21,15 @@ export interface PtySpawnOptions {
   killGraceMs?: number;
 }
 
+/**
+ * Strip a leading `[Current task]\n` header when there is no prior conversation
+ * context (`[Operator context]` or `[Recent tasks]`) so interactive PTY `read`
+ * prompts receive only the clean user intent line.
+ */
+export function normalizePtyInitialContext(context: string): string {
+  return context.replace(/^\s*\[Current task\]\r?\n/, '');
+}
+
 export function spawnPtyDriver(opts: PtySpawnOptions, cb: DriverCallbacks): DriverHandle {
   const { agent, taskId, executionId, context, interactive } = opts;
   const validated = resolveValidatedCwd(agent, opts.cwd);
@@ -47,7 +56,10 @@ export function spawnPtyDriver(opts: PtySpawnOptions, cb: DriverCallbacks): Driv
   cb.onSpawned(session.pid);
 
   if (context) {
-    session.write(context + '\n');
+    const cleanInitial = normalizePtyInitialContext(context);
+    if (cleanInitial) {
+      session.write(cleanInitial.endsWith('\n') ? cleanInitial : cleanInitial + '\n');
+    }
     if (!interactive) {
       session.write('\x04');
     }

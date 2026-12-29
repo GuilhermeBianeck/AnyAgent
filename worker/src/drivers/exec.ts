@@ -14,7 +14,13 @@ import { homedir } from 'os';
 import { dirname, join, resolve, sep } from 'path';
 import { sanitizeEnv } from '../terminal.js';
 import { wrapWithSandbox } from '../sandbox.js';
-import { createIsolatedWorktree, formatWorktreeReport, type WorktreeSession } from '../worktree.js';
+import {
+  createIsolatedWorktree,
+  formatWorktreeReport,
+  validateCallerVerifyCmd,
+  type WorktreeOutcome,
+  type WorktreeSession,
+} from '../worktree.js';
 import type { LocalAgentConfig } from '../config.js';
 import type { DriverCallbacks, DriverHandle } from './types.js';
 
@@ -28,9 +34,23 @@ export interface ExecSpawnOptions {
   context?: string;
   cwd?: string;
   worktree?: boolean;
+  verifyCmd?: string[];
+  basePatch?: string;
   killGraceMs?: number;
   artifactDir?: string;
   extraDeniedReadPaths?: string[];
+}
+
+export function substitutePromptArgs(args: readonly string[], prompt?: string): { args: string[]; substituted: boolean } {
+  const substituted = args.some(a => a.includes('{{prompt}}'));
+  if (!substituted) {
+    return { args: [...args], substituted: false };
+  }
+  const promptText = prompt ?? '';
+  return {
+    args: args.map(a => a.split('{{prompt}}').join(promptText)),
+    substituted: true,
+  };
 }
 
 function canonicalizePathForBoundary(p: string): string {
@@ -186,22 +206,39 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
   if ('error' in validated) {
     throw new Error(validated.error);
   }
-  const useWorktree = opts.worktree === true || agent.worktree === true;
+
+  // Resolve verifyCommand: hardcoded agent.verifyCommand wins; caller opts.verifyCmd must pass strict allowlist
+  const effectiveVerifyCommand = agent.verifyCommand && agent.verifyCommand.length > 0
+    ? agent.verifyCommand
+    : opts.verifyCmd && opts.verifyCmd.length > 0
+      ? validateCallerVerifyCmd(opts.verifyCmd)
+      : undefined;
+
+  const hasBasePatch = Boolean(opts.basePatch && opts.basePatch.trim().length > 0);
+  const useWorktree = opts.worktree === true || agent.worktree === true || hasBasePatch;
   let wtSession: WorktreeSession | null = null;
   if (useWorktree) {
-    wtSession = createIsolatedWorktree(validated.cwd, taskId);
+    wtSession = createIsolatedWorktree(validated.cwd, taskId, { basePatch: opts.basePatch });
   }
   const cwd = wtSession ? wtSession.worktreePath : validated.cwd;
-  const wrapped = wrapWithSandbox({
-    binary: agent.binary,
-    args: [...agent.args],
-    level: agent.sandbox,
-    cwd,
-    allowedCwds: wtSession ? [wtSession.worktreePath, ...(agent.allowedCwds ?? [])] : agent.allowedCwds,
-    extraDeniedReadPaths: opts.extraDeniedReadPaths,
-    container: agent.container,
-    envAllowlist: agent.envAllowlist,
-  });
+  const { args: effectiveArgs, substituted: hasPromptPlaceholder } = substitutePromptArgs(agent.args, context);
+
+  let wrapped: ReturnType<typeof wrapWithSandbox>;
+  try {
+    wrapped = wrapWithSandbox({
+      binary: agent.binary,
+      args: effectiveArgs,
+      level: agent.sandbox,
+      cwd,
+      allowedCwds: wtSession ? [wtSession.worktreePath, ...(agent.allowedCwds ?? [])] : agent.allowedCwds,
+      extraDeniedReadPaths: opts.extraDeniedReadPaths,
+      container: agent.container,
+      envAllowlist: agent.envAllowlist,
+    });
+  } catch (err) {
+    wtSession?.cleanup();
+    throw err;
+  }
 
   const child = spawn(wrapped.command, wrapped.args, {
     cwd,
@@ -252,7 +289,7 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
 
   child.on('spawn', () => {
     cb.onSpawned(child.pid);
-    if (context !== undefined) {
+    if (!hasPromptPlaceholder && context !== undefined) {
       child.stdin?.write(context.endsWith('\n') ? context : context + '\n');
     }
     child.stdin?.end();
@@ -291,6 +328,10 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
     if (settled) return;
     settled = true;
     cleanupTimersAndSandbox();
+    if (wtSession) {
+      wtSession.cleanup();
+      wtSession = null;
+    }
     cb.onError(err.message);
     cb.onExit(1);
   });
@@ -309,6 +350,10 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
 
     const exitCode = code ?? (timedOut ? 124 : 1);
     if (timedOut) {
+      if (wtSession) {
+        wtSession.cleanup();
+        wtSession = null;
+      }
       cb.onError(`Process timed out after ${agent.timeoutMs}ms`);
       cb.onExit(124);
       return;
@@ -316,10 +361,12 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
 
     let primaryOutput = (parsedFinalText ?? (parsedDeltaChunks.length > 0 ? parsedDeltaChunks.join('\n') : rawStdout)).trim();
     let finalExit = exitCode;
+    let capturedWtOutcome: WorktreeOutcome | undefined;
     if (wtSession) {
       try {
         if (exitCode === 0) {
-          const wtOutcome = wtSession.captureDiffAndVerify(agent.verifyCommand, agent.envAllowlist);
+          const wtOutcome = wtSession.captureDiffAndVerify(effectiveVerifyCommand, agent.envAllowlist);
+          capturedWtOutcome = wtOutcome;
           primaryOutput = formatWorktreeReport(primaryOutput, wtOutcome);
           if (wtOutcome.verified && !wtOutcome.verified.passed) {
             finalExit = wtOutcome.verified.exitCode || 1;
@@ -348,7 +395,15 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
 
     const bounded = capHeadTail(combined, MAX_CAPTURED_BYTES, artifactPath);
     if (finalExit === 0) {
-      cb.onResult(bounded);
+      cb.onResult(
+        bounded,
+        capturedWtOutcome
+          ? {
+              worktreeDiff: capturedWtOutcome.diff,
+              ...(capturedWtOutcome.verifyPassed !== undefined ? { verifyPassed: capturedWtOutcome.verifyPassed } : {}),
+            }
+          : undefined,
+      );
     } else {
       cb.onError(bounded ? `Exit ${finalExit}: ${bounded.slice(0, 2048)}` : `Process exited with code ${finalExit}`);
     }

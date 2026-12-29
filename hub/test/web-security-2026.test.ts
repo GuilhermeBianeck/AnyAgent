@@ -6,7 +6,6 @@
  *   3. OAuth 2.1 Consent Form anti-clickjacking CSP + single-use CSRF token + RFC 7591 flood limit.
  *   4. Enterprise SSO hardening: custom SAML XML ACS surface removed (401/404) & OIDC JWKS rejects alg:none, tampered JWTs, and claim spoofing.
  *   5. A2A Push Webhook SSRF (IPv4/IPv6-mapped metadata, RFC1918 LAN, redirect pivot) & MCP auth lockout.
- *   6. Blind E2E Relay bounded RAM channel eviction, SSE subscriber cap, and strict headers.
  */
 
 import './helpers/isolate.js';
@@ -21,7 +20,6 @@ import { resetHttpRateLimitersForTest } from '../src/http-security.js';
 import { verifyJwtWithJwks } from '../src/enterprise-auth.js';
 import { startMcp, type McpHarness } from './helpers/mcp.js';
 import { startGateway, connectWorker, type Gateway, type FakeWorker } from './helpers/worker.js';
-import { startBlindRelayServer } from '../../relay/src/index.mjs';
 
 const ADMIN_TOKEN = 'websec-admin-token-2026';
 
@@ -488,54 +486,4 @@ test('5. A2A SSRF blocks IPv4/IPv6-mapped metadata, RFC1918 LAN, and HTTP redire
     body: '{}',
   });
   assert.equal(lockedMcp.status, 429);
-});
-
-test('6. Blind E2E Relay enforces strict security headers, bounded channel eviction, and SSE subscriber caps', async () => {
-  const relay = await startBlindRelayServer({ port: 0, host: '127.0.0.1', maxChannels: 3, maxSubscribers: 1 });
-  try {
-    const hz = await fetch(`${relay.url}/healthz`);
-    assert.equal(hz.status, 200);
-    assert.equal(hz.headers.get('x-frame-options'), 'DENY');
-    assert.equal(hz.headers.get('x-content-type-options'), 'nosniff');
-    assert.match(hz.headers.get('content-security-policy') ?? '', /default-src 'none'/);
-
-    const env = {
-      v: 1,
-      alg: 'X25519-HKDF-SHA256-AES256GCM',
-      epk: 'AAAAAAAAAAAAAAAAAAAAAA',
-      nonce: 'BBBBBBBBBBBBBBBB',
-      ciphertext: 'CCCCCCCCCCCCCCCC',
-      tag: 'DDDDDDDDDDDDDDDDDDDDDD',
-    };
-
-    // Publish to 5 distinct channels when maxChannels=3 -> RAM storage never exceeds 3 channels
-    for (let i = 0; i < 5; i++) {
-      const ch = `channel_cap_test_000${i}`;
-      const res = await fetch(`${relay.url}/v1/channels/${ch}/envelopes`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(env),
-      });
-      assert.equal(res.status, 202);
-    }
-    assert.equal(relay.inspectRawStorage().length, 3, 'Relay must evict oldest channels to cap RAM usage');
-
-    // SSE subscriber cap: 1st stream succeeds (200), 2nd concurrent stream gets 503 until 1st closes
-    const ac1 = new AbortController();
-    const s1 = await fetch(`${relay.url}/v1/channels/channel_cap_test_0004/stream`, { signal: ac1.signal });
-    assert.equal(s1.status, 200);
-
-    const s2 = await fetch(`${relay.url}/v1/channels/channel_cap_test_0004/stream`);
-    assert.equal(s2.status, 503);
-
-    ac1.abort();
-    await new Promise(r => setTimeout(r, 40));
-
-    const ac3 = new AbortController();
-    const s3 = await fetch(`${relay.url}/v1/channels/channel_cap_test_0004/stream`, { signal: ac3.signal });
-    assert.equal(s3.status, 200);
-    ac3.abort();
-  } finally {
-    await relay.close();
-  }
 });

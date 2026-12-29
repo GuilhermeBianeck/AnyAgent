@@ -29,6 +29,7 @@
 
 import { existsSync, readFileSync } from 'fs';
 import * as cedar from '@cedar-policy/cedar-wasm/nodejs';
+import { getHubKv, setHubKv } from './db.js';
 
 export interface CedarEntityRef {
   type: string;
@@ -437,10 +438,22 @@ export function evaluateCedarPolicies(policies: CedarPolicy[], req: CedarRequest
         reason: `Forbidden by Cedar policy [${determiningIds.join(', ')}]`,
       };
     }
+    // True AWS Cedar default-deny: when active policies include at least one
+    // `permit` whitelist rule and none matched, deny (`forbid`) rather than
+    // abstaining! If the operator configured ONLY `forbid` guardrail rules
+    // (zero `permit` statements), unmatched requests abstain cleanly.
+    const hasPermitRule = policies.some(p => p.effect === 'permit');
+    if (hasPermitRule) {
+      return {
+        decision: 'forbid',
+        matchedPolicyIds: [],
+        reason: 'Denied by Cedar default-deny (no active permit policy matched)',
+      };
+    }
     return {
       decision: 'abstain',
       matchedPolicyIds: [],
-      reason: 'No matching Cedar policy',
+      reason: 'No matching Cedar forbid policy',
     };
   }
 
@@ -462,31 +475,69 @@ export function evaluateCedarPolicies(policies: CedarPolicy[], req: CedarRequest
 }
 
 // ---------------------------------------------------------------------------
-// Live Policy Store (loaded from CEDAR_POLICY_FILE or API updates)
+// Live Policy Store (loaded from CEDAR_POLICY_FILE, SQLite hub_kv, or API updates)
 // ---------------------------------------------------------------------------
 
+const CEDAR_KV_KEY = 'cedar_policy_source';
 let activeCedarSource = '';
 let activeCedarPolicies: CedarPolicy[] = [];
+let cedarHydratedFromKv = false;
+
+function ensureCedarHydrated(): void {
+  if (cedarHydratedFromKv) return;
+  cedarHydratedFromKv = true;
+  if (activeCedarPolicies.length > 0 || activeCedarSource) return;
+  try {
+    const persisted = getHubKv(CEDAR_KV_KEY);
+    if (persisted && persisted.trim()) {
+      const parsed = parseCedarPolicies(persisted);
+      activeCedarSource = persisted;
+      activeCedarPolicies = parsed;
+    }
+  } catch { /* ignore invalid or pre-init DB */ }
+}
 
 export function initCedarFromEnv(): void {
   const filePath = process.env.CEDAR_POLICY_FILE?.trim();
-  if (!filePath || !existsSync(filePath)) return;
-  const src = readFileSync(filePath, 'utf-8');
-  setCedarPolicySource(src);
-  console.log(`[cedar] Loaded ${activeCedarPolicies.length} Cedar policy statement(s) from ${filePath} (engine v${cedar.getCedarVersion()})`);
+  if (filePath && existsSync(filePath)) {
+    const src = readFileSync(filePath, 'utf-8');
+    setCedarPolicySource(src);
+    console.log(`[cedar] Loaded ${activeCedarPolicies.length} Cedar policy statement(s) from ${filePath} (engine v${cedar.getCedarVersion()})`);
+    return;
+  }
+  cedarHydratedFromKv = false;
+  ensureCedarHydrated();
+  if (activeCedarPolicies.length > 0) {
+    console.log(`[cedar] Restored ${activeCedarPolicies.length} persisted Cedar policy statement(s) from SQLite (engine v${cedar.getCedarVersion()})`);
+  }
 }
 
 export function setCedarPolicySource(source: string): CedarPolicy[] {
   const parsed = parseCedarPolicies(source); // validates fail-closed via official checkParsePolicySet before replacing
   activeCedarSource = source;
   activeCedarPolicies = parsed;
+  cedarHydratedFromKv = true;
+  try {
+    setHubKv(CEDAR_KV_KEY, source);
+  } catch { /* best effort */ }
   return parsed;
 }
 
+/** Reload active Cedar policies from SQLite `hub_kv` (used to verify persistence across Hub restart). */
+export function reloadCedarFromDb(): { source: string; policies: CedarPolicy[] } {
+  activeCedarSource = '';
+  activeCedarPolicies = [];
+  cedarHydratedFromKv = false;
+  ensureCedarHydrated();
+  return { source: activeCedarSource, policies: activeCedarPolicies };
+}
+
 export function getCedarPolicySource(): { source: string; policies: CedarPolicy[] } {
+  ensureCedarHydrated();
   return { source: activeCedarSource, policies: activeCedarPolicies };
 }
 
 export function evaluateActiveCedar(req: CedarRequest): CedarDecision {
+  ensureCedarHydrated();
   return evaluateCedarPolicies(activeCedarPolicies, req);
 }

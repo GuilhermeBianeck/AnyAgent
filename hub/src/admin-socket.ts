@@ -12,10 +12,10 @@ import { dirname } from 'path';
 import { adminSocketPath } from './paths.js';
 import { getBuildInfo } from './build-info.js';
 import { getHubIdentity } from './hub-identity.js';
-import { createJoinOffer } from './join.js';
+import { createJoinOffer, detectDefaultHubWsUrl } from './join.js';
 import { eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
-import { recentAudit } from './audit.js';
+import { recentAudit, recordAudit } from './audit.js';
 import {
   getAllNodes, getNodeById, getAllAgents, getAgentByNameAndAlias, nodeDisplayAlias,
   insertTask, getTask, getRecentTasks, getPendingApprovalTasks, getApprovalMode, setApprovalMode,
@@ -25,19 +25,20 @@ import {
   waitForTerminal, cancelTask, handleApprovalDecision, revokeWorker,
   isHubPaused, setHubPaused, panicStopAll,
   listApprovalPolicies, insertApprovalPolicy, deleteApprovalPolicy,
+  sendTtyInput, getTaskLiveOutput,
 } from './manager.js';
-import { isNodeOnline } from './gateway.js';
+import { isNodeOnline, listPendingPairings, decidePendingPairing } from './gateway.js';
 import { listPendingReviews, approvePendingAgent, rejectPendingAgent } from './declare.js';
 import { createToken, listTokens, revokeToken, TokenError } from './tokens.js';
 import { createMagicLink } from './console-auth.js';
 import { getCedarPolicySource, setCedarPolicySource } from './cedar.js';
 import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
-import { getStorageAdapter } from './storage-adapter.js';
 import { getAllRbacRoles, isValidRole, removePrincipalRole, setPrincipalRole } from './enterprise-auth.js';
 import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
 import { listMemories, removeMemory, saveMemory, searchMemories } from './memory.js';
 import { createScheduledJob, deleteScheduledJob, listScheduledJobs, triggerScheduledJobNow } from './cron.js';
 import { getPrivacyShieldMode, setPrivacyShieldMode, type PrivacyShieldMode } from './privacy-shield.js';
+import { getInjectionGuardMode, setInjectionGuardMode, type InjectionGuardMode } from './injection-guard.js';
 import { getRecentReceipts, verifyReceiptChain } from './receipts.js';
 import type { PolicyAction, TaskSource } from './types.js';
 
@@ -138,7 +139,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
           workersOnline: onlineCount,
           workersTotal: nodes.length,
           activeLeases: scheduler.getAllLeases().length,
-          storage: getStorageAdapter().health(),
+          storage: { backend: 'sqlite', connected: true },
         });
         return;
       }
@@ -190,6 +191,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'POST' && revokeWorkerMatch) {
         const nodeId = decodeURIComponent(revokeWorkerMatch[1]);
         const ok = revokeWorker(nodeId);
+        recordAudit({ action: 'worker.revoke', surface: 'ctl', target: nodeId, outcome: ok ? 'ok' : 'error' });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true, nodeId } : { error: 'Worker not found' });
         return;
       }
@@ -234,12 +236,31 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         }
         const agentSpec = typeof body.agent === 'string' ? body.agent.trim() : '';
         const surface = (typeof body.surface === 'string' ? body.surface : 'ctl') as TaskSource;
-        const timeoutMs = typeof body.timeoutMs === 'number' ? Math.max(0, Math.min(600_000, body.timeoutMs)) : 0;
+        const rawTimeout = typeof body.timeoutMs === 'number' ? body.timeoutMs : (typeof body.timeout_ms === 'number' ? body.timeout_ms : 0);
+        const timeoutMs = Math.max(0, Math.min(600_000, rawTimeout));
+        const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : undefined;
+        const project = typeof body.project === 'string' && body.project.trim() ? body.project.trim() : undefined;
+        const sessionId = typeof body.sessionId === 'string' && body.sessionId.trim()
+          ? body.sessionId.trim()
+          : (typeof body.session_id === 'string' && body.session_id.trim() ? body.session_id.trim() : undefined);
+        const worktree = body.worktree === true;
+        const verifyCmd = Array.isArray(body.verifyCmd)
+          ? body.verifyCmd.map(String)
+          : Array.isArray(body.verify_cmd)
+            ? body.verify_cmd.map(String)
+            : typeof body.verifyCmd === 'string'
+              ? body.verifyCmd
+              : undefined;
+        const basePatch = typeof body.basePatch === 'string'
+          ? body.basePatch
+          : typeof body.base_patch === 'string'
+            ? body.base_patch
+            : undefined;
 
         let agent;
         let routingMethod: 'explicit' | 'matched' | 'single' | 'user_selected' = 'explicit';
         if (!agentSpec || agentSpec === 'route') {
-          const routed = findAgentByCapability(intent);
+          const routed = findAgentByCapability(intent, undefined, { cwd, project });
           agent = routed.agent ?? routed.agents?.[0];
           routingMethod = routed.method === 'single' ? 'single' : 'matched';
           if (!agent) {
@@ -254,7 +275,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
             return;
           }
         } else {
-          agent = resolveShortFormAgent(agentSpec);
+          agent = resolveShortFormAgent(agentSpec, { cwd, project });
           if (!agent) {
             sendJson(res, 404, { error: `Agent "${agentSpec}" not found` });
             return;
@@ -262,11 +283,32 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         }
 
         const taskId = createTaskId();
-        insertTask(taskId, surface, intent, -1, 0, undefined, { principalId: `admin:${surface}`, surface });
+        insertTask(taskId, surface, intent, -1, 0, undefined, {
+          principalId: `admin:${surface}`,
+          surface,
+          conversationSessionId: sessionId,
+        });
         const start = startAgentForTask(agent, taskId, intent, -1, routingMethod, {
           source: surface,
           principalId: `admin:${surface}`,
           allowContext: true,
+          conversationSessionId: sessionId,
+          cwd,
+          project,
+          worktree,
+          verifyCmd,
+          basePatch,
+        });
+        recordAudit({
+          action: 'task.launch',
+          surface,
+          principal: `admin:${surface}`,
+          taskId,
+          agent: start.agentName,
+          node: start.nodeAlias,
+          intent,
+          status: start.outcome,
+          outcome: start.outcome === 'failed' || start.outcome === 'offline' || start.outcome === 'queue_full' ? 'error' : 'ok',
         });
 
         if (timeoutMs > 0 && (start.outcome === 'started' || start.outcome === 'queued')) {
@@ -285,6 +327,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'POST' && taskCancelMatch) {
         const id = decodeURIComponent(taskCancelMatch[1]);
         const result = cancelTask(id, 'ctl');
+        recordAudit({ action: 'task.cancel', surface: 'ctl', taskId: id, outcome: result.ok ? 'ok' : 'error' });
         sendJson(res, result.ok ? 200 : 400, result);
         return;
       }
@@ -306,7 +349,53 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
             tokenLabel: resDec.task.token_label,
           });
         }
+        recordAudit({ action: `task.${decision}`, surface: 'ctl', taskId: id, agent: resDec.agentName, outcome: 'ok' });
         sendJson(res, 200, { ok: true, decision, taskId: id, started });
+        return;
+      }
+
+      const taskDiffMatch = pathname.match(/^\/v1\/tasks\/([^/]+)\/diff$/);
+      if (method === 'GET' && taskDiffMatch) {
+        const id = decodeURIComponent(taskDiffMatch[1]);
+        const task = getTask(id);
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' });
+          return;
+        }
+        const diff = task.worktree_diff ?? '';
+        if (urlObj.searchParams.get('raw') === '1') {
+          res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end(diff);
+          return;
+        }
+        sendJson(res, 200, {
+          taskId: task.task_id,
+          status: task.status,
+          agent: task.agent_name,
+          nodeId: task.node_id,
+          hasDiff: diff.length > 0,
+          diff,
+          worktreeDiff: diff,
+        });
+        return;
+      }
+
+      const taskInputMatch = pathname.match(/^\/v1\/tasks\/([^/]+)\/input$/);
+      if (method === 'POST' && taskInputMatch) {
+        const id = decodeURIComponent(taskInputMatch[1]);
+        const task = getTask(id);
+        if (!task || task.status !== 'running' || !task.node_id) {
+          sendJson(res, 409, { error: 'Task is not currently running on a worker' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const data = typeof body.data === 'string' ? body.data : '';
+        if (!data) {
+          sendJson(res, 400, { error: 'Missing required "data" string' });
+          return;
+        }
+        const ok = sendTtyInput(task.node_id, data, task.task_id);
+        sendJson(res, ok ? 200 : 409, ok ? { ok: true, taskId: id } : { error: 'Worker is offline' });
         return;
       }
 
@@ -314,7 +403,12 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       if (method === 'GET' && taskGetMatch) {
         const id = decodeURIComponent(taskGetMatch[1]);
         const task = getTask(id);
-        sendJson(res, task ? 200 : 404, task ? { task } : { error: 'Task not found' });
+        if (!task) {
+          sendJson(res, 404, { error: 'Task not found' });
+          return;
+        }
+        const liveOutput = getTaskLiveOutput(task.task_id);
+        sendJson(res, 200, { task, ...(liveOutput ? { liveOutput } : {}) });
         return;
       }
 
@@ -389,23 +483,55 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         return;
       }
 
-      // --- Pairing / Single-URI Join ---
+      // --- Pairing / Single-URI Join & Headless Pending Queue ---
       if (method === 'POST' && pathname === '/v1/pair') {
         const body = await readJsonBody(req);
-        const defaultScheme = useTls ? 'wss' : 'ws';
-        const hubUrl = typeof body.hubUrl === 'string' && body.hubUrl.trim()
+        const explicitUrl = typeof body.hubUrl === 'string' && body.hubUrl.trim()
           ? body.hubUrl.trim()
-          : `${defaultScheme}://127.0.0.1:${wsPort}`;
+          : (typeof body.url === 'string' && body.url.trim() ? body.url.trim() : '');
+        const hubUrl = explicitUrl || detectDefaultHubWsUrl({ wsPort, useTls }).url;
         const offer = createJoinOffer(hubUrl, {
           wsSecret: typeof body.wsSecret === 'string' ? body.wsSecret : wsSecret,
           expiresMinutes: typeof body.expiresMinutes === 'number' ? body.expiresMinutes : 10,
+          autoApprove: typeof body.autoApprove === 'boolean' ? body.autoApprove : undefined,
         });
+        recordAudit({ action: 'pair.offer', surface: 'ctl', detail: offer.url });
         sendJson(res, 200, {
           code: offer.code,
           uri: offer.uri,
+          url: offer.url,
           hubFingerprint: offer.hubFingerprint,
           expiresAt: offer.expiresAt.toISOString(),
+          ...(offer.loopbackWarning ? { loopbackWarning: offer.loopbackWarning } : {}),
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/v1/pair/pending') {
+        sendJson(res, 200, { pending: listPendingPairings() });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/v1/pair/decide') {
+        const body = await readJsonBody(req);
+        const requestId = typeof body.requestId === 'string' && body.requestId.trim()
+          ? body.requestId.trim()
+          : (typeof body.connId === 'string' && body.connId.trim() ? body.connId.trim() : '');
+        if (!requestId) {
+          sendJson(res, 400, { error: 'requestId is required' });
+          return;
+        }
+        const approved = typeof body.approved === 'boolean'
+          ? body.approved
+          : (body.decision === 'approve' || body.decision === 'approved');
+        const decided = decidePendingPairing(requestId, approved);
+        recordAudit({
+          action: approved ? 'pair.approve' : 'pair.reject',
+          surface: 'ctl',
+          target: decided.nodeId ?? requestId,
+          outcome: decided.ok ? 'ok' : 'error',
+        });
+        sendJson(res, decided.ok ? 200 : 404, decided.ok ? decided : { error: 'Pending pairing request not found' });
         return;
       }
 
@@ -478,6 +604,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         const body = await readJsonBody(req);
         const source = typeof body.source === 'string' ? body.source : '';
         const policies = setCedarPolicySource(source);
+        recordAudit({ action: 'cedar.update', surface: 'ctl', detail: `${policies.length} policies` });
         sendJson(res, 200, { ok: true, count: policies.length, policies });
         return;
       }
@@ -511,16 +638,26 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
           prompt: String(body.prompt ?? ''),
           agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
           judge: typeof body.judge === 'string' ? body.judge : undefined,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : (typeof body.timeout_ms === 'number' ? body.timeout_ms : undefined),
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          worktree: body.worktree === true,
+          verifyCmd: Array.isArray(body.verifyCmd) ? body.verifyCmd.map(String) : (Array.isArray(body.verify_cmd) ? body.verify_cmd.map(String) : undefined),
+          basePatch: typeof body.basePatch === 'string' ? body.basePatch : (typeof body.base_patch === 'string' ? body.base_patch : undefined),
           meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
         });
         sendJson(res, 200, out);
         return;
       }
-      if (method === 'POST' && pathname === '/v1/fallback') {
+      if (method === 'POST' && (pathname === '/v1/fallback' || pathname === '/v1/failover')) {
         const body = await readJsonBody(req);
         const out = await runFallbackChain({
           prompt: String(body.prompt ?? ''),
           agents: Array.isArray(body.agents) ? body.agents.map(String) : undefined,
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : (typeof body.timeout_ms === 'number' ? body.timeout_ms : undefined),
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          worktree: body.worktree === true,
+          verifyCmd: Array.isArray(body.verifyCmd) ? body.verifyCmd.map(String) : (Array.isArray(body.verify_cmd) ? body.verify_cmd.map(String) : undefined),
+          basePatch: typeof body.basePatch === 'string' ? body.basePatch : (typeof body.base_patch === 'string' ? body.base_patch : undefined),
           meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
         });
         sendJson(res, 200, out);
@@ -531,6 +668,11 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         const out = await runPipeline({
           input: String(body.input ?? ''),
           steps: Array.isArray(body.steps) ? (body.steps as PipelineStepSpec[]) : [],
+          timeoutMs: typeof body.timeoutMs === 'number' ? body.timeoutMs : (typeof body.timeout_ms === 'number' ? body.timeout_ms : undefined),
+          cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
+          worktree: body.worktree === true,
+          verifyCmd: Array.isArray(body.verifyCmd) ? body.verifyCmd.map(String) : (Array.isArray(body.verify_cmd) ? body.verify_cmd.map(String) : undefined),
+          basePatch: typeof body.basePatch === 'string' ? body.basePatch : (typeof body.base_patch === 'string' ? body.base_patch : undefined),
           meta: { source: 'ctl', principalId: 'ctl:local', project: typeof body.project === 'string' ? body.project : undefined },
         });
         sendJson(res, 200, out);
@@ -600,6 +742,23 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
           return;
         }
         setPrivacyShieldMode(mode as PrivacyShieldMode);
+        recordAudit({ action: 'privacy.mode', surface: 'ctl', detail: mode });
+        sendJson(res, 200, { ok: true, mode });
+        return;
+      }
+      if (method === 'GET' && pathname === '/v1/injection-guard') {
+        sendJson(res, 200, { mode: getInjectionGuardMode() });
+        return;
+      }
+      if (method === 'POST' && pathname === '/v1/injection-guard') {
+        const body = await readJsonBody(req);
+        const mode = String(body.mode ?? '');
+        if (!['off', 'warn', 'quarantine', 'block'].includes(mode)) {
+          sendJson(res, 400, { error: 'Invalid mode' });
+          return;
+        }
+        setInjectionGuardMode(mode as InjectionGuardMode);
+        recordAudit({ action: 'injection_guard.mode', surface: 'ctl', detail: mode });
         sendJson(res, 200, { ok: true, mode });
         return;
       }
@@ -616,18 +775,21 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
       // --- Pause / Resume / Panic ---
       if (method === 'POST' && pathname === '/v1/pause') {
         setHubPaused(true);
+        recordAudit({ action: 'hub.pause', surface: 'ctl' });
         sendJson(res, 200, { ok: true, paused: true });
         return;
       }
 
       if (method === 'POST' && pathname === '/v1/resume') {
         setHubPaused(false);
+        recordAudit({ action: 'hub.resume', surface: 'ctl' });
         sendJson(res, 200, { ok: true, paused: false });
         return;
       }
 
       if (method === 'POST' && pathname === '/v1/panic') {
         const result = panicStopAll('admin-socket');
+        recordAudit({ action: 'hub.panic', surface: 'ctl', detail: `cancelled=${result.cancelled}, killed=${result.killed}` });
         sendJson(res, 200, { ok: true, paused: true, ...result });
         return;
       }

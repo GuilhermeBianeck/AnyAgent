@@ -33,31 +33,79 @@ export interface LoadedRecipe {
   agents: Array<Record<string, unknown>>;
 }
 
-export function findRecipesDir(explicitDir?: string): string {
+export interface EmbeddedRecipesPayload {
+  manifestRaw: string;
+  files: Record<string, string>;
+}
+
+function getEmbeddedRecipes(): EmbeddedRecipesPayload | null {
+  const payload = (globalThis as { __ANYAGENT_EMBEDDED_RECIPES__?: EmbeddedRecipesPayload }).__ANYAGENT_EMBEDDED_RECIPES__;
+  if (
+    payload &&
+    typeof payload === 'object' &&
+    typeof payload.manifestRaw === 'string' &&
+    payload.files &&
+    typeof payload.files === 'object'
+  ) {
+    return payload;
+  }
+  return null;
+}
+
+function tryFindRecipesDir(explicitDir?: string): string | null {
+  if (explicitDir) {
+    const resolved = resolve(explicitDir);
+    if (existsSync(join(resolved, 'manifest.json'))) return resolved;
+    throw new Error(`Could not locate recipes/manifest.json in "${resolved}".`);
+  }
+  if (process.env.ANYAGENT_RECIPES_DIR?.trim()) {
+    const envDir = resolve(process.env.ANYAGENT_RECIPES_DIR.trim());
+    if (existsSync(join(envDir, 'manifest.json'))) return envDir;
+    throw new Error(`Could not locate recipes/manifest.json in ANYAGENT_RECIPES_DIR="${envDir}".`);
+  }
+
   const candidates = [
-    explicitDir,
-    process.env.ANYAGENT_RECIPES_DIR,
     join(process.cwd(), 'recipes'),
     resolve(process.cwd(), '..', 'recipes'),
     resolve(process.cwd(), '..', '..', 'recipes'),
-  ].filter((p): p is string => Boolean(p));
+  ];
 
   for (const dir of candidates) {
     if (existsSync(join(dir, 'manifest.json'))) return resolve(dir);
   }
+  return null;
+}
+
+export function findRecipesDir(explicitDir?: string): string {
+  const found = tryFindRecipesDir(explicitDir);
+  if (found) return found;
   throw new Error(
     'Could not locate recipes/manifest.json. Run from the AnyAgent repository root or set ANYAGENT_RECIPES_DIR.',
   );
 }
 
 export function loadRecipeManifest(recipesDir?: string): { dir: string; manifest: RecipeManifest } {
-  const dir = findRecipesDir(recipesDir);
-  const raw = readFileSync(join(dir, 'manifest.json'), 'utf-8');
+  const diskDir = tryFindRecipesDir(recipesDir);
+  let dirLabel: string;
+  let raw: string;
+  if (diskDir) {
+    dirLabel = diskDir;
+    raw = readFileSync(join(diskDir, 'manifest.json'), 'utf-8');
+  } else {
+    const embedded = getEmbeddedRecipes();
+    if (!embedded) {
+      throw new Error(
+        'Could not locate recipes/manifest.json. Run from the AnyAgent repository root or set ANYAGENT_RECIPES_DIR.',
+      );
+    }
+    dirLabel = '<embedded>';
+    raw = embedded.manifestRaw;
+  }
   const parsed = JSON.parse(raw) as Partial<RecipeManifest>;
   if (parsed.version !== 1 || !parsed.recipes || typeof parsed.recipes !== 'object') {
-    throw new Error(`Invalid recipes manifest at ${join(dir, 'manifest.json')}`);
+    throw new Error(`Invalid recipes manifest at ${dirLabel === '<embedded>' ? dirLabel : join(dirLabel, 'manifest.json')}`);
   }
-  return { dir, manifest: parsed as RecipeManifest };
+  return { dir: dirLabel, manifest: parsed as RecipeManifest };
 }
 
 export function listRecipes(recipesDir?: string): Array<{ name: string } & RecipeManifestEntry> {
@@ -78,11 +126,21 @@ export function loadVerifiedRecipe(name: string, recipesDir?: string): LoadedRec
   if (!entry.file || entry.file.includes('/') || entry.file.includes('\\') || entry.file.includes('..')) {
     throw new Error(`Unsafe recipe filename in manifest for "${cleanName}": ${entry.file}`);
   }
-  const filePath = join(dir, entry.file);
-  if (!existsSync(filePath)) {
-    throw new Error(`Recipe file missing for "${cleanName}": ${filePath}`);
+  let rawBuf: Buffer;
+  if (dir === '<embedded>') {
+    const embedded = getEmbeddedRecipes();
+    const rawText = embedded?.files[entry.file];
+    if (typeof rawText !== 'string') {
+      throw new Error(`Embedded recipe file missing for "${cleanName}": ${entry.file}`);
+    }
+    rawBuf = Buffer.from(rawText, 'utf-8');
+  } else {
+    const filePath = join(dir, entry.file);
+    if (!existsSync(filePath)) {
+      throw new Error(`Recipe file missing for "${cleanName}": ${filePath}`);
+    }
+    rawBuf = readFileSync(filePath);
   }
-  const rawBuf = readFileSync(filePath);
   const actualSha = createHash('sha256').update(rawBuf).digest('hex');
   if (actualSha.toLowerCase() !== entry.sha256.toLowerCase()) {
     throw new Error(

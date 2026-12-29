@@ -91,6 +91,7 @@ export interface LoadedWorkerSettings {
   agents: LocalAgentConfig[];
   mcpProxies: Array<{ key: string; config: McpProxyConfig; concurrency: number; timeoutMs?: number; sandbox: SandboxLevel }>;
   sourcePath?: string;
+  warnings?: string[];
 }
 
 export interface ParsedJoinUri {
@@ -103,6 +104,92 @@ export interface ParsedJoinUri {
 const VALID_DRIVERS = new Set<AgentDriver>(['exec', 'pty', 'http', 'mcp-proxy']);
 const VALID_SANDBOXES = new Set<SandboxLevel>(['none', 'standard', 'strict', 'container']);
 const JOIN_PREFIX = 'anyagent://join/';
+
+const KNOWN_ROOT_KEYS = ['hub', 'worker', 'agents', 'maxConcurrency'] as const;
+const KNOWN_HUB_KEYS = ['url', 'fingerprint', 'secret', 'requireTls'] as const;
+const KNOWN_WORKER_KEYS = ['name', 'description', 'maxConcurrency'] as const;
+const KNOWN_AGENT_KEYS = [
+  'name', 'driver', 'binary', 'args', 'description', 'capabilities',
+  'contextAware', 'concurrency', 'resourceLock', 'timeoutMs', 'sandbox',
+  'container', 'cwd', 'allowedCwds', 'envAllowlist', 'worktree',
+  'verifyCommand', 'parser', 'http', 'mcp', 'inputSchema',
+] as const;
+const KNOWN_HTTP_KEYS = ['url', 'method', 'format', 'model', 'headers', 'headersEnv', 'stream', 'timeoutMs'] as const;
+const KNOWN_MCP_KEYS = ['command', 'args', 'cwd', 'envAllowlist', 'url', 'headersEnv', 'prefix', 'capabilities'] as const;
+const KNOWN_CONTAINER_KEYS = ['image', 'runtime', 'network', 'memory', 'cpus', 'pidsLimit', 'readOnly', 'extraMounts'] as const;
+
+const KEY_ALIASES: Record<string, string> = {
+  ws_secret: 'secret',
+  wsSecret: 'secret',
+  hub_url: 'url',
+  hubUrl: 'url',
+  hub_fingerprint: 'fingerprint',
+  hubFingerprint: 'fingerprint',
+  verify_cmd: 'verifyCommand',
+  verifyCmd: 'verifyCommand',
+  allowed_cwd: 'allowedCwds',
+  env_allow_list: 'envAllowlist',
+};
+
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  const dp: number[] = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    let prev = dp[0]!;
+    dp[0] = i;
+    for (let j = 1; j <= n; j++) {
+      const temp = dp[j]!;
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      dp[j] = Math.min(dp[j]! + 1, dp[j - 1]! + 1, prev + cost);
+      prev = temp;
+    }
+  }
+  return dp[n]!;
+}
+
+export function suggestKnownKey(unknownKey: string, knownKeys: readonly string[]): string | undefined {
+  const knownSet = new Set(knownKeys);
+  const alias = KEY_ALIASES[unknownKey];
+  if (alias && knownSet.has(alias)) return alias;
+
+  // Convert snake_case / kebab-case to camelCase (e.g. allowed_cwds -> allowedCwds, max_concurrency -> maxConcurrency)
+  const camel = unknownKey.replace(/[_-]+([a-zA-Z0-9])/g, (_, ch: string) => ch.toUpperCase());
+  for (const k of knownKeys) {
+    if (k.toLowerCase() === camel.toLowerCase() || k.toLowerCase() === unknownKey.toLowerCase()) {
+      return k;
+    }
+  }
+
+  let bestKey: string | undefined;
+  let bestDist = Infinity;
+  const lowerUnknown = camel.toLowerCase();
+  for (const k of knownKeys) {
+    const d = levenshteinDistance(lowerUnknown, k.toLowerCase());
+    if (d < bestDist) {
+      bestDist = d;
+      bestKey = k;
+    }
+  }
+  const maxAllowed = Math.min(3, Math.max(1, Math.floor(unknownKey.length / 3)));
+  return bestDist <= maxAllowed ? bestKey : undefined;
+}
+
+function collectUnknownKeyWarnings(
+  obj: Record<string, unknown>,
+  knownKeys: readonly string[],
+  scope: string,
+  warningsOut: string[],
+): void {
+  const knownSet = new Set<string>(knownKeys);
+  for (const key of Object.keys(obj)) {
+    if (knownSet.has(key)) continue;
+    const suggestion = suggestKnownKey(key, knownKeys);
+    const msg = `[config] Warning: unknown key "${key}" in ${scope}${suggestion ? ` (did you mean "${suggestion}"?)` : ''}`;
+    warningsOut.push(msg);
+    console.warn(msg);
+  }
+}
 
 export function parseJoinUri(uri: string): ParsedJoinUri {
   const trimmed = uri.trim();
@@ -169,7 +256,12 @@ function asStringArray(val: unknown, field: string, ctx: string): string[] {
   return val as string[];
 }
 
-export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: AgentDriver = 'exec'): LocalAgentConfig {
+export function normalizeAgentEntry(
+  entry: unknown,
+  idx: number,
+  defaultDriver: AgentDriver = 'exec',
+  warningsOut?: string[],
+): LocalAgentConfig {
   if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
     throw new Error(`Invalid agent entry at index ${idx}: expected an object`);
   }
@@ -178,6 +270,19 @@ export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: 
     throw new Error(`Invalid agent entry at index ${idx}: missing non-empty "name"`);
   }
   const name = a.name.trim();
+  if (warningsOut) {
+    const scope = `agents[${idx}] ("${name}")`;
+    collectUnknownKeyWarnings(a, KNOWN_AGENT_KEYS, scope, warningsOut);
+    if (a.http && typeof a.http === 'object' && !Array.isArray(a.http)) {
+      collectUnknownKeyWarnings(a.http as Record<string, unknown>, KNOWN_HTTP_KEYS, `${scope}.http`, warningsOut);
+    }
+    if (a.mcp && typeof a.mcp === 'object' && !Array.isArray(a.mcp)) {
+      collectUnknownKeyWarnings(a.mcp as Record<string, unknown>, KNOWN_MCP_KEYS, `${scope}.mcp`, warningsOut);
+    }
+    if (a.container && typeof a.container === 'object' && !Array.isArray(a.container)) {
+      collectUnknownKeyWarnings(a.container as Record<string, unknown>, KNOWN_CONTAINER_KEYS, `${scope}.container`, warningsOut);
+    }
+  }
   const driverRaw = a.driver === undefined ? defaultDriver : a.driver;
   if (typeof driverRaw !== 'string' || !VALID_DRIVERS.has(driverRaw as AgentDriver)) {
     throw new Error(`Invalid agent "${name}": unsupported driver "${String(driverRaw)}" (use exec | pty | http | mcp-proxy)`);
@@ -211,7 +316,8 @@ export function normalizeAgentEntry(entry: unknown, idx: number, defaultDriver: 
     throw new Error(`Invalid agent "${name}": "concurrency" must be >= 1`);
   }
 
-  const timeoutMs = a.timeoutMs === undefined ? undefined : Number(a.timeoutMs);
+  const rawTimeout = a.timeoutMs ?? (a.http && typeof a.http === 'object' ? (a.http as Record<string, unknown>).timeoutMs : undefined);
+  const timeoutMs = rawTimeout === undefined ? undefined : Number(rawTimeout);
   if (timeoutMs !== undefined && (!Number.isFinite(timeoutMs) || timeoutMs < 100)) {
     throw new Error(`Invalid agent "${name}": "timeoutMs" must be >= 100`);
   }
@@ -285,8 +391,17 @@ export function parseWorkerYaml(yamlText: string): LoadedWorkerSettings {
     throw new Error('Invalid anyagent.yaml: root must be a YAML mapping/object');
   }
   const doc = raw as Record<string, unknown>;
-  const hub = (doc.hub && typeof doc.hub === 'object' ? doc.hub : {}) as Record<string, unknown>;
-  const worker = (doc.worker && typeof doc.worker === 'object' ? doc.worker : {}) as Record<string, unknown>;
+  const warnings: string[] = [];
+  collectUnknownKeyWarnings(doc, KNOWN_ROOT_KEYS, 'root', warnings);
+
+  const hub = (doc.hub && typeof doc.hub === 'object' && !Array.isArray(doc.hub) ? doc.hub : {}) as Record<string, unknown>;
+  if (doc.hub && typeof doc.hub === 'object' && !Array.isArray(doc.hub)) {
+    collectUnknownKeyWarnings(hub, KNOWN_HUB_KEYS, 'hub', warnings);
+  }
+  const worker = (doc.worker && typeof doc.worker === 'object' && !Array.isArray(doc.worker) ? doc.worker : {}) as Record<string, unknown>;
+  if (doc.worker && typeof doc.worker === 'object' && !Array.isArray(doc.worker)) {
+    collectUnknownKeyWarnings(worker, KNOWN_WORKER_KEYS, 'worker', warnings);
+  }
 
   const maxConcRaw = worker.maxConcurrency ?? doc.maxConcurrency ?? 4;
   const maxConcurrency = Number(maxConcRaw);
@@ -303,7 +418,7 @@ export function parseWorkerYaml(yamlText: string): LoadedWorkerSettings {
   const mcpProxies: LoadedWorkerSettings['mcpProxies'] = [];
 
   for (let i = 0; i < rawAgents.length; i++) {
-    const normalized = normalizeAgentEntry(rawAgents[i], i, 'exec');
+    const normalized = normalizeAgentEntry(rawAgents[i], i, 'exec', warnings);
     if (normalized.driver === 'mcp-proxy' && normalized.mcp) {
       mcpProxies.push({
         key: normalized.name,
@@ -327,6 +442,7 @@ export function parseWorkerYaml(yamlText: string): LoadedWorkerSettings {
     maxConcurrency: Math.min(64, Math.floor(maxConcurrency)),
     agents,
     mcpProxies,
+    warnings,
   };
 }
 

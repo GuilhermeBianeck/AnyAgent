@@ -7,7 +7,7 @@ agents:
   - name: gemini
     driver: exec
     binary: gemini
-    args: ["-p"]
+    args: ["-p", "{{prompt}}"]
     parser: plain
     description: Google Gemini CLI assistant
     capabilities: [coding, research, analysis, docs]

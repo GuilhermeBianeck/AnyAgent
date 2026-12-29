@@ -23,6 +23,8 @@ import {
   disconnectNode,
   approvePair as gwApprovePair,
   rejectPair as gwRejectPair,
+  listPendingPairings,
+  decidePendingPairing,
   setActiveSession,
   getActiveSession,
   getActiveSessionByChatId,
@@ -40,14 +42,63 @@ import { scheduler } from './scheduler.js';
 import { evaluateApprovalPolicy } from './policy.js';
 import { evaluateActiveCedar } from './cedar.js';
 import { resolvePrincipalRole } from './enterprise-auth.js';
-import { applyPrivacyShield, type PrivacyShieldMode } from './privacy-shield.js';
+import {
+  applyPrivacyShield,
+  clearStashedRawIntent,
+  getStashedRawIntent,
+  type PrivacyShieldMode,
+} from './privacy-shield.js';
 import { issueExecutionReceipt } from './receipts.js';
-import { scanForPromptInjection, getInjectionGuardMode } from './injection-guard.js';
-import { routeIntent, type RoutingDecision } from './router.js';
+import { scanTextForInjection, getInjectionGuardMode } from './injection-guard.js';
+import { evaluateCwdCompatibility, resolveNodeCwd, routeIntent, type RoutingDecision } from './router.js';
+import { stripTerminalControl } from './output.js';
 import type { AgentRow, RoutingMethod, TaskRow, TaskSource } from './types.js';
 
 const MAX_QUEUE_DEPTH = parseInt(process.env.MAX_QUEUE_DEPTH ?? '3', 10);
 const APPROVAL_TIMEOUT_MS = (parseInt(process.env.APPROVAL_TIMEOUT_MINUTES ?? '15', 10) || 15) * 60 * 1000;
+
+// Rolling live stdout/progress tail buffer per task so long-running (>60s)
+// MCP status calls return partial live output instead of bare "Status: running"!
+const MAX_LIVE_TAIL_BYTES = 16_384;
+const MAX_LIVE_TAIL_TASKS = 200;
+const liveTaskOutputTail = new Map<string, string>();
+
+function appendLiveTail(taskId: string, chunkText: string): void {
+  const clean = stripTerminalControl(chunkText);
+  if (!clean) return;
+  const prev = liveTaskOutputTail.get(taskId) ?? '';
+  let next = prev + clean;
+  if (next.length > MAX_LIVE_TAIL_BYTES) {
+    next = next.slice(next.length - MAX_LIVE_TAIL_BYTES);
+  }
+  liveTaskOutputTail.delete(taskId);
+  liveTaskOutputTail.set(taskId, next);
+  if (liveTaskOutputTail.size > MAX_LIVE_TAIL_TASKS) {
+    const oldest = liveTaskOutputTail.keys().next().value;
+    if (oldest) liveTaskOutputTail.delete(oldest);
+  }
+}
+
+eventBus.on('task.chunk', (evt) => {
+  if (evt.taskId && evt.text) {
+    appendLiveTail(evt.taskId, evt.text);
+  }
+});
+
+eventBus.on('task.progress', (evt) => {
+  if (!evt.taskId) return;
+  if (evt.statusText) {
+    appendLiveTail(evt.taskId, `[status] ${evt.statusText}\n`);
+  } else if (typeof evt.current === 'number') {
+    const totalStr = typeof evt.total === 'number' ? `/${evt.total}` : '';
+    const labelStr = evt.label ? ` — ${evt.label}` : '';
+    appendLiveTail(evt.taskId, `[progress] ${evt.current}${totalStr}${labelStr}\n`);
+  }
+});
+
+export function getTaskLiveOutput(taskId: string): string {
+  return (liveTaskOutputTail.get(taskId) ?? '').trim();
+}
 
 // --- Result types (UI-agnostic, frontends render these) ---
 
@@ -95,8 +146,12 @@ export function createTaskId(): string {
  * free scheduler slots & EWMA health tie-breaker). `allow` restricts the
  * candidate set (e.g. to the agents a scoped MCP token may call).
  */
-export function findAgentByCapability(intent: string, allow?: (agent: AgentRow) => boolean): RoutingResult {
-  return routeIntent(intent, allow);
+export function findAgentByCapability(
+  intent: string,
+  allow?: (agent: AgentRow) => boolean,
+  opts?: { cwd?: string; project?: string },
+): RoutingResult {
+  return routeIntent(intent, allow, opts);
 }
 
 /**
@@ -104,14 +159,18 @@ export function findAgentByCapability(intent: string, allow?: (agent: AgentRow) 
  * e.g. via the MCP tool `anyagent_claude`. Deterministic so the same input
  * always picks the same node on a given fleet state:
  *   1. Online agents win over offline.
- *   2. Tie-break by oldest pairing (ORDER BY agents.created_at ASC).
- *   3. Log the decision so operators can see *why* their task landed on
+ *   2. `cwd`-compatible nodes win over incompatible nodes (e.g. `/Users/...` Mac path -> Mac node).
+ *   3. Tie-break by oldest pairing (ORDER BY agents.created_at ASC).
+ *   4. Log the decision so operators can see *why* their task landed on
  *      a specific machine when they didn't pick one.
  *
  * Returns undefined when no agent with that name exists. Callers who want
  * to address a specific node should use getAgentByNameAndAlias directly.
  */
-export function resolveShortFormAgent(name: string): AgentRow | undefined {
+export function resolveShortFormAgent(
+  name: string,
+  opts?: { cwd?: string; project?: string },
+): AgentRow | undefined {
   const candidates = getAllAgents().filter(a => a.name === name);
   if (candidates.length === 0) return undefined;
 
@@ -119,6 +178,12 @@ export function resolveShortFormAgent(name: string): AgentRow | undefined {
     const aOnline = isNodeOnline(a.node_id) ? 0 : 1;
     const bOnline = isNodeOnline(b.node_id) ? 0 : 1;
     if (aOnline !== bOnline) return aOnline - bOnline;
+    if (opts?.cwd || opts?.project) {
+      const aCompat = evaluateCwdCompatibility(a.node_id, opts.cwd, opts.project);
+      const bCompat = evaluateCwdCompatibility(b.node_id, opts.cwd, opts.project);
+      if (aCompat.compatible !== bCompat.compatible) return aCompat.compatible ? -1 : 1;
+      if (aCompat.scoreDelta !== bCompat.scoreDelta) return bCompat.scoreDelta - aCompat.scoreDelta;
+    }
     // created_at is ISO-8601 from SQLite's datetime('now'); string compare works.
     return a.created_at.localeCompare(b.created_at);
   });
@@ -143,9 +208,11 @@ export interface StartTaskOptions {
   conversationSessionId?: string | null;
   toolArgs?: Record<string, unknown>;
   cwd?: string;
+  project?: string;
   privacyMode?: PrivacyShieldMode;
   worktree?: boolean;
-  verifyCmd?: string;
+  verifyCmd?: string | string[];
+  basePatch?: string;
 }
 
 export function startAgentForTask(
@@ -161,14 +228,26 @@ export function startAgentForTask(
   const result: TaskStartResult = { outcome: 'failed', taskId, agentName: agent.name, nodeAlias };
 
   if (!isNodeOnline(agent.node_id)) {
+    clearStashedRawIntent(taskId);
     updateTaskStatus(taskId, 'failed', { error: 'Worker offline', agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
     result.outcome = 'offline';
     return result;
   }
 
+  const currentTask = getTask(taskId);
+  const source = opts?.source ?? currentTask?.source ?? 'cli';
+  const surface = currentTask?.surface ?? source;
+  const tokenLabel = opts?.tokenLabel !== undefined ? opts.tokenLabel : (currentTask?.token_label ?? null);
+  const principalId = opts?.principalId ?? currentTask?.principal_id ?? derivePrincipalId(source, chatId, tokenLabel);
+  const wasAlreadyApproved = currentTask?.status === 'submitted' && currentTask?.routing_method !== null;
+
+  // Recover RAM-only raw intent if `intent` came back from scrubbed SQLite `tasks.intent` (e.g. after approval)
+  const rawIntent = getStashedRawIntent(taskId, false) ?? intent;
+
   // Privacy & Secret Shield: detect secrets before dispatching to cloud agents.
-  const shield = applyPrivacyShield(intent, agent, opts?.privacyMode, taskId);
+  const shield = applyPrivacyShield(rawIntent, agent, opts?.privacyMode, taskId);
   if (!shield.allowed) {
+    clearStashedRawIntent(taskId);
     updateTaskStatus(taskId, 'failed', {
       error: shield.error ?? 'Blocked by Privacy Shield',
       agent_name: agent.name,
@@ -177,7 +256,7 @@ export function startAgentForTask(
     });
     try {
       issueExecutionReceipt({
-        taskId, phase: 'denied', principalId: opts?.principalId ?? 'unknown', surface: opts?.source ?? 'cli',
+        taskId, phase: 'denied', principalId, surface,
         agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
         intent: shield.sanitizedIntent, policyEngine: 'privacy-shield', policyAction: 'deny',
         privacyMode: shield.mode, secretsProtectedCount: shield.findings.length, status: 'failed',
@@ -188,17 +267,37 @@ export function startAgentForTask(
     return result;
   }
   const effectiveIntent = shield.sanitizedIntent;
-  const injScan = getInjectionGuardMode() !== 'off'
-    ? scanForPromptInjection(effectiveIntent)
+
+  // Prompt Injection Firewall: fail-closed block + Ed25519 denial receipt when mode === 'block'
+  const injMode = getInjectionGuardMode();
+  const injScan = injMode !== 'off'
+    ? scanTextForInjection(rawIntent)
     : { risk: 'clean' as const, findings: [], sanitizedText: effectiveIntent };
 
-  // Global declarative Approval Policy Engine + global approval mode (V3, V4, V5, P1.1).
-  const currentTask = getTask(taskId);
-  const source = opts?.source ?? currentTask?.source ?? 'cli';
-  const surface = currentTask?.surface ?? source;
-  const tokenLabel = opts?.tokenLabel !== undefined ? opts.tokenLabel : (currentTask?.token_label ?? null);
-  const principalId = opts?.principalId ?? currentTask?.principal_id ?? derivePrincipalId(source, chatId, tokenLabel);
-  const wasAlreadyApproved = currentTask?.status === 'submitted' && currentTask?.routing_method !== null;
+  if (injMode === 'block' && injScan.risk === 'high') {
+    clearStashedRawIntent(taskId);
+    const codes = injScan.findings.filter(f => f.severity === 'high').map(f => f.code).join(', ');
+    const errMsg = `Blocked by Prompt Injection Firewall [${codes}]: adversarial instruction override or exfiltration directive detected.`;
+    updateTaskStatus(taskId, 'failed', {
+      error: errMsg,
+      agent_name: agent.name,
+      node_id: agent.node_id,
+      routing_method: routingMethod,
+    });
+    try {
+      issueExecutionReceipt({
+        taskId, phase: 'denied', principalId, surface,
+        agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
+        intent: scrubForReceipt(effectiveIntent, rawIntent),
+        policyEngine: 'injection-guard', policyAction: 'deny',
+        privacyMode: shield.mode, secretsProtectedCount: shield.findings.length,
+        injectionRisk: injScan.risk, status: 'failed',
+      });
+    } catch { /* ignore */ }
+    result.outcome = 'failed';
+    result.error = errMsg;
+    return result;
+  }
 
   if (!wasAlreadyApproved) {
     // Opt-in Cedar Policy-as-Code evaluation (no-op when no Cedar policies loaded)
@@ -224,6 +323,7 @@ export function startAgentForTask(
     });
 
     if (cedarDecision.decision === 'forbid') {
+      clearStashedRawIntent(taskId);
       updateTaskStatus(taskId, 'failed', {
         error: `Denied by Cedar policy: ${cedarDecision.reason}`,
         agent_name: agent.name,
@@ -234,7 +334,7 @@ export function startAgentForTask(
         issueExecutionReceipt({
           taskId, phase: 'denied', principalId, surface,
           agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
-          intent: effectiveIntent, policyEngine: 'cedar', policyAction: 'forbid',
+          intent: scrubForReceipt(effectiveIntent, rawIntent), policyEngine: 'cedar', policyAction: 'forbid',
           privacyMode: shield.mode, secretsProtectedCount: shield.findings.length,
           injectionRisk: injScan.risk, status: 'failed',
         });
@@ -252,6 +352,14 @@ export function startAgentForTask(
         routing_method: routingMethod,
         approval_expires_at: expiresAt,
       });
+      const timer = setTimeout(() => {
+        const t = getTask(taskId);
+        if (t && t.status === 'pending_approval') {
+          clearStashedRawIntent(taskId);
+          updateTaskStatus(taskId, 'failed', { error: 'Approval timed out' });
+        }
+      }, APPROVAL_TIMEOUT_MS);
+      timer.unref();
       result.outcome = 'pending_approval';
       return result;
     }
@@ -345,15 +453,18 @@ export function startAgentForTask(
     : isContextAware
       ? buildSpawnContext(chatId, effectiveIntent, { tokenLabel, allowContext: opts?.allowContext, conversationSessionId: sessionId })
       : effectiveIntent;
+  const resolvedCwd = resolveNodeCwd(opts?.cwd, agent.node_id, opts?.project);
   const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
     agentName: agent.name,
     interactive: opts?.interactive,
     executionId: lease.executionId,
     toolArgs: opts?.toolArgs,
-    cwd: opts?.cwd,
+    cwd: resolvedCwd,
     worktree: opts?.worktree,
     verifyCmd: opts?.verifyCmd,
+    basePatch: opts?.basePatch,
   });
+  clearStashedRawIntent(taskId);
   if (!ok) {
     scheduler.releaseByExecutionId(lease.executionId);
     updateTaskStatus(taskId, 'failed', { error: 'Failed to spawn', agent_name: agent.name, node_id: agent.node_id, routing_method: routingMethod });
@@ -376,13 +487,19 @@ export function startAgentForTask(
     issueExecutionReceipt({
       taskId, phase: 'dispatched', principalId, surface,
       agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
-      intent: effectiveIntent, policyEngine: 'hub', policyAction: 'allow',
+      intent: scrubForReceipt(effectiveIntent, rawIntent), policyEngine: 'hub', policyAction: 'allow',
       privacyMode: shield.mode, secretsProtectedCount: shield.findings.length,
       injectionRisk: injScan.risk, status: 'running',
     });
   } catch { /* ignore */ }
   result.outcome = 'started';
   return result;
+}
+
+function scrubForReceipt(effectiveIntent: string, rawIntent: string): string {
+  // Never hash or commit raw unredacted secrets on local agents into disk receipts
+  if (effectiveIntent !== rawIntent) return effectiveIntent;
+  return applyPrivacyShield(rawIntent, undefined, 'redact').sanitizedIntent;
 }
 
 /**
@@ -433,13 +550,16 @@ export function processNextQueued(nodeId: string): QueueProcessResult {
     const agentArgs: string[] = JSON.parse(agent.args_json);
     const isContextAware = agent.context_aware !== 0;
     const allowContext = !next.token_label || next.token_label === 'admin';
+    const rawQueuedIntent = getStashedRawIntent(next.task_id, true) ?? next.intent;
+    const queuedShield = applyPrivacyShield(rawQueuedIntent, agent, undefined, next.task_id);
+    const effectiveQueuedIntent = queuedShield.allowed ? queuedShield.sanitizedIntent : next.intent;
     const spawnIntent = isContextAware
-      ? buildSpawnContext(next.chat_id, next.intent, {
+      ? buildSpawnContext(next.chat_id, effectiveQueuedIntent, {
           tokenLabel: next.token_label,
           allowContext,
           conversationSessionId: next.conversation_session_id,
         })
-      : next.intent;
+      : effectiveQueuedIntent;
     const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, next.task_id, spawnIntent, {
       agentName: agent.name,
       executionId: lease.executionId,
@@ -548,6 +668,7 @@ export function cancelTask(taskId: string, by: string = 'user'): CancelResult {
   if (!task) return { ok: false, reason: 'not found' };
   if (isTerminalStatus(task.status)) return { ok: false, task, reason: `already ${task.status}` };
 
+  clearStashedRawIntent(taskId);
   const wasRunning = task.status === 'running';
   updateTaskStatus(taskId, 'cancelled', { error: `Cancelled by ${by}` });
   let killed = false;
@@ -601,6 +722,8 @@ export function approveWorkerPairing(connId: string): string | null {
 export function rejectWorkerPairing(connId: string): void {
   gwRejectPair(connId);
 }
+
+export { listPendingPairings, decidePendingPairing };
 
 // --- Worker management ---
 

@@ -10,11 +10,12 @@ link directly to a fix.
 **Symptom:** `Node.js not found`
 
 **Fix:**
-- **macOS:** `brew install node@20`
-- **Ubuntu/Debian:** `curl -fsSL https://deb.nodesource.com/setup_20.x | sudo bash - && sudo apt install nodejs`
-- **Any OS via nvm:** `curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.39.7/install.sh | bash && nvm install 20`
+- **macOS (Homebrew):** `brew install node@22 && export PATH="/opt/homebrew/opt/node@22/bin:$PATH"` (add to `~/.zshrc` if `node@22` is keg-only)
+- **Ubuntu/Debian:** `curl -fsSL https://deb.nodesource.com/setup_22.x | sudo bash - && sudo apt install -y nodejs`
+- **Any OS via nvm:** `curl -o- https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.1/install.sh | bash && nvm install 22`
+- **Zero-Node alternative:** install the standalone single-file binary via `packaging/sea/install.sh` or `brew install GuilhermeBianeck/tap/anyagent`.
 
-Then re-run `./setup.sh`.
+Then re-run `./quickstart.sh` or `./setup.sh`.
 
 ## nodejs-too-old
 

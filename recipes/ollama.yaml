@@ -14,5 +14,5 @@ agents:
     http:
       url: http://127.0.0.1:11434/api/chat
       format: ollama
-      model: qwen3:32b
+      model: llama3.2
       timeoutMs: 300000

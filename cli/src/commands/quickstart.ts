@@ -1,30 +1,63 @@
 /**
  * `anyagent quickstart` — one-command local hub + worker bootstrap.
  *
- * Generates WS_SECRET + MCP_TOKEN, writes hub/.env with AUTO_APPROVE_LOOPBACK=1,
- * starts the hub (and local worker when an AI CLI is detected on PATH), and
- * wires the MCP client config. Ctrl+C stops both processes cleanly.
+ * Stores hub & worker state cleanly under `~/.anyagent` (`~/.anyagent/hub` and
+ * `~/.anyagent/worker`) by default instead of polluting `process.cwd()`, sets
+ * `cwd` + `allowedCwds` for Day-1 coding CLI calls, uses fixed headless CLI args
+ * (`{{prompt}}` / `--permission-mode acceptEdits` / `--full-auto`), merges newly
+ * discovered agents on re-run, and wires MCP client config (`.../mcp`).
  */
 
 import { randomBytes } from 'crypto';
 import { writeFileSync, readFileSync, existsSync, mkdirSync, chmodSync } from 'fs';
+import { homedir } from 'os';
 import { join, resolve } from 'path';
 import { spawn, spawnSync } from 'child_process';
+import YAML from 'yaml';
 import { runWireMcp } from './wire-mcp.js';
 import { adminRequest } from './ctl.js';
 
 /**
- * Presets — map a detected AI CLI binary to its default capabilities and
- * one-shot print-mode arguments (UX-02). Matches add-worker.sh.
+ * Presets — map a detected AI CLI binary to its default capabilities, headless
+ * args matching official recipes, and Privacy-Shield-safe descriptions (never
+ * putting `"localhost"` or `"local"` on cloud-backed CLIs!).
  */
-const AGENT_PRESETS: Record<string, { caps: string[]; args: string[] }> = {
-  claude: { caps: ['coding', 'refactoring', 'testing', 'shell'], args: ['-p'] },
-  codex:  { caps: ['coding', 'review', 'refactoring'],           args: ['exec', '--skip-git-repo-check', '-'] },
-  aider:  { caps: ['coding', 'git', 'refactoring'],              args: ['--yes', '--no-pretty'] },
-  ollama: { caps: ['llm', 'chat', 'local'],                      args: [] },
-  gemini: { caps: ['coding', 'chat', 'research'],                args: ['-p'] },
-  goose:  { caps: ['coding', 'automation', 'mcp'],               args: ['run', '--text'] },
-  bash:   { caps: ['shell', 'scripts', 'ops'],                   args: [] },
+const AGENT_PRESETS: Record<string, { caps: string[]; args: string[]; description: string }> = {
+  claude: {
+    caps: ['coding', 'refactoring', 'testing', 'git', 'review'],
+    args: ['-p', '--permission-mode', 'acceptEdits'],
+    description: 'Claude Code CLI coding agent',
+  },
+  codex: {
+    caps: ['coding', 'review', 'refactoring', 'testing', 'patch'],
+    args: ['exec', '--full-auto', '--skip-git-repo-check', '-'],
+    description: 'OpenAI Codex CLI coding agent',
+  },
+  aider: {
+    caps: ['coding', 'git', 'patch', 'refactoring'],
+    args: ['--yes-always', '--no-auto-commits', '--message', '{{prompt}}'],
+    description: 'Aider git-native CLI coding agent',
+  },
+  gemini: {
+    caps: ['coding', 'chat', 'research', 'analysis'],
+    args: ['-p', '{{prompt}}'],
+    description: 'Google Gemini CLI coding and research agent',
+  },
+  goose: {
+    caps: ['coding', 'automation', 'research'],
+    args: ['run', '--no-session', '--text', '{{prompt}}'],
+    description: 'Block Goose developer CLI agent',
+  },
+  ollama: {
+    caps: ['llm', 'chat', 'local'],
+    args: [],
+    description: 'Local Ollama CLI model runner',
+  },
+  bash: {
+    caps: ['shell', 'scripts', 'ops'],
+    args: [],
+    description: 'Bash shell script runner',
+  },
 };
 
 // Never auto-expose raw shell (`bash`) without explicit `--binary bash` or `--allow-shell` (SEC-07).
@@ -39,6 +72,8 @@ export interface DiscoveredQuickstartAgent {
   capabilities: string[];
   concurrency?: number;
   sandbox?: 'none' | 'standard';
+  cwd?: string;
+  allowedCwds?: string[];
   http?: {
     url: string;
     format: 'ollama' | 'openai';
@@ -83,42 +118,58 @@ function hasBinaryOnPath(bin: string): boolean {
 export async function discoverLocalAgents(opts: {
   explicitBinary?: string;
   allowShell?: boolean;
+  includeOpenAi?: boolean;
+  noOpenAi?: boolean;
+  launchCwd?: string;
+  homeDir?: string;
   ollamaModelsOverride?: string[];
   installedBinariesOverride?: string[];
   env?: NodeJS.ProcessEnv;
 } = {}): Promise<DiscoveredQuickstartAgent[]> {
   const out: DiscoveredQuickstartAgent[] = [];
   const env = opts.env ?? process.env;
+  const launchCwd = resolve(opts.launchCwd ?? process.cwd());
+  const home = resolve(opts.homeDir ?? homedir());
+  const defaultAllowedCwds = [...new Set([launchCwd, home])];
+
   const isInstalled = (b: string) =>
     opts.installedBinariesOverride ? opts.installedBinariesOverride.includes(b) : hasBinaryOnPath(b);
 
   if (opts.explicitBinary) {
-    const preset = AGENT_PRESETS[opts.explicitBinary] ?? { caps: ['general'], args: [] };
+    const preset = AGENT_PRESETS[opts.explicitBinary] ?? {
+      caps: ['general'],
+      args: [],
+      description: `${opts.explicitBinary} CLI agent`,
+    };
     out.push({
       name: opts.explicitBinary,
       driver: 'exec',
       binary: opts.explicitBinary,
       args: [...preset.args],
-      description: `${opts.explicitBinary} on localhost`,
+      description: preset.description,
       capabilities: [...preset.caps],
       concurrency: 2,
       sandbox: 'standard',
+      cwd: launchCwd,
+      allowedCwds: defaultAllowedCwds,
     });
     return out;
   }
 
   for (const bin of CANDIDATES) {
     if (!isInstalled(bin)) continue;
-    const preset = AGENT_PRESETS[bin] ?? { caps: ['general'], args: [] };
+    const preset = AGENT_PRESETS[bin]!;
     out.push({
       name: bin,
       driver: 'exec',
       binary: bin,
       args: [...preset.args],
-      description: `${bin} CLI on localhost`,
+      description: preset.description,
       capabilities: [...preset.caps],
       concurrency: 2,
       sandbox: 'standard',
+      cwd: launchCwd,
+      allowedCwds: defaultAllowedCwds,
     });
   }
 
@@ -138,18 +189,22 @@ export async function discoverLocalAgents(opts: {
     });
   }
 
-  if (env.OPENAI_API_KEY?.trim()) {
+  const hasOpenAiKey = Boolean(env.OPENAI_API_KEY?.trim());
+  if (!opts.noOpenAi && (opts.includeOpenAi || hasOpenAiKey)) {
+    if (hasOpenAiKey) {
+      console.log('[quickstart] Detected OPENAI_API_KEY -> exposing chatgpt[http]');
+    }
     out.push({
       name: 'chatgpt',
       driver: 'http',
-      description: 'OpenAI ChatGPT API (local headersEnv key)',
+      description: 'OpenAI ChatGPT HTTP model',
       capabilities: ['llm', 'chat', 'coding', 'reasoning'],
       concurrency: 4,
       http: {
         url: 'https://api.openai.com/v1/chat/completions',
         format: 'openai',
         model: env.OPENAI_MODEL?.trim() || 'gpt-4o-mini',
-        headersEnv: { Authorization: 'OPENAI_BEARER_HEADER' },
+        headersEnv: { Authorization: 'OPENAI_API_KEY' },
       },
     });
   }
@@ -160,10 +215,12 @@ export async function discoverLocalAgents(opts: {
       driver: 'exec',
       binary: 'bash',
       args: [],
-      description: 'bash on localhost',
+      description: 'Bash shell script runner',
       capabilities: ['shell', 'scripts', 'ops'],
       concurrency: 1,
       sandbox: 'standard',
+      cwd: launchCwd,
+      allowedCwds: defaultAllowedCwds,
     });
   }
 
@@ -174,7 +231,7 @@ export function renderQuickstartYaml(agents: DiscoveredQuickstartAgent[]): strin
   const lines: string[] = [
     'worker:',
     '  name: local-workstation',
-    '  description: Auto-discovered multi-model local fleet',
+    '  description: Auto-discovered multi-model fleet',
     '  maxConcurrency: 4',
     'agents:',
   ];
@@ -186,7 +243,13 @@ export function renderQuickstartYaml(agents: DiscoveredQuickstartAgent[]): strin
     lines.push(`    description: ${JSON.stringify(a.description)}`);
     lines.push(`    capabilities: ${JSON.stringify(a.capabilities)}`);
     lines.push(`    concurrency: ${a.concurrency ?? 2}`);
-    if (a.driver === 'exec') lines.push(`    sandbox: ${a.sandbox ?? 'standard'}`);
+    if (a.driver === 'exec') {
+      lines.push(`    sandbox: ${a.sandbox ?? 'standard'}`);
+      if (a.cwd) lines.push(`    cwd: ${JSON.stringify(a.cwd)}`);
+      if (a.allowedCwds && a.allowedCwds.length > 0) {
+        lines.push(`    allowedCwds: ${JSON.stringify(a.allowedCwds)}`);
+      }
+    }
     if (a.http) {
       lines.push('    http:');
       lines.push(`      url: ${JSON.stringify(a.http.url)}`);
@@ -201,6 +264,87 @@ export function renderQuickstartYaml(agents: DiscoveredQuickstartAgent[]): strin
     }
   }
   return lines.join('\n') + '\n';
+}
+
+/**
+ * Merge newly discovered local agents into an existing `anyagent.yaml` on re-run
+ * without clobbering user customizations, ensuring startup logs match declared agents.
+ */
+export function mergeQuickstartYaml(
+  existingYamlText: string,
+  discovered: DiscoveredQuickstartAgent[],
+): { yamlText: string; addedNames: string[]; allNames: string[] } {
+  let doc: Record<string, unknown> = {};
+  try {
+    const parsed = YAML.parse(existingYamlText);
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      doc = parsed as Record<string, unknown>;
+    }
+  } catch {
+    const fresh = renderQuickstartYaml(discovered);
+    return {
+      yamlText: fresh,
+      addedNames: discovered.map(d => d.name),
+      allNames: discovered.map(d => d.name),
+    };
+  }
+
+  const existingAgents = Array.isArray(doc.agents)
+    ? [...(doc.agents as Array<Record<string, unknown>>)]
+    : [];
+  const existingByName = new Map<string, Record<string, unknown>>();
+  for (const entry of existingAgents) {
+    if (entry && typeof entry.name === 'string') {
+      existingByName.set(entry.name, entry);
+    }
+  }
+
+  const addedNames: string[] = [];
+  for (const d of discovered) {
+    const existing = existingByName.get(d.name);
+    if (!existing) {
+      const serialized: Record<string, unknown> = {
+        name: d.name,
+        driver: d.driver,
+        ...(d.binary ? { binary: d.binary } : {}),
+        ...(d.args && d.args.length > 0 ? { args: d.args } : {}),
+        description: d.description,
+        capabilities: d.capabilities,
+        concurrency: d.concurrency ?? 2,
+        ...(d.driver === 'exec' ? { sandbox: d.sandbox ?? 'standard' } : {}),
+        ...(d.cwd ? { cwd: d.cwd } : {}),
+        ...(d.allowedCwds && d.allowedCwds.length > 0 ? { allowedCwds: d.allowedCwds } : {}),
+        ...(d.http ? { http: d.http } : {}),
+      };
+      existingAgents.push(serialized);
+      existingByName.set(d.name, serialized);
+      addedNames.push(d.name);
+    } else if (d.driver === 'exec' && d.cwd) {
+      // Ensure current launchCwd is included in allowedCwds when re-running from a new project dir
+      const curAllowed = Array.isArray(existing.allowedCwds)
+        ? (existing.allowedCwds as unknown[]).filter((x): x is string => typeof x === 'string')
+        : [];
+      if (curAllowed.length > 0 && !curAllowed.includes(d.cwd)) {
+        existing.allowedCwds = [...new Set([...curAllowed, d.cwd])];
+        addedNames.push(`${d.name}:cwd`);
+      }
+    }
+  }
+
+  doc.worker = doc.worker && typeof doc.worker === 'object'
+    ? doc.worker
+    : { name: 'local-workstation', description: 'Auto-discovered multi-model fleet', maxConcurrency: 4 };
+  doc.agents = existingAgents;
+
+  const allNames = existingAgents
+    .map(a => (typeof a?.name === 'string' ? a.name : ''))
+    .filter(Boolean);
+
+  return {
+    yamlText: addedNames.length > 0 ? YAML.stringify(doc) : existingYamlText,
+    addedNames: addedNames.filter(n => !n.endsWith(':cwd')),
+    allNames,
+  };
 }
 
 /**
@@ -232,45 +376,68 @@ async function waitForHealth(port: number, timeoutMs = 5000): Promise<boolean> {
   return false;
 }
 
-interface Args {
+export interface QuickstartArgs {
   wire: boolean;
   config?: string;
   port?: number;
   wsPort?: number;
+  baseDir: string;
   hubDir: string;
   workerDir: string;
-  /** Skip local worker spawn even if an AI CLI is on PATH. */
   hubOnly: boolean;
-  /** Force a specific binary instead of PATH-autodetect. */
   binary?: string;
-  /** Opt in to bash fallback if no AI CLI is installed. */
   allowShell: boolean;
+  includeOpenAi: boolean;
+  noOpenAi: boolean;
 }
 
-function parseArgs(argv: string[]): Args {
-  const hubDir = resolve(process.env.ANYAGENT_HUB_DIR ?? './anyagent-hub');
-  const out: Args = {
+export function parseQuickstartArgs(argv: string[], home = homedir(), env: NodeJS.ProcessEnv = process.env): QuickstartArgs {
+  let baseDir = join(home, '.anyagent');
+  let explicitHubDir: string | undefined = env.ANYAGENT_HUB_DIR?.trim() ? resolve(env.ANYAGENT_HUB_DIR.trim()) : undefined;
+  let explicitWorkerDir: string | undefined;
+
+  const out: QuickstartArgs = {
     wire: true,
-    hubDir,
-    workerDir: resolve('./anyagent-worker'),
+    baseDir,
+    hubDir: explicitHubDir ?? join(baseDir, 'hub'),
+    workerDir: join(baseDir, 'worker'),
     hubOnly: false,
     allowShell: false,
+    includeOpenAi: false,
+    noOpenAi: false,
   };
+
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     const next = argv[i + 1];
     switch (a) {
-      case '--no-wire':     out.wire = false; break;
-      case '--config':      out.config = next; i++; break;
-      case '--port':        out.port = parseInt(next, 10); i++; break;
-      case '--ws-port':     out.wsPort = parseInt(next, 10); i++; break;
-      case '--dir':         out.hubDir = resolve(next); i++; break;
-      case '--worker-dir':  out.workerDir = resolve(next); i++; break;
-      case '--hub-only':    out.hubOnly = true; break;
-      case '--binary':      out.binary = next; i++; break;
-      case '--allow-shell': out.allowShell = true; break;
+      case '--no-wire':        out.wire = false; break;
+      case '--config':         out.config = next; i++; break;
+      case '--port':           out.port = parseInt(next, 10); i++; break;
+      case '--ws-port':        out.wsPort = parseInt(next, 10); i++; break;
+      case '--dir': {
+        baseDir = resolve(next);
+        out.baseDir = baseDir;
+        // Support legacy hub-only directory if `.env` already sits directly inside `--dir`
+        if (existsSync(join(baseDir, '.env')) && !existsSync(join(baseDir, 'hub'))) {
+          explicitHubDir = baseDir;
+        } else {
+          explicitHubDir = join(baseDir, 'hub');
+        }
+        i++;
+        break;
+      }
+      case '--worker-dir':     explicitWorkerDir = resolve(next); i++; break;
+      case '--hub-only':       out.hubOnly = true; break;
+      case '--binary':         out.binary = next; i++; break;
+      case '--allow-shell':    out.allowShell = true; break;
+      case '--include-openai': out.includeOpenAi = true; break;
+      case '--no-openai':      out.noOpenAi = true; break;
     }
   }
+
+  out.hubDir = explicitHubDir ?? join(baseDir, 'hub');
+  out.workerDir = explicitWorkerDir ?? join(baseDir, 'worker');
   return out;
 }
 
@@ -279,11 +446,12 @@ function rand(): string {
 }
 
 export async function runQuickstart(argv: string[]): Promise<number> {
-  const args = parseArgs(argv);
+  const args = parseQuickstartArgs(argv);
   const mcpPort = args.port ?? 3000;
   const wsPort = args.wsPort ?? 8080;
+  const launchCwd = process.cwd();
 
-  // 1. Ensure the hub directory exists with data/ + logs/
+  // 1. Ensure the hub directory exists with data/ + logs/ under ~/.anyagent/hub (or --dir)
   mkdirSync(join(args.hubDir, 'data'), { recursive: true, mode: 0o700 });
   mkdirSync(join(args.hubDir, 'logs'), { recursive: true, mode: 0o700 });
 
@@ -315,31 +483,54 @@ export async function runQuickstart(argv: string[]): Promise<number> {
     console.log(`[quickstart] wrote ${envPath}`);
   }
 
-  // 3. Wire MCP config (optional)
+  // 3. Auto-discover ALL local AI CLIs, running Ollama models & optional HTTP models.
+  const discovered = args.hubOnly
+    ? []
+    : await discoverLocalAgents({
+        explicitBinary: args.binary,
+        allowShell: args.allowShell,
+        includeOpenAi: args.includeOpenAi,
+        noOpenAi: args.noOpenAi,
+        launchCwd,
+      });
+
+  // 4. Wire MCP config (`http://127.0.0.1:<port>/mcp`, creating ~/.claude.json if claude CLI is installed)
   if (args.wire) {
-    const wireArgs = ['--url', `http://127.0.0.1:${mcpPort}`, '--token', mcpToken];
-    if (args.config) wireArgs.push('--config', args.config);
+    const mcpEndpointUrl = `http://127.0.0.1:${mcpPort}/mcp`;
+    const wireArgs = ['--url', mcpEndpointUrl, '--token', mcpToken];
+    if (args.config) {
+      wireArgs.push('--config', args.config);
+    } else if (hasBinaryOnPath('claude') || discovered.some(d => d.binary === 'claude')) {
+      wireArgs.push('--create');
+    }
     const rc = await runWireMcp(wireArgs);
     if (rc === 2) {
       console.log('[quickstart] Paste this into your MCP client config (or re-run with --config <path>):');
-      await runWireMcp(['--url', `http://127.0.0.1:${mcpPort}`, '--token', mcpToken, '--print']);
+      await runWireMcp(['--url', mcpEndpointUrl, '--token', mcpToken, '--print']);
     } else if (rc !== 0) {
       console.error('[quickstart] wire-mcp failed; continuing with hub start');
     }
   }
 
-  // 4. Auto-discover ALL local AI CLIs, running Ollama models & optional HTTP models.
-  const discovered = args.hubOnly
-    ? []
-    : await discoverLocalAgents({ explicitBinary: args.binary, allowShell: args.allowShell });
-
-  if (discovered.length > 0) {
+  let effectiveAgentNames = discovered.map(d => d.name);
+  if (discovered.length > 0 || existsSync(join(args.workerDir, 'anyagent.yaml'))) {
     mkdirSync(args.workerDir, { recursive: true, mode: 0o700 });
     const workerYamlPath = join(args.workerDir, 'anyagent.yaml');
     if (!existsSync(workerYamlPath)) {
       writeFileSync(workerYamlPath, renderQuickstartYaml(discovered), { mode: 0o600 });
       chmodSync(workerYamlPath, 0o600);
+    } else {
+      const merged = mergeQuickstartYaml(readFileSync(workerYamlPath, 'utf-8'), discovered);
+      if (merged.yamlText !== readFileSync(workerYamlPath, 'utf-8')) {
+        writeFileSync(workerYamlPath, merged.yamlText, { mode: 0o600 });
+        chmodSync(workerYamlPath, 0o600);
+        if (merged.addedNames.length > 0) {
+          console.log(`[quickstart] merged newly discovered agent(s) into ${workerYamlPath}: ${merged.addedNames.join(', ')}`);
+        }
+      }
+      effectiveAgentNames = merged.allNames;
     }
+
     const workerEnvPath = join(args.workerDir, '.env');
     if (!existsSync(workerEnvPath)) {
       writeFileSync(workerEnvPath, [
@@ -350,18 +541,33 @@ export async function runQuickstart(argv: string[]): Promise<number> {
         '',
       ].join('\n'), { mode: 0o600 });
       chmodSync(workerEnvPath, 0o600);
+    } else {
+      let envText = readFileSync(workerEnvPath, 'utf-8');
+      const upsert = (k: string, v: string) => {
+        const re = new RegExp(`^${k}=.*$`, 'm');
+        envText = re.test(envText) ? envText.replace(re, `${k}=${v}`) : `${envText.trimEnd()}\n${k}=${v}\n`;
+      };
+      upsert('HUB_URL', `ws://127.0.0.1:${wsPort}`);
+      if (wsSecret) upsert('WS_SECRET', wsSecret);
+      writeFileSync(workerEnvPath, envText, { mode: 0o600 });
+      chmodSync(workerEnvPath, 0o600);
     }
   }
 
-  // 5. Start the hub as a child process.
+  // 5. Start the hub as a headless child process so TTY REPL never collides with quickstart logs.
   console.log('');
-  console.log(`[quickstart] starting hub (Ctrl+C to stop)...`);
+  console.log('[quickstart] starting hub (Ctrl+C to stop)...');
+  console.log(`[quickstart] State dir:        ${args.baseDir}`);
   console.log(`[quickstart] MCP endpoint:     http://127.0.0.1:${mcpPort}/mcp`);
   console.log(`[quickstart] ChatGPT OpenAPI:  http://127.0.0.1:${mcpPort}/openapi.json`);
 
   const hubChild = spawn(process.execPath, selfExecArgs('hub'), {
     stdio: 'inherit',
-    env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir },
+    env: {
+      ...process.env,
+      ANYAGENT_HUB_DIR: args.hubDir,
+      ANYAGENT_HEADLESS: '1',
+    },
   });
 
   // 6. Wait for /health, mint 1-click Operator Console link, and launch multi-model worker.
@@ -373,19 +579,19 @@ export async function runQuickstart(argv: string[]): Promise<number> {
       const linkRes = await adminRequest<{ url?: string }>(sockPath, 'POST', '/v1/console/magic-link', {});
       if (linkRes.status === 200 && linkRes.data?.url) {
         console.log('');
-        console.log(`[quickstart] Operator Console (Council, Pipelines, Memory, Live PTY):`);
+        console.log('[quickstart] Operator Console (Council, Pipelines, Memory, Live PTY):');
         console.log(`  ${linkRes.data.url}`);
         console.log('');
       }
     } catch { /* admin socket optional on Windows */ }
   }
 
-  if (discovered.length > 0) {
+  if (!args.hubOnly && effectiveAgentNames.length > 0) {
     if (!healthy) {
       console.error(`[quickstart] Hub did not respond on http://127.0.0.1:${mcpPort}/health within 6s — skipping local worker.`);
     } else {
       const pairResult = spawnSync(process.execPath, selfExecArgs('pair'), {
-        env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir },
+        env: { ...process.env, ANYAGENT_HUB_DIR: args.hubDir, ANYAGENT_HEADLESS: '1' },
         encoding: 'utf-8',
       });
       const code = pairResult.stdout.trim();
@@ -402,21 +608,17 @@ export async function runQuickstart(argv: string[]): Promise<number> {
           writeFileSync(workerEnvPath, withCode, { mode: 0o600 });
           chmodSync(workerEnvPath, 0o600);
         }
-        const workerEnv: NodeJS.ProcessEnv = { ...process.env };
-        if (process.env.OPENAI_API_KEY?.trim()) {
-          workerEnv.OPENAI_BEARER_HEADER = `Bearer ${process.env.OPENAI_API_KEY.trim()}`;
-        }
-        console.log(`[quickstart] starting local multi-model worker (${discovered.map(d => d.name).join(', ')})...`);
+        console.log(`[quickstart] starting local multi-model worker (${effectiveAgentNames.join(', ')})...`);
         workerChild = spawn(process.execPath, selfExecArgs('worker'), {
           stdio: 'inherit',
           cwd: args.workerDir,
-          env: workerEnv,
+          env: { ...process.env },
         });
       }
     }
-  } else {
-    console.log(`[quickstart] No local AI CLI or Ollama models detected.`);
-    console.log(`[quickstart] Install Ollama, Claude Code, Codex, or Gemini CLI — or pair a remote worker in the Operator Console!`);
+  } else if (!args.hubOnly) {
+    console.log('[quickstart] No local AI CLI or Ollama models detected.');
+    console.log('[quickstart] Install Ollama, Claude Code, Codex, or Gemini CLI — or pair a remote worker in the Operator Console!');
   }
 
   return new Promise<number>((resolvePromise) => {

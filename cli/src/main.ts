@@ -108,6 +108,14 @@ async function main(): Promise<number> {
 
 // Injected by bundler via esbuild define
 declare const __ANYAGENT_VERSION__: string;
+declare const __ANYAGENT_EMBEDDED_RECIPES_PAYLOAD__:
+  | { manifestRaw: string; files: Record<string, string> }
+  | undefined;
+
+if (typeof __ANYAGENT_EMBEDDED_RECIPES_PAYLOAD__ !== 'undefined' && __ANYAGENT_EMBEDDED_RECIPES_PAYLOAD__) {
+  (globalThis as Record<string, unknown>).__ANYAGENT_EMBEDDED_RECIPES__ ??= __ANYAGENT_EMBEDDED_RECIPES_PAYLOAD__;
+}
+
 const VERSION =
   typeof __ANYAGENT_VERSION__ === 'string' && __ANYAGENT_VERSION__.length > 0
     ? __ANYAGENT_VERSION__

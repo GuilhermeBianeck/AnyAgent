@@ -22,18 +22,18 @@ import {
   createTaskId, findAgentByCapability, resolveShortFormAgent, startAgentForTask,
   cancelTask, handleApprovalDecision, revokeWorker, isHubPaused, setHubPaused, panicStopAll,
   listApprovalPolicies, insertApprovalPolicy, deleteApprovalPolicy, sendTtyInput,
+  approveWorkerPairing, rejectWorkerPairing,
 } from './manager.js';
-import { isNodeOnline } from './gateway.js';
+import * as gatewayMod from './gateway.js';
 import { listPendingReviews, approvePendingAgent, rejectPendingAgent } from './declare.js';
 import { createToken, listTokens, revokeToken, TokenError } from './tokens.js';
-import { recentAudit } from './audit.js';
+import * as auditMod from './audit.js';
 import { eventBus } from './event-bus.js';
 import { scheduler } from './scheduler.js';
 import { getBuildInfo, uptimeSeconds } from './build-info.js';
 import { getHubIdentity } from './hub-identity.js';
 import { createJoinOffer } from './join.js';
 import { renderQrSvg } from './qr.js';
-import { stripTerminalControl } from './output.js';
 import {
   buildLogoutCookie, buildSessionCookie, consumeMagicLink, createConsoleSession,
   createMagicLink, getOrCreateVapidPublicKey, getRegisteredPasskeysSummary,
@@ -52,7 +52,6 @@ import {
 } from './enterprise-auth.js';
 import { evaluateActiveCedar, getCedarPolicySource, setCedarPolicySource } from './cedar.js';
 import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
-import { getStorageAdapter } from './storage-adapter.js';
 import { runCouncil, runFallbackChain, runPipeline, type PipelineStepSpec } from './orchestrator.js';
 import { listMemories, removeMemoryById, saveMemory, searchMemories } from './memory.js';
 import {
@@ -67,9 +66,63 @@ import {
 } from './http-security.js';
 import type { PolicyAction } from './types.js';
 
+const { isNodeOnline, onPairingRequest } = gatewayMod;
+const { recentAudit } = auditMod;
+
 const MAX_BODY_BYTES = 262_144;
 const MAX_TASK_LOG_BYTES = 65_536;
 const MAX_TRACKED_TASK_LOGS = 60;
+
+// Strip OSC/DCS/APC/PM, 2-byte ESC/charset codes, and all CSI sequences EXCEPT SGR (`m`) and Erase-in-Line (`K`).
+const NON_SGR_ANSI_RE =
+  /\x1B\][^\x07\x1B]*(?:\x07|\x1B\\)|\x1B[PX^_][^\x1B]*\x1B\\|\x1B\[(?![0-9;]*m|[0-2]?K)[0-?]*[ -/]*[@-~]|\x1B[@-Z\\-_]|\x1B[()][AB012]/g;
+const CONSOLE_CTRL_BIDI_RE =
+  /[\u0000-\u0008\u000B\u000C\u000E-\u001A\u001C-\u001F\u007F-\u009F\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]/g;
+
+/**
+ * Sanitize untrusted worker chunks while preserving SGR colors (`\x1b[...m`)
+ * and folding `\r` carriage-return overwrites + `\x1b[2K`/`\x1b[K` erase-line
+ * sequences so rolling live logs match real terminal output cleanly.
+ */
+export function sanitizeAndFoldTerminalLog(prev: string, rawChunk: string): string {
+  const safeChunk = rawChunk.replace(NON_SGR_ANSI_RE, '').replace(CONSOLE_CTRL_BIDI_RE, '');
+  if (!safeChunk) return prev;
+  const combined = (prev + safeChunk).replace(/\r\n/g, '\n');
+  const rawLines = combined.split('\n');
+  const lastIdx = rawLines.length - 1;
+  const folded = rawLines.map((line, idx) => {
+    if (!line.includes('\r') && !line.includes('\x1B[')) return line;
+    const segs = line.split('\r');
+    let cur = segs[0];
+    const k2First = cur.lastIndexOf('\x1B[2K');
+    if (k2First >= 0) cur = cur.slice(k2First + 4);
+    cur = cur.replace(/\x1B\[0?K/g, '');
+    let trailingCr = false;
+    for (let i = 1; i < segs.length; i++) {
+      const seg = segs[i];
+      if (seg === '') {
+        if (idx === lastIdx && i === segs.length - 1) trailingCr = true;
+        continue;
+      }
+      const k2 = seg.lastIndexOf('\x1B[2K');
+      if (k2 >= 0) {
+        cur = seg.slice(k2 + 4).replace(/\x1B\[0?K/g, '');
+        continue;
+      }
+      if (/^\x1B\[0?K/.test(seg)) {
+        cur = seg.replace(/^\x1B\[0?K/, '').replace(/\x1B\[0?K/g, '');
+        continue;
+      }
+      cur = seg.replace(/\x1B\[0?K/g, '');
+    }
+    return trailingCr ? `${cur}\r` : cur;
+  });
+  let next = folded.join('\n');
+  if (next.length > MAX_TASK_LOG_BYTES) {
+    next = next.slice(next.length - MAX_TASK_LOG_BYTES);
+  }
+  return next;
+}
 
 // Live rolling output buffer per task so opening an active task hydrates immediately
 const taskLiveLogs = new Map<string, string>();
@@ -79,18 +132,92 @@ function ensureTaskLogSubscriber(): void {
   if (logSubInstalled) return;
   logSubInstalled = true;
   eventBus.on('task.chunk', (evt) => {
-    const clean = stripTerminalControl(evt.text);
-    if (!clean) return;
     const prev = taskLiveLogs.get(evt.taskId) ?? '';
-    let next = prev + clean;
-    if (next.length > MAX_TASK_LOG_BYTES) {
-      next = next.slice(next.length - MAX_TASK_LOG_BYTES);
-    }
+    const next = sanitizeAndFoldTerminalLog(prev, evt.text);
+    if (!next && !prev) return;
     taskLiveLogs.set(evt.taskId, next);
     if (taskLiveLogs.size > MAX_TRACKED_TASK_LOGS) {
       const oldest = taskLiveLogs.keys().next().value;
       if (oldest) taskLiveLogs.delete(oldest);
     }
+  });
+}
+
+// Track manual non-loopback worker pairing requests so headless/Console hubs can approve/deny
+const trackedPendingPairings = new Map<string, { connId: string; name: string; description: string; requestedAt: string }>();
+let pairingSubInstalled = false;
+
+function ensurePairingSubscriber(): void {
+  if (pairingSubInstalled) return;
+  pairingSubInstalled = true;
+  onPairingRequest((connId, workerName, workerDesc) => {
+    trackedPendingPairings.set(connId, {
+      connId,
+      name: workerName || connId.slice(0, 8),
+      description: workerDesc || '',
+      requestedAt: new Date().toISOString(),
+    });
+    eventBus.bumpFleetRevision('pairing.requested');
+  });
+}
+
+function recordConsoleAudit(entry: {
+  principal: string;
+  tool: string;
+  outcome?: 'ok' | 'error' | 'denied';
+  durationMs?: number;
+  taskId?: string;
+  agent?: string;
+  node?: string;
+  intent?: string;
+  detail?: string;
+}): void {
+  const outcome = entry.outcome ?? 'ok';
+  const durationMs = entry.durationMs ?? 0;
+  const token = entry.principal.startsWith('console:') ? entry.principal : `console:${entry.principal}`;
+  const dynRecordAudit = (auditMod as Record<string, unknown>).recordAudit;
+  if (typeof dynRecordAudit === 'function') {
+    try {
+      (dynRecordAudit as (arg: Record<string, unknown>) => unknown)({
+        type: 'console.action',
+        surface: 'console',
+        tool: entry.tool,
+        action: entry.tool,
+        token,
+        principal: token,
+        outcome,
+        durationMs,
+        duration_ms: durationMs,
+        taskId: entry.taskId,
+        task_id: entry.taskId,
+        agent: entry.agent,
+        node: entry.node,
+        intent: entry.intent,
+        detail: entry.detail,
+      });
+      return;
+    } catch {
+      // Fallback to recordMcpCall if signature differs
+    }
+  }
+  auditMod.recordMcpCall({
+    tool: entry.tool,
+    token,
+    args: {
+      ...(entry.taskId ? { task_id: entry.taskId } : {}),
+      ...(entry.intent ? { intent: entry.intent } : {}),
+    },
+    result: {
+      isError: outcome === 'error',
+      structuredContent: {
+        ...(entry.taskId ? { taskId: entry.taskId } : {}),
+        ...(entry.agent ? { agent: entry.agent } : {}),
+        ...(entry.node ? { node: entry.node } : {}),
+        ...(entry.detail ? { status: entry.detail } : {}),
+      },
+    },
+    denied: outcome === 'denied' ? (entry.detail || 'denied') : undefined,
+    durationMs,
   });
 }
 
@@ -184,6 +311,7 @@ function enforceRole(principal: ConsolePrincipal, required: RbacRole, res: Serve
 
 export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promise<ConsoleServerHandle> {
   ensureTaskLogSubscriber();
+  ensurePairingSubscriber();
   const uiPort = opts.port ?? (parseInt(process.env.UI_PORT ?? '3030', 10) || 3030);
   const uiHost = opts.host ?? process.env.UI_HOST?.trim() ?? '127.0.0.1';
   const adminToken = opts.adminToken ?? process.env.MCP_TOKEN;
@@ -232,12 +360,37 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
     });
     const tasks = getRecentTasks(40).map(t => {
       const node = t.node_id ? getNodeById(t.node_id) : undefined;
+      const matchedAgent = t.agent_name
+        ? agents.find(a => a.name === t.agent_name && (!t.node_id || a.node_id === t.node_id))
+        : undefined;
       return {
         ...t,
         nodeAlias: t.node_id ? (node ? nodeDisplayAlias(node) : t.node_id.slice(0, 8)) : undefined,
+        agentDriver: matchedAgent?.driver ?? 'exec',
         liveLog: taskLiveLogs.get(t.task_id) ?? '',
       };
     });
+
+    const rawPendingPairings: Array<Record<string, unknown>> =
+      typeof gatewayMod.listPendingPairings === 'function'
+        ? (gatewayMod.listPendingPairings() as unknown as Array<Record<string, unknown>>)
+        : [...trackedPendingPairings.values()];
+    const pendingPairings = rawPendingPairings
+      .map(p => {
+        const cid = String(p.connId ?? p.requestId ?? p.wsId ?? '');
+        return {
+          requestId: String(p.requestId ?? cid),
+          connId: cid,
+          name: String(p.name ?? p.workerName ?? cid.slice(0, 8)),
+          description: String(p.description ?? p.workerDesc ?? ''),
+          ...(typeof p.publicKeyFingerprint === 'string' ? { publicKeyFingerprint: p.publicKeyFingerprint } : {}),
+          ...(typeof p.remoteAddress === 'string' ? { remoteAddress: p.remoteAddress } : {}),
+          ...(typeof p.requestedAt === 'string' ? { requestedAt: p.requestedAt } : {}),
+        };
+      })
+      .filter(p => Boolean(p.connId));
+
+    const cedarSnap = getCedarPolicySource();
 
     const scheme = useTls ? 'https' : 'http';
     const hostHeader = req.headers.host?.split(':')[0] || (uiHost === '0.0.0.0' ? '127.0.0.1' : uiHost);
@@ -254,15 +407,17 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       workers,
       agents: agentList,
       tasks,
+      pendingPairings,
       pendingApprovals: getPendingApprovalTasks(50),
       pendingReviews: listPendingReviews(),
       policies: listApprovalPolicies(),
       tokens: listTokens(),
       passkeys: getRegisteredPasskeysSummary(),
       pushSubscriptionsCount: listConsolePushSubscriptions().length,
-      storage: getStorageAdapter().health(),
+      storage: { backend: 'sqlite', connected: true },
       telemetry: getTelemetrySnapshot(),
-      cedarCount: getCedarPolicySource().policies.length,
+      cedarCount: cedarSnap.policies.length,
+      cedarSource: cedarSnap.source,
       rbacRoles: getAllRbacRoles(),
       privacyShieldMode: getPrivacyShieldMode(),
       injectionGuardMode: getInjectionGuardMode(),
@@ -279,7 +434,6 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         slack: Boolean(process.env.SLACK_WEBHOOK_URL),
         ntfy: Boolean(process.env.NTFY_URL),
         gotify: Boolean(process.env.GOTIFY_URL && process.env.GOTIFY_TOKEN),
-        blindRelay: Boolean(process.env.BLIND_RELAY_URL && process.env.BLIND_RELAY_RECIPIENT_PUBKEY),
       },
     };
   };
@@ -330,9 +484,31 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!consumed) {
           consoleAuthFailLimiter.record(clientIp);
           res.writeHead(401, { ...reqHeaders, 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
-          res.end('<!doctype html><html><body style="font-family:system-ui;padding:32px"><h2>Invalid or expired magic link</h2><p>Generate a fresh link with <code>anyagent ctl console-link</code>.</p><p><a href="/">Back to Console</a></p></body></html>');
+          res.end(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Invalid or Expired Magic Link · AnyAgent Console</title>
+  <link rel="icon" type="image/svg+xml" href="/icon.svg">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <main class="auth-wrap" aria-label="Authentication error">
+    <div class="auth-card stack">
+      <h1><img src="/icon.svg" width="28" height="28" alt=""> Invalid or expired magic link</h1>
+      <p class="muted" style="margin:0">One-time magic links expire after 5 minutes and cannot be replayed. Mint a fresh link from your Hub terminal:</p>
+      <pre>anyagent ctl console-link</pre>
+      <div class="row">
+        <a href="/" class="btn primary" style="text-decoration:none">Back to Sign In</a>
+      </div>
+    </div>
+  </main>
+</body>
+</html>`);
           return;
         }
+        recordConsoleAudit({ principal: consumed.principal.principal, tool: 'console.auth.magic_link', detail: 'ok' });
         res.writeHead(302, {
           ...reqHeaders,
           Location: '/',
@@ -361,6 +537,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           sendJson(res, 401, { error: 'Invalid admin token (MCP_TOKEN)' }, undefined, useTls);
           return;
         }
+        recordConsoleAudit({ principal: session.principal.principal, tool: 'console.auth.login', detail: 'admin_token' });
         sendJson(
           res,
           200,
@@ -429,8 +606,8 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
-      // Unauthenticated passkey login challenge + verify
-      if (method === 'POST' && pathname === '/api/auth/passkey/login/options') {
+      // Unauthenticated passkey login challenge + verify (aliases /auth/webauthn/* and /api/auth/passkey/*)
+      if (method === 'POST' && (pathname === '/api/auth/passkey/login/options' || pathname === '/auth/webauthn/login/options')) {
         if (!checkCsrf(req)) { sendJson(res, 403, { error: 'CSRF validation failed' }); return; }
         const passkeys = getRegisteredPasskeysSummary();
         if (passkeys.length === 0) { sendJson(res, 404, { error: 'No passkeys registered' }); return; }
@@ -443,7 +620,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/auth/passkey/login/verify') {
+      if (method === 'POST' && (pathname === '/api/auth/passkey/login/verify' || pathname === '/auth/webauthn/login/verify')) {
         if (!checkCsrf(req)) { sendJson(res, 403, { error: 'CSRF validation failed' }, undefined, useTls); return; }
         const rl = consoleAuthFailLimiter.isBlocked(clientIp);
         if (rl.blocked) {
@@ -466,6 +643,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           return;
         }
         const session = createConsoleSession(`passkey:${verified.label ?? 'operator'}`, 'passkey', true);
+        recordConsoleAudit({ principal: session.principal.principal, tool: 'console.auth.login', detail: 'admin_token' });
         sendJson(
           res,
           200,
@@ -490,7 +668,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       }
 
       // --- Passkey Registration & Step-Up (Authenticated) ---
-      if (method === 'POST' && pathname === '/api/auth/passkey/register/options') {
+      if (method === 'POST' && (pathname === '/api/auth/passkey/register/options' || pathname === '/auth/webauthn/register/options')) {
         const { challengeId, challenge } = issueWebAuthnChallenge('register');
         sendJson(res, 200, {
           challengeId,
@@ -502,7 +680,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/auth/passkey/register/verify') {
+      if (method === 'POST' && (pathname === '/api/auth/passkey/register/verify' || pathname === '/auth/webauthn/register/verify')) {
         const body = await readJsonBody(req);
         const resReg = registerPasskeyCredential({
           challengeId: String(body.challengeId ?? ''),
@@ -512,11 +690,17 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           label: typeof body.label === 'string' ? body.label : undefined,
           expectedHost: req.headers.host,
         });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.passkey.register',
+          outcome: resReg.ok ? 'ok' : 'error',
+          detail: typeof body.label === 'string' ? body.label : undefined,
+        });
         sendJson(res, resReg.ok ? 201 : 400, resReg);
         return;
       }
 
-      if (method === 'POST' && pathname === '/api/auth/passkey/step-up/options') {
+      if (method === 'POST' && (pathname === '/api/auth/passkey/step-up/options' || pathname === '/auth/webauthn/step-up/options')) {
         const passkeys = getRegisteredPasskeysSummary();
         if (passkeys.length === 0) { sendJson(res, 404, { error: 'No passkeys registered' }); return; }
         const { challengeId, challenge } = issueWebAuthnChallenge('step_up');
@@ -643,9 +827,20 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           conversationSessionId: sessionId,
           cwd,
         });
+        const isFail = started.outcome === 'offline' || started.outcome === 'failed' || started.outcome === 'queue_full';
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.task.launch',
+          outcome: isFail ? 'error' : 'ok',
+          taskId,
+          agent: agent.name,
+          node: started.nodeAlias,
+          intent,
+          detail: started.outcome,
+        });
         sendJson(
           res,
-          started.outcome === 'offline' || started.outcome === 'failed' || started.outcome === 'queue_full' ? 409 : 200,
+          isFail ? 409 : 200,
           { ...started, routingDecision, task: getTask(taskId) },
         );
         return;
@@ -656,6 +851,13 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!enforceRole(principal, 'operator', res)) return;
         const id = decodeURIComponent(taskCancelMatch[1]);
         const result = cancelTask(id, `console:${principal.principal}`);
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.task.cancel',
+          outcome: result.ok ? 'ok' : 'error',
+          taskId: id,
+          detail: result.ok ? 'cancelled' : result.reason,
+        });
         sendJson(res, result.ok ? 200 : 400, result);
         return;
       }
@@ -682,6 +884,14 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           allowContext: true,
           conversationSessionId: prev.conversation_session_id,
         });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.task.retry',
+          taskId: newId,
+          agent: agent.name,
+          node: started.nodeAlias,
+          detail: `from:${id}`,
+        });
         sendJson(res, 200, { ...started, task: getTask(newId) });
         return;
       }
@@ -695,10 +905,28 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           sendJson(res, 409, { error: 'Task is not currently running on a worker' });
           return;
         }
+        const taskAgent = task.agent_name
+          ? getAllAgents().find(a => a.name === task.agent_name && a.node_id === task.node_id)
+          : undefined;
+        if (taskAgent && (taskAgent.driver ?? 'exec') !== 'pty') {
+          sendJson(res, 409, { error: 'Interactive stdin is only supported for PTY-driver tasks' });
+          return;
+        }
         const body = await readJsonBody(req);
         const data = typeof body.data === 'string' ? body.data : '';
         if (!data) { sendJson(res, 400, { error: 'Missing input "data"' }); return; }
-        const ok = sendTtyInput(task.node_id, data);
+        const ok = (sendTtyInput as unknown as (nodeId: string, input: string, taskId?: string) => boolean)(
+          task.node_id,
+          data,
+          task.task_id,
+        );
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.task.input',
+          outcome: ok ? 'ok' : 'error',
+          taskId: task.task_id,
+          agent: task.agent_name ?? undefined,
+        });
         sendJson(res, ok ? 200 : 409, ok ? { ok: true } : { error: 'Worker is offline' });
         return;
       }
@@ -719,6 +947,12 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
             { source: resDec.task.source, tokenLabel: resDec.task.token_label },
           );
         }
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: `console.approval.${decision}`,
+          taskId: id,
+          agent: resDec.agentName,
+        });
         sendJson(res, 200, { ok: true, decision, taskId: id, started });
         return;
       }
@@ -733,6 +967,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           return;
         }
         setApprovalMode(0, mode);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.approval.mode', detail: mode });
         sendJson(res, 200, { ok: true, mode });
         return;
       }
@@ -747,6 +982,13 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         const result = action === 'approve'
           ? approvePendingAgent(id, expectedHash)
           : rejectPendingAgent(id, expectedHash);
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: `console.review.${action}`,
+          outcome: result ? 'ok' : 'error',
+          agent: result?.name,
+          node: result?.nodeAlias,
+        });
         sendJson(res, result ? 200 : 409, result ? { ok: true, review: result } : { error: 'Review not found or definition hash mutated' });
         return;
       }
@@ -760,12 +1002,18 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           return;
         }
         const created = insertApprovalPolicy({
-          priority: typeof body.priority === 'number' ? body.priority : 100,
+          priority: typeof body.priority === 'number' && Number.isFinite(body.priority) ? body.priority : 100,
           surface: typeof body.surface === 'string' && body.surface ? body.surface : '*',
           agentPattern: typeof body.agentPattern === 'string' && body.agentPattern ? body.agentPattern : '*',
           principalPattern: typeof body.principalPattern === 'string' && body.principalPattern ? body.principalPattern : '*',
           action,
           description: typeof body.description === 'string' ? body.description : '',
+        });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.policy.create',
+          agent: created.agent_pattern,
+          detail: `${created.action}@p${created.priority}`,
         });
         sendJson(res, 201, { policy: created });
         return;
@@ -775,29 +1023,74 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       if (method === 'DELETE' && policyDeleteMatch) {
         if (!enforceRole(principal, 'admin', res)) return;
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
-        const ok = deleteApprovalPolicy(parseInt(policyDeleteMatch[1], 10));
+        const polId = parseInt(policyDeleteMatch[1], 10);
+        const ok = deleteApprovalPolicy(polId);
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.policy.delete',
+          outcome: ok ? 'ok' : 'error',
+          detail: String(polId),
+        });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Policy not found' });
         return;
       }
 
-      // --- Fleet Pairing (Single-URI + Offline SVG QR) & Worker Revocation ---
+      // --- Fleet Pairing (Single-URI + Offline SVG QR), Manual Pair Approval & Worker Revocation ---
       if (method === 'POST' && pathname === '/api/pair') {
         if (!enforceRole(principal, 'operator', res)) return;
         const body = await readJsonBody(req);
         const defaultScheme = useTls ? 'wss' : 'ws';
         const hostName = req.headers.host?.split(':')[0] || '127.0.0.1';
+        const defaultHubUrl = process.env.HUB_PUBLIC_WS_URL?.trim() || `${defaultScheme}://${hostName}:${wsPort}`;
         const hubUrl = typeof body.hubUrl === 'string' && body.hubUrl.trim()
           ? body.hubUrl.trim()
-          : `${defaultScheme}://${hostName}:${wsPort}`;
+          : defaultHubUrl;
+        let isLoopback = false;
+        try {
+          const h = new URL(hubUrl).hostname.toLowerCase();
+          isLoopback = h === '127.0.0.1' || h === 'localhost' || h === '::1' || h === '[::1]';
+        } catch { /* validated by createJoinOffer */ }
         const offer = createJoinOffer(hubUrl, { wsSecret, expiresMinutes: 10 });
         const qrSvg = renderQrSvg(offer.uri);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.worker.pair_offer', detail: hubUrl });
         sendJson(res, 200, {
           code: offer.code,
           uri: offer.uri,
+          hubUrl,
+          isLoopback,
+          ...(isLoopback
+            ? {
+                loopbackWarning: `This join URI points to loopback (${hubUrl}) and only works for a worker on this same machine. Enter your Hub LAN/Tailscale IP or set HUB_PUBLIC_WS_URL to pair remote machines.`,
+              }
+            : {}),
           hubFingerprint: offer.hubFingerprint,
           expiresAt: offer.expiresAt.toISOString(),
           qrSvg,
         });
+        return;
+      }
+
+      const pairingDecisionMatch = pathname.match(/^\/api\/pairings\/([^/]+)\/(approve|deny|reject)$/);
+      if (method === 'POST' && pairingDecisionMatch) {
+        if (!enforceRole(principal, 'admin', res)) return;
+        const connId = decodeURIComponent(pairingDecisionMatch[1]);
+        const decision = pairingDecisionMatch[2];
+        trackedPendingPairings.delete(connId);
+        if (decision === 'approve') {
+          const nodeId = approveWorkerPairing(connId);
+          recordConsoleAudit({
+            principal: principal.principal,
+            tool: 'console.worker.pair_approve',
+            outcome: nodeId ? 'ok' : 'error',
+            node: nodeId ?? connId,
+          });
+          sendJson(res, nodeId ? 200 : 404, nodeId ? { ok: true, connId, nodeId } : { error: 'Pending pairing not found or expired' });
+          return;
+        }
+        rejectWorkerPairing(connId);
+        eventBus.bumpFleetRevision('pairing.rejected');
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.worker.pair_deny', node: connId });
+        sendJson(res, 200, { ok: true, connId, decision: 'denied' });
         return;
       }
 
@@ -807,6 +1100,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (requiresStepUpCheck(principal)) { sendJson(res, 403, { error: 'Step-up confirmation required', stepUpRequired: true }); return; }
         const nodeId = decodeURIComponent(revokeMatch[1]);
         const ok = revokeWorker(nodeId);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.worker.revoke', outcome: ok ? 'ok' : 'error', node: nodeId });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true, nodeId } : { error: 'Worker not found' });
         return;
       }
@@ -822,8 +1116,10 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         const allowContext = body.allowContext === true;
         try {
           const created = createToken(label, { agents, readonly, allowContext });
+          recordConsoleAudit({ principal: principal.principal, tool: 'console.token.mint', detail: label });
           sendJson(res, 201, created);
         } catch (err) {
+          recordConsoleAudit({ principal: principal.principal, tool: 'console.token.mint', outcome: 'error', detail: label });
           sendJson(res, err instanceof TokenError ? 400 : 500, { error: err instanceof Error ? err.message : String(err) });
         }
         return;
@@ -834,6 +1130,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!enforceRole(principal, 'admin', res)) return;
         const label = decodeURIComponent(tokenDeleteMatch[1]);
         const ok = revokeToken(label);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.token.revoke', outcome: ok ? 'ok' : 'error', detail: label });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true, label } : { error: 'Token not found' });
         return;
       }
@@ -843,7 +1140,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         const limit = Math.max(1, Math.min(500, parseInt(urlObj.searchParams.get('limit') ?? '100', 10) || 100));
         const q = (urlObj.searchParams.get('q') ?? '').trim().toLowerCase();
         const outcome = (urlObj.searchParams.get('outcome') ?? '').trim().toLowerCase();
-        let records = recentAudit(limit);
+        let records = [...recentAudit(limit)].reverse();
         if (outcome && outcome !== 'all') {
           records = records.filter(r => r.outcome === outcome);
         }
@@ -860,18 +1157,21 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       if (method === 'POST' && pathname === '/api/pause') {
         if (!enforceRole(principal, 'admin', res)) return;
         setHubPaused(true);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.hub.pause' });
         sendJson(res, 200, { ok: true, paused: true });
         return;
       }
       if (method === 'POST' && pathname === '/api/resume') {
         if (!enforceRole(principal, 'admin', res)) return;
         setHubPaused(false);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.hub.resume' });
         sendJson(res, 200, { ok: true, paused: false });
         return;
       }
       if (method === 'POST' && pathname === '/api/panic') {
         if (!enforceRole(principal, 'admin', res)) return;
         const resPanic = panicStopAll(`console:${principal.principal}`);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.hub.panic', detail: `cancelled:${resPanic.cancelled}` });
         sendJson(res, 200, { ok: true, paused: true, ...resPanic });
         return;
       }
@@ -894,8 +1194,14 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         if (!enforceRole(principal, 'admin', res)) return;
         const body = await readJsonBody(req);
         const source = typeof body.source === 'string' ? body.source : '';
-        const policies = setCedarPolicySource(source);
-        sendJson(res, 200, { ok: true, count: policies.length, policies });
+        try {
+          const policies = setCedarPolicySource(source);
+          recordConsoleAudit({ principal: principal.principal, tool: 'console.cedar.update', detail: `rules:${policies.length}` });
+          sendJson(res, 200, { ok: true, count: policies.length, policies });
+        } catch (err) {
+          recordConsoleAudit({ principal: principal.principal, tool: 'console.cedar.update', outcome: 'error', detail: err instanceof Error ? err.message : String(err) });
+          sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+        }
         return;
       }
       if (method === 'POST' && pathname === '/api/cedar/evaluate') {
@@ -962,6 +1268,14 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
             privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
           },
         });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.council.run',
+          outcome: out.status === 'failed' ? 'error' : 'ok',
+          durationMs: out.durationMs,
+          intent: prompt,
+          detail: out.status,
+        });
         sendJson(res, 200, out);
         return;
       }
@@ -983,6 +1297,14 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
             privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
           },
         });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.pipeline.run',
+          outcome: out.status === 'complete' ? 'ok' : 'error',
+          durationMs: out.durationMs,
+          intent: input,
+          detail: `${steps.length} steps (${out.status})`,
+        });
         sendJson(res, 200, out);
         return;
       }
@@ -1002,6 +1324,15 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
             project: typeof body.project === 'string' && body.project.trim() ? body.project.trim() : undefined,
             privacyMode: typeof body.privacy === 'string' ? (body.privacy as PrivacyShieldMode) : undefined,
           },
+        });
+        recordConsoleAudit({
+          principal: principal.principal,
+          tool: 'console.fallback.run',
+          outcome: out.status === 'complete' ? 'ok' : 'error',
+          durationMs: out.durationMs,
+          agent: out.winner,
+          intent: prompt,
+          detail: out.status,
         });
         sendJson(res, 200, out);
         return;
@@ -1040,14 +1371,50 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           tags,
           source: `console:${principal.principal}`,
         });
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.memory.save', detail: `${item.project}/${item.key}` });
         sendJson(res, 201, { item });
+        return;
+      }
+
+      const memUpdateMatch = pathname.match(/^\/api\/memory\/(\d+)$/);
+      if (method === 'PUT' && memUpdateMatch) {
+        if (!enforceRole(principal, 'operator', res)) return;
+        const id = parseInt(memUpdateMatch[1], 10);
+        const existing = listMemories(undefined, 500).find(m => m.id === id);
+        if (!existing) {
+          sendJson(res, 404, { error: 'Memory entry not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const tags = Array.isArray(body.tags)
+          ? body.tags.map(String)
+          : typeof body.tags === 'string'
+            ? body.tags.split(',').map(s => s.trim()).filter(Boolean)
+            : existing.tags;
+        const nextProject = typeof body.project === 'string' && body.project.trim() ? body.project : existing.project;
+        const nextKey = typeof body.key === 'string' && body.key.trim() ? body.key : existing.key;
+        const nextValue = typeof body.value === 'string' ? body.value : existing.value;
+        const item = saveMemory({
+          project: nextProject,
+          key: nextKey,
+          value: nextValue,
+          tags,
+          source: `console:${principal.principal}`,
+        });
+        if (item.id !== id) {
+          removeMemoryById(id);
+        }
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.memory.update', detail: `${item.project}/${item.key}` });
+        sendJson(res, 200, { item });
         return;
       }
 
       const memDeleteMatch = pathname.match(/^\/api\/memory\/(\d+)$/);
       if (method === 'DELETE' && memDeleteMatch) {
         if (!enforceRole(principal, 'operator', res)) return;
-        const ok = removeMemoryById(parseInt(memDeleteMatch[1], 10));
+        const memId = parseInt(memDeleteMatch[1], 10);
+        const ok = removeMemoryById(memId);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.memory.delete', outcome: ok ? 'ok' : 'error', detail: String(memId) });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Memory entry not found' });
         return;
       }
@@ -1069,6 +1436,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           payload: (body.payload && typeof body.payload === 'object' ? body.payload : {}) as Record<string, unknown>,
           enabled: body.enabled !== false,
         });
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.schedule.create', detail: `${job.id}:${job.kind}` });
         sendJson(res, 201, { job });
         return;
       }
@@ -1076,7 +1444,9 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       const schedRunMatch = pathname.match(/^\/api\/schedules\/([^/]+)\/run$/);
       if (method === 'POST' && schedRunMatch) {
         if (!enforceRole(principal, 'operator', res)) return;
-        const out = await triggerScheduledJobNow(decodeURIComponent(schedRunMatch[1]));
+        const jobId = decodeURIComponent(schedRunMatch[1]);
+        const out = await triggerScheduledJobNow(jobId);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.schedule.run', detail: `${jobId}:${out.status}` });
         sendJson(res, 200, out);
         return;
       }
@@ -1085,7 +1455,9 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       if (method === 'POST' && schedToggleMatch) {
         if (!enforceRole(principal, 'operator', res)) return;
         const body = await readJsonBody(req);
-        const ok = setScheduledJobEnabled(decodeURIComponent(schedToggleMatch[1]), body.enabled === true);
+        const jobId = decodeURIComponent(schedToggleMatch[1]);
+        const ok = setScheduledJobEnabled(jobId, body.enabled === true);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.schedule.toggle', outcome: ok ? 'ok' : 'error', detail: jobId });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Schedule not found' });
         return;
       }
@@ -1093,7 +1465,9 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
       const schedDelMatch = pathname.match(/^\/api\/schedules\/([^/]+)$/);
       if (method === 'DELETE' && schedDelMatch) {
         if (!enforceRole(principal, 'operator', res)) return;
-        const ok = deleteScheduledJob(decodeURIComponent(schedDelMatch[1]));
+        const jobId = decodeURIComponent(schedDelMatch[1]);
+        const ok = deleteScheduledJob(jobId);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.schedule.delete', outcome: ok ? 'ok' : 'error', detail: jobId });
         sendJson(res, ok ? 200 : 404, ok ? { ok: true } : { error: 'Schedule not found' });
         return;
       }
@@ -1107,6 +1481,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           return;
         }
         setPrivacyShieldMode(mode as PrivacyShieldMode);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.privacy.mode', detail: mode });
         sendJson(res, 200, { ok: true, mode });
         return;
       }
@@ -1120,6 +1495,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           return;
         }
         setInjectionGuardMode(mode as InjectionGuardMode);
+        recordConsoleAudit({ principal: principal.principal, tool: 'console.injection.mode', detail: mode });
         sendJson(res, 200, { ok: true, mode });
         return;
       }

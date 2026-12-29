@@ -11,7 +11,7 @@ import 'dotenv/config';
 // --doctor flag — self-check and exit (runs AFTER loading .env, UX-04)
 if (process.argv.includes('--doctor')) {
   const { runDoctor } = await import('./doctor.js');
-  const code = await runDoctor();
+  const code = await runDoctor(process.argv.slice(2).filter(a => a !== '--doctor'));
   process.exit(code);
 }
 

@@ -44,6 +44,18 @@ let telemetryStarted = false;
 let unsubs: Array<() => void> = [];
 let flushTimer: ReturnType<typeof setInterval> | null = null;
 
+// True monotonic cumulative counters — never capped or reset by MAX_STORED_SPANS!
+let cumulativeTasksTotal = 0;
+let cumulativeSuccessTotal = 0;
+let cumulativeEstimatedTokensTotal = 0;
+let cumulativeEstimatedCostUsdTotal = 0;
+const cumulativeByAgent = new Map<string, {
+  runs: number;
+  errors: number;
+  estimatedTokens: number;
+  estimatedCostUsd: number;
+}>();
+
 function parseCostRates(): Map<string, number> {
   // Format: "claude=0.015,codex=0.01,default=0.0" (USD per 1k estimated tokens)
   const map = new Map<string, number>();
@@ -157,6 +169,9 @@ export function startTelemetry(): void {
       }
 
       if (['complete', 'failed', 'timeout', 'cancelled'].includes(evt.status)) {
+        if (evt.prevStatus && ['complete', 'failed', 'timeout', 'cancelled'].includes(evt.prevStatus)) {
+          return;
+        }
         const cur = activeSpans.get(evt.taskId) ?? {
           traceId: randomBytes(16).toString('hex'),
           spanId: randomBytes(8).toString('hex'),
@@ -169,12 +184,14 @@ export function startTelemetry(): void {
         activeSpans.delete(evt.taskId);
         const durationMs = Math.max(0, now - cur.startMs);
         const estimatedTokens = Math.max(1, Math.ceil(cur.outputChars / 4));
+        const agentName = evt.agentName ?? cur.agent;
+        const estimatedCostUsd = estimateCostUsd(agentName, estimatedTokens);
         const span: CompletedSpan = {
           traceId: cur.traceId,
           spanId: cur.spanId,
           name: `anyagent.task.${cur.agent}`,
           taskId: cur.taskId,
-          agent: evt.agentName ?? cur.agent,
+          agent: agentName,
           nodeId: evt.nodeId ?? cur.nodeId,
           status: evt.status,
           startTimeUnixNano: toUnixNano(cur.startMs),
@@ -182,8 +199,26 @@ export function startTelemetry(): void {
           durationMs,
           outputChars: cur.outputChars,
           estimatedTokens,
-          estimatedCostUsd: estimateCostUsd(evt.agentName ?? cur.agent, estimatedTokens),
+          estimatedCostUsd,
         };
+
+        // Increment monotonic cumulative totals
+        cumulativeTasksTotal += 1;
+        if (evt.status === 'complete') cumulativeSuccessTotal += 1;
+        cumulativeEstimatedTokensTotal += estimatedTokens;
+        cumulativeEstimatedCostUsdTotal = Number((cumulativeEstimatedCostUsdTotal + estimatedCostUsd).toFixed(6));
+        const prevAgent = cumulativeByAgent.get(agentName) ?? {
+          runs: 0,
+          errors: 0,
+          estimatedTokens: 0,
+          estimatedCostUsd: 0,
+        };
+        prevAgent.runs += 1;
+        if (evt.status !== 'complete') prevAgent.errors += 1;
+        prevAgent.estimatedTokens += estimatedTokens;
+        prevAgent.estimatedCostUsd = Number((prevAgent.estimatedCostUsd + estimatedCostUsd).toFixed(6));
+        cumulativeByAgent.set(agentName, prevAgent);
+
         completedSpans.push(span);
         if (completedSpans.length > MAX_STORED_SPANS) completedSpans.shift();
         if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()) {
@@ -214,6 +249,11 @@ export function resetTelemetryForTest(): void {
   activeSpans.clear();
   completedSpans.length = 0;
   pendingExport.length = 0;
+  cumulativeTasksTotal = 0;
+  cumulativeSuccessTotal = 0;
+  cumulativeEstimatedTokensTotal = 0;
+  cumulativeEstimatedCostUsdTotal = 0;
+  cumulativeByAgent.clear();
 }
 
 function percentile(sorted: number[], p: number): number {
@@ -245,38 +285,40 @@ export interface TelemetrySnapshot {
 
 export function getTelemetrySnapshot(): TelemetrySnapshot {
   const durations = completedSpans.map(s => s.durationMs).sort((a, b) => a - b);
-  const successes = completedSpans.filter(s => s.status === 'complete').length;
-  const totalTokens = completedSpans.reduce((s, x) => s + x.estimatedTokens, 0);
-  const totalCost = Number(completedSpans.reduce((s, x) => s + x.estimatedCostUsd, 0).toFixed(6));
 
-  const grouped = new Map<string, CompletedSpan[]>();
+  const groupedRecent = new Map<string, CompletedSpan[]>();
   for (const s of completedSpans) {
-    const list = grouped.get(s.agent) ?? [];
+    const list = groupedRecent.get(s.agent) ?? [];
     list.push(s);
-    grouped.set(s.agent, list);
+    groupedRecent.set(s.agent, list);
   }
-  const byAgent = [...grouped.entries()].map(([agent, list]) => {
-    const durs = list.map(x => x.durationMs).sort((a, b) => a - b);
+  const agentNames = new Set<string>([...cumulativeByAgent.keys(), ...groupedRecent.keys()]);
+  const byAgent = [...agentNames].map((agent) => {
+    const recentList = groupedRecent.get(agent) ?? [];
+    const durs = recentList.map(x => x.durationMs).sort((a, b) => a - b);
+    const cum = cumulativeByAgent.get(agent);
     return {
       agent,
-      runs: list.length,
-      errors: list.filter(x => x.status !== 'complete').length,
+      runs: cum ? cum.runs : recentList.length,
+      errors: cum ? cum.errors : recentList.filter(x => x.status !== 'complete').length,
       p50Ms: percentile(durs, 50),
       p95Ms: percentile(durs, 95),
-      estimatedCostUsd: Number(list.reduce((s, x) => s + x.estimatedCostUsd, 0).toFixed(6)),
+      estimatedCostUsd: cum
+        ? Number(cum.estimatedCostUsd.toFixed(6))
+        : Number(recentList.reduce((s, x) => s + x.estimatedCostUsd, 0).toFixed(6)),
     };
   });
 
   return {
     otlpEnabled: Boolean(process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim()),
-    totalTasks: completedSpans.length,
+    totalTasks: cumulativeTasksTotal,
     activeTasks: activeSpans.size,
-    successRate: completedSpans.length === 0 ? 1 : Number((successes / completedSpans.length).toFixed(4)),
+    successRate: cumulativeTasksTotal === 0 ? 1 : Number((cumulativeSuccessTotal / cumulativeTasksTotal).toFixed(4)),
     p50Ms: percentile(durations, 50),
     p95Ms: percentile(durations, 95),
     p99Ms: percentile(durations, 99),
-    totalEstimatedTokens: totalTokens,
-    totalEstimatedCostUsd: totalCost,
+    totalEstimatedTokens: cumulativeEstimatedTokensTotal,
+    totalEstimatedCostUsd: Number(cumulativeEstimatedCostUsdTotal.toFixed(6)),
     byAgent,
     recentSpans: completedSpans.slice(-30).reverse(),
   };
@@ -297,6 +339,9 @@ export function renderPrometheusMetrics(): string {
     '# HELP anyagent_task_duration_ms_p95 Task latency p95 in milliseconds',
     '# TYPE anyagent_task_duration_ms_p95 gauge',
     `anyagent_task_duration_ms_p95 ${snap.p95Ms}`,
+    '# HELP anyagent_estimated_tokens_total Estimated cumulative output tokens across all tasks',
+    '# TYPE anyagent_estimated_tokens_total counter',
+    `anyagent_estimated_tokens_total ${snap.totalEstimatedTokens}`,
     '# HELP anyagent_estimated_cost_usd_total Estimated cumulative cost in USD',
     '# TYPE anyagent_estimated_cost_usd_total counter',
     `anyagent_estimated_cost_usd_total ${snap.totalEstimatedCostUsd}`,

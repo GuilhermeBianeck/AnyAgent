@@ -7,8 +7,8 @@ agents:
   - name: codex
     driver: exec
     binary: codex
-    args: ["exec", "--json"]
-    parser: codex-json
+    args: ["exec", "--full-auto", "--skip-git-repo-check", "-"]
+    parser: auto
     description: OpenAI Codex CLI coding assistant
     capabilities: [coding, testing, refactoring, patch]
     concurrency: 2

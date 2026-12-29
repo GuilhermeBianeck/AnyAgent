@@ -1,6 +1,5 @@
 /**
- * Phase 5 (P5.2) Optional Team & HA Layer Tests:
- *  - PostgreSQL Wire Protocol v3 + LISTEN/NOTIFY cross-replica EventBus fanout (zero ping-pong)
+ * Phase 5 (P5.2) Optional Team Layer Tests:
  *  - Multi-User RBAC (viewer / operator / admin) enforcement across Console routes
  *  - OIDC Authorization Code + PKCE S256 + RS256 JWKS verification E2E (custom SAML ACS removed)
  *  - Official `@cedar-policy/cedar-wasm` Policy-as-Code engine (forbid-overrides-permit, hierarchy, has/like/unless/sets + live dispatch guard)
@@ -18,7 +17,6 @@ import { buildSessionCookie, createConsoleSession } from '../src/console-auth.js
 import { setPrincipalRole, verifyJwtWithJwks } from '../src/enterprise-auth.js';
 import { setCedarPolicySource, evaluateCedarPolicies, parseCedarPolicies } from '../src/cedar.js';
 import { startTelemetry, stopTelemetry, resetTelemetryForTest, flushOtelSpans } from '../src/otel.js';
-import { PostgresStorageAdapter } from '../src/storage-adapter.js';
 import { eventBus } from '../src/event-bus.js';
 import { getAllAgents, insertTask } from '../src/db.js';
 import { createTaskId, startAgentForTask, setHubPaused } from '../src/manager.js';
@@ -68,122 +66,8 @@ async function apiJson(path: string, opts: { method?: string; cookie?: string; b
   return { status: res.status, data, headers: res.headers };
 }
 
-function pgFrame(type: string, body: Buffer): Buffer {
-  const buf = Buffer.alloc(1 + 4 + body.length);
-  buf.writeUInt8(type.charCodeAt(0), 0);
-  buf.writeInt32BE(4 + body.length, 1);
-  body.copy(buf, 5);
-  return buf;
-}
-
 // ---------------------------------------------------------------------------
-// 1. PostgreSQL Wire Protocol v3 + LISTEN/NOTIFY HA Bridge
-// ---------------------------------------------------------------------------
-
-test('P5.2 PostgresStorageAdapter connects over PG wire v3, bootstraps schema, and bridges LISTEN/NOTIFY across HA replicas', async () => {
-  const listeners = new Map<string, Set<net.Socket>>();
-  const queriesSeen: string[] = [];
-
-  const pgMock = net.createServer((sock) => {
-    let authed = false;
-    let buf = Buffer.alloc(0);
-    sock.on('data', (chunk: Buffer) => {
-      buf = Buffer.concat([buf, chunk]);
-      if (!authed) {
-        if (buf.length < 8) return;
-        const len = buf.readInt32BE(0);
-        if (buf.length < len) return;
-        buf = buf.subarray(len);
-        authed = true;
-        // AuthenticationOk + ReadyForQuery('I')
-        const authOk = Buffer.alloc(4);
-        authOk.writeInt32BE(0, 0);
-        sock.write(Buffer.concat([pgFrame('R', authOk), pgFrame('Z', Buffer.from('I'))]));
-        return;
-      }
-      while (buf.length >= 5) {
-        const type = String.fromCharCode(buf[0]);
-        const len = buf.readInt32BE(1);
-        if (buf.length < 1 + len) break;
-        const body = buf.subarray(5, 1 + len);
-        buf = buf.subarray(1 + len);
-        if (type === 'X') { sock.end(); return; }
-        if (type === 'Q') {
-          const sql = body.toString('utf-8').replace(/\0$/, '').trim();
-          queriesSeen.push(sql);
-          const listenMatch = sql.match(/^LISTEN\s+([a-zA-Z0-9_]+)/i);
-          if (listenMatch) {
-            const ch = listenMatch[1];
-            if (!listeners.has(ch)) listeners.set(ch, new Set());
-            listeners.get(ch)!.add(sock);
-          }
-          const notifyMatch = sql.match(/^NOTIFY\s+([a-zA-Z0-9_]+)\s*,\s*'([\s\S]*)'$/i);
-          if (notifyMatch) {
-            const ch = notifyMatch[1];
-            const payload = notifyMatch[2].replace(/''/g, "'");
-            const pidBuf = Buffer.alloc(4);
-            pidBuf.writeInt32BE(42, 0);
-            const notifyBody = Buffer.concat([pidBuf, Buffer.from(ch + '\0' + payload + '\0', 'utf-8')]);
-            const frame = pgFrame('A', notifyBody);
-            for (const ls of listeners.get(ch) ?? []) {
-              if (!ls.destroyed) ls.write(frame);
-            }
-          }
-          sock.write(Buffer.concat([pgFrame('C', Buffer.from('OK\0')), pgFrame('Z', Buffer.from('I'))]));
-        }
-      }
-    });
-    sock.on('close', () => {
-      for (const set of listeners.values()) set.delete(sock);
-    });
-  });
-
-  await new Promise<void>(r => pgMock.listen(0, '127.0.0.1', () => r()));
-  const pgPort = (pgMock.address() as net.AddressInfo).port;
-  const dbUrl = `postgres://anyagent:secret@127.0.0.1:${pgPort}/anyagent`;
-
-  const replicaA = new PostgresStorageAdapter(dbUrl, { replicaId: 'replica-a', channel: 'aa_ha' });
-  const replicaB = new PostgresStorageAdapter(dbUrl, { replicaId: 'replica-b', channel: 'aa_ha' });
-  await replicaA.init();
-  await replicaB.init();
-
-  try {
-    assert.equal(replicaA.health().connected, true);
-    assert.equal(replicaB.health().haChannel, 'aa_ha');
-    assert.ok(queriesSeen.some(q => q.includes('CREATE TABLE IF NOT EXISTS anyagent_ha_events')));
-    assert.ok(queriesSeen.some(q => q === 'LISTEN aa_ha'));
-
-    // Verify cross-replica NOTIFY delivery triggers remote EventBus re-emission (deduping self-echo & preventing ping-pong)
-    let observedCount = 0;
-    const unsub = eventBus.on('hub.paused_changed', (d) => {
-      if (d.paused) observedCount++;
-    });
-    await replicaA.publishReplicaEvent({
-      timestamp: new Date().toISOString(),
-      event: 'hub.paused_changed',
-      data: { paused: true },
-    });
-
-    const deadline = Date.now() + 2_000;
-    while (observedCount < 1 && Date.now() < deadline) {
-      await new Promise(r => setTimeout(r, 10));
-    }
-    // Wait an extra 60ms to prove replicaA never ping-ponged a 2nd NOTIFY back to replicaB
-    await new Promise(r => setTimeout(r, 60));
-    unsub();
-    assert.equal(observedCount, 1);
-    const notifyQueries = queriesSeen.filter(q => q.startsWith('NOTIFY aa_ha'));
-    assert.equal(notifyQueries.length, 1, 'Expected exactly 1 NOTIFY without ping-pong echo');
-    assert.match(notifyQueries[0], /"eventId":"[0-9a-f]{16}"/);
-  } finally {
-    await replicaA.close();
-    await replicaB.close();
-    await new Promise<void>(r => pgMock.close(() => r()));
-  }
-});
-
-// ---------------------------------------------------------------------------
-// 2. Multi-User RBAC (viewer / operator / admin)
+// 1. Multi-User RBAC (viewer / operator / admin)
 // ---------------------------------------------------------------------------
 
 test('P5.2 Multi-User RBAC enforces viewer, operator, and admin permissions on Console API', async () => {
@@ -393,14 +277,14 @@ test('P5.2 Official Cedar-WASM enforces forbid-overrides-permit, entity hierarch
   assert.equal(allowed.decision, 'permit');
   assert.deepEqual(allowed.matchedPolicyIds, ['permit-operators']);
 
-  // `unless` clause blocks untrusted sandbox (abstains since no permit matches and no forbid matched)
+  // `unless` clause blocks untrusted sandbox (true Cedar default-deny when permit policies are active!)
   const unlessBlocked = evaluateCedarPolicies(policies, {
     principal: { id: 'bob', role: 'operator' },
     action: 'run',
     resource: { name: 'coder', nodeAlias: 'mac', driver: 'exec', sandbox: 'untrusted' },
     context: { surface: 'console', intent: 'run unit tests' },
   });
-  assert.equal(unlessBlocked.decision, 'abstain');
+  assert.equal(unlessBlocked.decision, 'forbid');
 
   // `@require_approval("true")` + `Group` + `Agent::"coder@mac"` hierarchy
   const needsApproval = evaluateCedarPolicies(policies, {

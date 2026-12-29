@@ -62,9 +62,39 @@ echo ""
 
 # --- Prereqs ----------------------------------------------------------------
 
-command -v node &> /dev/null || die "Node.js not found. Install Node 22+ (nvm install 22) and try again." "nodejs-missing"
+ensure_node22() {
+  local ver=0
+  if command -v node >/dev/null 2>&1; then
+    ver="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
+  fi
+  if [ "${ver:-0}" -ge 22 ] 2>/dev/null; then
+    return 0
+  fi
+  local nvm_root="${NVM_DIR:-$HOME/.nvm}"
+  local best_dir=""
+  local best_ver=0
+  for d in \
+    "/opt/homebrew/opt/node@22/bin" \
+    "/usr/local/opt/node@22/bin" \
+    "$nvm_root"/versions/node/v*/bin; do
+    if [ -x "$d/node" ]; then
+      local cver
+      cver="$("$d/node" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
+      if [ "${cver:-0}" -ge 22 ] 2>/dev/null && [ "${cver:-0}" -ge "$best_ver" ] 2>/dev/null; then
+        best_ver="$cver"
+        best_dir="$d"
+      fi
+    fi
+  done
+  if [ -n "$best_dir" ]; then
+    export PATH="$best_dir:$PATH"
+  fi
+}
+
+ensure_node22
+command -v node &> /dev/null || die "Node.js not found. Install Node 22+ (brew install node@22 or nvm install 22) and try again." "nodejs-missing"
 NODE_VER=$(node -v | sed 's/v//' | cut -d. -f1)
-[ "$NODE_VER" -lt 20 ] && die "Node $NODE_VER found, 20+ required on the worker. Try: nvm install 22" "nodejs-too-old"
+[ "$NODE_VER" -lt 20 ] && die "Node $NODE_VER found, 20+ required on the worker. Try: brew install node@22 or nvm install 22" "nodejs-too-old"
 echo -e "${GREEN}✓${NC} Node.js $(node -v)"
 
 # The worker still has ONE native module (node-pty), but it ships prebuilds for
@@ -85,44 +115,13 @@ else
   echo -e "${GREEN}✓${NC} Build tools available"
 fi
 
-# --- Step 1: Hub discovery or manual URL ------------------------------------
+# --- Step 1: Hub connection --------------------------------------------------
 
 echo ""
 echo -e "${BOLD}Step 1: Hub connection${NC}"
 
 # Preserve HUB_URL if set in env (non-interactive callers rely on this).
 HUB_URL="${HUB_URL:-}"
-# Try mDNS discovery if we have a scanner. dns-sd (macOS) or avahi-browse (Linux).
-# Skip in non-interactive mode — user can pass HUB_URL env directly.
-if [ "$NONINTERACTIVE" != "1" ]; then
-  if command -v dns-sd >/dev/null 2>&1; then
-    echo "  Scanning LAN for hubs (3s)..."
-    SCAN=$(run_with_timeout 3 dns-sd -B _anyagent._tcp. 2>/dev/null | awk 'NR>1 && /_anyagent._tcp/ {print $NF}' | sort -u || true)
-  elif command -v avahi-browse >/dev/null 2>&1; then
-    echo "  Scanning LAN for hubs (3s)..."
-    SCAN=$(run_with_timeout 3 avahi-browse -rt _anyagent._tcp 2>/dev/null | awk '/address/ {gsub(/[\[\]]/,""); print $NF}' | sort -u || true)
-  else
-    SCAN=""
-  fi
-  if [ -n "$SCAN" ]; then
-    echo "  Found:"
-    i=1
-    for host in $SCAN; do
-      echo "    $i) ws://$host:8080"
-      i=$((i+1))
-    done
-    read -p "  Pick a number, or press Enter to type manually: " SEL
-    if [ -n "$SEL" ]; then
-      if [[ "$SEL" =~ ^[0-9]+$ ]]; then
-        PICKED="$(echo "$SCAN" | sed -n "${SEL}p")"
-        [ -n "$PICKED" ] && HUB_URL="ws://${PICKED}:8080"
-      else
-        echo -e "  ${YELLOW}Invalid selection '$SEL' — enter hub URL manually.${NC}"
-      fi
-    fi
-  fi
-fi
-
 if [ -z "$HUB_URL" ]; then
   if [ "$NONINTERACTIVE" = "1" ]; then
     HUB_URL="ws://localhost:8080"
@@ -252,10 +251,10 @@ const capsMap = {
   python3: ["scripting", "data"],
 };
 const argsMap = {
-  claude: ["-p"],
-  codex:  ["exec", "--skip-git-repo-check", "-"],
+  claude: ["-p", "--permission-mode", "acceptEdits"],
+  codex:  ["exec", "--full-auto", "--skip-git-repo-check", "-"],
   gemini: ["-p"],
-  aider:  ["--yes", "--no-pretty"],
+  aider:  ["--yes-always", "--no-auto-commits"],
 };
 const sanitizeId = (m) => m.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "") || "model";
 const out = specs.map((spec) => {

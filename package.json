@@ -1,22 +1,21 @@
 {
   "name": "anyagent-monorepo",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "private": true,
-  "description": "Self-hosted, privacy-first, model-agnostic multi-machine agent bridge (MCP 2026-07-28, A2A v1.0+, 4-driver workers, Python SDK).",
+  "description": "Self-hosted Zero-Trust multi-machine MCP & git-worktree agent fabric (Node 22 Hub/Worker, <3 MB Rust worker-lite, Python SDK).",
   "license": "MIT",
   "engines": {
     "node": ">=22.5.0"
   },
   "scripts": {
-    "install:all": "npm --prefix protocol ci && npm --prefix sdk ci && npm --prefix hub ci && npm --prefix worker ci && npm --prefix cli ci && npm --prefix relay ci",
-    "build": "npm --prefix protocol run build && npm --prefix sdk run build && npm --prefix hub run build && npm --prefix worker run build && npm --prefix cli run build",
+    "install:all": "npm --prefix sdk ci && npm --prefix hub ci && npm --prefix worker ci && npm --prefix cli ci",
+    "build": "npm --prefix sdk run build && npm --prefix hub run build && npm --prefix worker run build && npm --prefix cli run build",
     "typecheck": "npm --prefix hub run typecheck:test && npm --prefix cli run typecheck",
-    "test": "npm --prefix protocol test && npm --prefix sdk test && npm --prefix hub test && npm --prefix worker test && npm --prefix cli test",
+    "test": "npm --prefix sdk test && npm --prefix hub test && npm --prefix worker test && npm --prefix cli test",
     "test:python": "python3 -m unittest discover -s python-sdk/tests -v",
     "test:rust": "cargo test --manifest-path worker-lite/Cargo.toml",
-    "test:swift": "swift build --package-path companions/apple && swift run --package-path companions/apple AnyAgentCompanionVerify",
-    "audit": "npm --prefix protocol audit --audit-level=low && npm --prefix sdk audit --audit-level=low && npm --prefix hub audit --audit-level=low && npm --prefix worker audit --audit-level=low && npm --prefix cli audit --audit-level=low && npm --prefix relay audit --audit-level=low",
+    "audit": "npm --prefix sdk audit --audit-level=low && npm --prefix hub audit --audit-level=low && npm --prefix worker audit --audit-level=low && npm --prefix cli audit --audit-level=low",
     "verify": "npm run build && npm run typecheck && npm run audit && npm test && npm run test:python",
-    "verify:all": "npm run verify && npm run test:rust && npm run test:swift"
+    "verify:all": "npm run verify && npm run test:rust"
   }
 }

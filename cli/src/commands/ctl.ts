@@ -5,7 +5,11 @@
  * without fighting for stdin/TTY. Supports `--json` and `--socket <path>`.
  */
 
+import { spawnSync } from 'child_process';
+import { randomBytes } from 'crypto';
+import { existsSync, unlinkSync, writeFileSync } from 'fs';
 import { request } from 'http';
+import { homedir, tmpdir } from 'os';
 import { join, resolve } from 'path';
 
 interface GlobalOpts {
@@ -13,30 +17,94 @@ interface GlobalOpts {
   json: boolean;
 }
 
-function defaultSocketPath(): string {
-  if (process.env.ANYAGENT_ADMIN_SOCK?.trim()) {
-    return resolve(process.env.ANYAGENT_ADMIN_SOCK.trim());
+/**
+ * Resolve Hub `admin.sock` path when `--socket` / `--sock` is not explicitly given.
+ * Probes in order:
+ *   1. `ANYAGENT_ADMIN_SOCK` (if set)
+ *   2. `$ANYAGENT_HUB_DIR/run/admin.sock` (if `ANYAGENT_HUB_DIR` is set)
+ *   3. `./run/admin.sock`
+ *   4. `./anyagent-hub/run/admin.sock`
+ *   5. `~/.anyagent/hub/run/admin.sock`
+ *   6. `./hub/run/admin.sock`
+ * Picking the first existing socket file on disk.
+ */
+export function resolveDefaultSocketPath(opts?: {
+  cwd?: string;
+  homeDir?: string;
+  env?: NodeJS.ProcessEnv;
+}): string {
+  const cwd = resolve(opts?.cwd ?? process.cwd());
+  const home = resolve(opts?.homeDir ?? homedir());
+  const env = opts?.env ?? process.env;
+
+  if (env.ANYAGENT_ADMIN_SOCK?.trim()) {
+    return resolve(cwd, env.ANYAGENT_ADMIN_SOCK.trim());
   }
-  const hubDir = process.env.ANYAGENT_HUB_DIR?.trim()
-    ? resolve(process.env.ANYAGENT_HUB_DIR.trim())
-    : resolve('./hub');
-  return join(hubDir, 'run', 'admin.sock');
+
+  const candidates: string[] = [];
+  if (env.ANYAGENT_HUB_DIR?.trim()) {
+    candidates.push(join(resolve(cwd, env.ANYAGENT_HUB_DIR.trim()), 'run', 'admin.sock'));
+  }
+  candidates.push(
+    join(cwd, 'run', 'admin.sock'),
+    join(cwd, 'anyagent-hub', 'run', 'admin.sock'),
+    join(home, '.anyagent', 'hub', 'run', 'admin.sock'),
+    join(cwd, 'hub', 'run', 'admin.sock'),
+  );
+
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) {
+      return candidate;
+    }
+  }
+  if (env.ANYAGENT_HUB_DIR?.trim()) {
+    return candidates[0]!;
+  }
+  return join(home, '.anyagent', 'hub', 'run', 'admin.sock');
 }
 
-function parseGlobalFlags(argv: string[]): { opts: GlobalOpts; rest: string[] } {
-  const opts: GlobalOpts = { socketPath: defaultSocketPath(), json: false };
+export function parseGlobalFlags(
+  argv: string[],
+  resolveOpts?: { cwd?: string; homeDir?: string; env?: NodeJS.ProcessEnv },
+): { opts: GlobalOpts; rest: string[] } {
+  const baseCwd = resolve(resolveOpts?.cwd ?? process.cwd());
+  let explicitSocket: string | undefined;
+  let json = false;
   const rest: string[] = [];
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
+    const a = argv[i]!;
     if (a === '--json') {
-      opts.json = true;
-    } else if (a === '--socket' && i + 1 < argv.length) {
-      opts.socketPath = resolve(argv[++i]);
+      json = true;
+    } else if ((a === '--socket' || a === '--sock') && i + 1 < argv.length) {
+      explicitSocket = resolve(baseCwd, argv[++i]!);
+    } else if (a.startsWith('--socket=')) {
+      explicitSocket = resolve(baseCwd, a.slice('--socket='.length));
+    } else if (a.startsWith('--sock=')) {
+      explicitSocket = resolve(baseCwd, a.slice('--sock='.length));
     } else {
       rest.push(a);
     }
   }
-  return { opts, rest };
+  return {
+    opts: {
+      socketPath: explicitSocket ?? resolveDefaultSocketPath(resolveOpts),
+      json,
+    },
+    rest,
+  };
+}
+
+export function extractWorktreeDiff(text: string): string | null {
+  if (!text) return null;
+  const markerMatch = /\[WORKTREE DIFF[^\]]*\]\r?\n([\s\S]+)$/.exec(text);
+  if (markerMatch && markerMatch[1]?.trim()) {
+    return markerMatch[1].trimEnd() + '\n';
+  }
+  const gitIdx = text.indexOf('diff --git ');
+  if (gitIdx >= 0) {
+    return text.slice(gitIdx).trimEnd() + '\n';
+  }
+  return null;
 }
 
 export async function adminRequest<T = unknown>(
@@ -52,9 +120,10 @@ export async function adminRequest<T = unknown>(
         socketPath,
         path,
         method,
+        agent: false,
         headers: payload
-          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) }
-          : undefined,
+          ? { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload), Connection: 'close' }
+          : { Connection: 'close' },
       },
       (res) => {
         const chunks: Buffer[] = [];
@@ -118,7 +187,7 @@ function printCtlHelp(): void {
   process.stdout.write(`anyagent ctl — control a running AnyAgent Hub over admin.sock
 
 USAGE
-  anyagent ctl [--socket PATH] [--json] <subcommand> [args...]
+  anyagent ctl [--socket|--sock PATH] [--json] <subcommand> [args...]
 
 SUBCOMMANDS
   status                             Hub status, fleet summary, active slots
@@ -127,6 +196,8 @@ SUBCOMMANDS
   run <agent|route> <intent...>      Dispatch a task (--wait <ms> to block for result)
   tasks [--limit N]                  List recent tasks
   task <task_id>                     Show a single task
+  apply <task_id> [--cwd DIR] [--check]
+                                     Fetch worktree unified diff and apply via git apply
   cancel <task_id>                   Cancel a queued, pending, or running task
   approvals                          List pending approval tasks + global mode
   approve <task_id> [approve|deny|trust]
@@ -232,6 +303,94 @@ export async function runCtl(argv: string[]): Promise<number> {
       if (!args[0]) { console.error('Usage: anyagent ctl task <task_id>'); return 1; }
       const r = await adminRequest(opts.socketPath, 'GET', `/v1/tasks/${encodeURIComponent(args[0])}`);
       return out(r.data, r.status);
+    }
+
+    case 'apply': {
+      const checkOnly = args.includes('--check');
+      const targetCwd = resolve(getFlag(args, '--cwd') ?? process.cwd());
+      const positional: string[] = [];
+      for (let i = 0; i < args.length; i++) {
+        if (args[i] === '--cwd') { i++; continue; }
+        if (args[i] === '--check') continue;
+        positional.push(args[i]!);
+      }
+      const taskId = positional[0];
+      if (!taskId) {
+        console.error('Usage: anyagent ctl apply <task_id> [--cwd <dir>] [--check]');
+        return 1;
+      }
+
+      let diffText: string | null = null;
+      // 1. Try dedicated /v1/tasks/<taskId>/diff endpoint first
+      const diffRes = await adminRequest<unknown>(opts.socketPath, 'GET', `/v1/tasks/${encodeURIComponent(taskId)}/diff`);
+      if (diffRes.status === 200 && diffRes.data) {
+        if (typeof diffRes.data === 'string' && diffRes.data.trim()) {
+          diffText = diffRes.data;
+        } else if (typeof diffRes.data === 'object') {
+          const obj = diffRes.data as Record<string, unknown>;
+          const raw = obj.worktreeDiff ?? obj.worktree_diff ?? obj.diff;
+          if (typeof raw === 'string' && raw.trim()) diffText = raw;
+        }
+      }
+
+      // 2. Fall back to /v1/tasks/<taskId> (structured worktreeDiff or [WORKTREE DIFF] section)
+      if (!diffText) {
+        const taskRes = await adminRequest<Record<string, unknown>>(opts.socketPath, 'GET', `/v1/tasks/${encodeURIComponent(taskId)}`);
+        if (taskRes.status >= 400) {
+          return out(taskRes.data, taskRes.status);
+        }
+        const taskObj = (taskRes.data?.task && typeof taskRes.data.task === 'object'
+          ? taskRes.data.task
+          : taskRes.data) as Record<string, unknown>;
+        const direct = taskObj.worktreeDiff ?? taskObj.worktree_diff ?? taskObj.diff;
+        if (typeof direct === 'string' && direct.trim()) {
+          diffText = direct;
+        } else {
+          const summary = typeof taskObj.result_summary === 'string'
+            ? taskObj.result_summary
+            : typeof taskObj.result === 'string'
+              ? taskObj.result
+              : '';
+          diffText = extractWorktreeDiff(summary);
+        }
+      }
+
+      if (!diffText || !diffText.trim()) {
+        if (opts.json) {
+          return out({ ok: false, taskId, error: 'No worktree diff found on task' }, 404);
+        }
+        console.error(`[ctl] No worktree diff found for task "${taskId}".`);
+        return 1;
+      }
+
+      const normalizedDiff = diffText.endsWith('\n') ? diffText : diffText + '\n';
+      const tmpPatch = join(tmpdir(), `anyagent-apply-${randomBytes(6).toString('hex')}.patch`);
+      try {
+        writeFileSync(tmpPatch, normalizedDiff, { mode: 0o600 });
+        const gitArgs = checkOnly
+          ? ['apply', '--check', '--whitespace=nowarn', tmpPatch]
+          : ['apply', '--whitespace=nowarn', tmpPatch];
+        const applyOut = spawnSync('git', gitArgs, { cwd: targetCwd, encoding: 'utf-8' });
+        if (applyOut.status !== 0) {
+          const errMsg = (applyOut.stderr || applyOut.stdout || 'git apply failed').trim();
+          if (opts.json) {
+            return out({ ok: false, taskId, cwd: targetCwd, check: checkOnly, error: errMsg }, 409);
+          }
+          console.error(`[ctl] git apply failed in ${targetCwd}: ${errMsg}`);
+          return 1;
+        }
+      } finally {
+        try { unlinkSync(tmpPatch); } catch { /* ignore */ }
+      }
+
+      if (opts.json) {
+        return out({ ok: true, taskId, cwd: targetCwd, check: checkOnly }, 200);
+      }
+      return out(
+        checkOnly
+          ? `Patch check passed for task ${taskId} in ${targetCwd}`
+          : `Applied patch from task ${taskId} in ${targetCwd}`,
+      );
     }
 
     case 'cancel': {

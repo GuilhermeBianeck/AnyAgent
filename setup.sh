@@ -118,6 +118,36 @@ echo -e "This will set up the hub (Telegram bot + MCP server).\n"
 
 # --- Prerequisite checks ------------------------------------------------------
 
+ensure_node22() {
+  local ver=0
+  if command -v node >/dev/null 2>&1; then
+    ver="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
+  fi
+  if [ "${ver:-0}" -ge 22 ] 2>/dev/null; then
+    return 0
+  fi
+  local nvm_root="${NVM_DIR:-$HOME/.nvm}"
+  local best_dir=""
+  local best_ver=0
+  for d in \
+    "/opt/homebrew/opt/node@22/bin" \
+    "/usr/local/opt/node@22/bin" \
+    "$nvm_root"/versions/node/v*/bin; do
+    if [ -x "$d/node" ]; then
+      local cver
+      cver="$("$d/node" -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
+      if [ "${cver:-0}" -ge 22 ] 2>/dev/null && [ "${cver:-0}" -ge "$best_ver" ] 2>/dev/null; then
+        best_ver="$cver"
+        best_dir="$d"
+      fi
+    fi
+  done
+  if [ -n "$best_dir" ]; then
+    export PATH="$best_dir:$PATH"
+  fi
+}
+
+ensure_node22
 if ! command -v node &> /dev/null; then
   echo -e "${YELLOW}Node.js not found.${NC}"
   echo "  macOS:  brew install node@22"

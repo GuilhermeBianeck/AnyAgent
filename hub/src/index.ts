@@ -1,9 +1,31 @@
+// Friendly Node.js >= 22.5 check before initializing built-in `node:sqlite` runtime services.
+const [nodeMajor, nodeMinor] = process.versions.node.split('.').map(n => parseInt(n, 10));
+if (nodeMajor < 22 || (nodeMajor === 22 && nodeMinor < 5)) {
+  console.error(
+    `[hub] AnyAgent Hub requires Node.js >= 22.5.0 (for built-in node:sqlite). Detected Node.js ${process.versions.node}.\n` +
+    `      Upgrade Node.js (e.g. \`nvm install 22 && nvm use 22\`) and restart.`,
+  );
+  process.exit(1);
+}
+
+import { randomBytes } from 'crypto';
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { join } from 'path';
+import dotenv from 'dotenv';
+import { hubRoot } from './paths.js';
 import { initLogger } from './logger.js';
 import { initNetlog } from './netlog.js';
-import 'dotenv/config';
+
+// Load `$ANYAGENT_HUB_DIR/.env` (or `hub/.env` under `npm start`) as the single canonical Hub `.env`.
+const hubEnvPath = join(hubRoot(), '.env');
+if (existsSync(hubEnvPath)) {
+  dotenv.config({ path: hubEnvPath });
+}
+
 // Order matters: dotenv loads .env, then logger + netlog read env flags.
 initLogger();
 initNetlog();
+
 import { createBot, sendApprovalPrompt } from './bot.js';
 import { createGateway, onWorkerOnline, onSessionEnd } from './gateway.js';
 import { createMcpServer, onMcpTask, onApprovalPending } from './mcp.js';
@@ -14,7 +36,6 @@ import { startConsoleServer, type ConsoleServerHandle } from './console.js';
 import { startChatPlugins } from './plugins/index.js';
 import { initCedarFromEnv } from './cedar.js';
 import { startTelemetry, stopTelemetry } from './otel.js';
-import { initStorageAdapter, getStorageAdapter } from './storage-adapter.js';
 import { startCronScheduler, stopCronScheduler } from './cron.js';
 import { failStaleTasks, clearAllSessions, cleanOldTasks, expireStaleApprovals } from './db.js';
 import { escapeHtml } from './format.js';
@@ -22,15 +43,48 @@ import { emit as emitEvent } from './events.js';
 import { processNextQueued } from './manager.js';
 import { getBuildInfo } from './build-info.js';
 
+/**
+ * Append or fill `MCP_TOKEN=<token>` in `$ANYAGENT_HUB_DIR/.env` (`0o600`)
+ * safely without clobbering any existing operator keys.
+ */
+function persistBootstrapMcpToken(envPath: string, token: string): void {
+  mkdirSync(hubRoot(), { recursive: true, mode: 0o700 });
+  let content = existsSync(envPath) ? readFileSync(envPath, 'utf-8') : '';
+  if (/^[ \t]*MCP_TOKEN[ \t]*=[ \t]*$/m.test(content)) {
+    content = content.replace(/^[ \t]*MCP_TOKEN[ \t]*=[ \t]*$/m, `MCP_TOKEN=${token}`);
+  } else if (!/^[ \t]*MCP_TOKEN[ \t]*=/m.test(content)) {
+    const sep = content.length === 0 || content.endsWith('\n') ? '' : '\n';
+    content = `${content}${sep}MCP_TOKEN=${token}\n`;
+  }
+  writeFileSync(envPath, content, { mode: 0o600 });
+  try { chmodSync(envPath, 0o600); } catch { /* best effort on non-POSIX */ }
+}
+
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ALLOWED_USER_ID = process.env.ALLOWED_USER_ID;
 const WS_PORT = parseInt(process.env.WS_PORT ?? '8080', 10);
 const WS_SECRET = process.env.WS_SECRET;
 const MCP_PORT = parseInt(process.env.MCP_PORT ?? '3000', 10);
-const MCP_TOKEN = process.env.MCP_TOKEN;
+const MCP_HOST = process.env.MCP_HOST?.trim() || '127.0.0.1';
 const UI_ENABLED = process.env.UI_ENABLED !== '0';
 const UI_PORT = parseInt(process.env.UI_PORT ?? '3030', 10);
 const UI_HOST = process.env.UI_HOST?.trim() || '127.0.0.1';
+
+// Zero-lockout bootstrap: if MCP_TOKEN is unset and no scoped tokens exist,
+// mint a cryptographic `aa_admin_<base64url>` token, persist to `$ANYAGENT_HUB_DIR/.env`
+// (0600), and wire it to both MCP and Operator Console so first-run works immediately!
+let adminToken = process.env.MCP_TOKEN?.trim() || undefined;
+let bootstrappedToken = false;
+if (!adminToken && !hasScopedTokens()) {
+  adminToken = `aa_admin_${randomBytes(24).toString('base64url')}`;
+  process.env.MCP_TOKEN = adminToken;
+  bootstrappedToken = true;
+  try {
+    persistBootstrapMcpToken(hubEnvPath, adminToken);
+  } catch (err) {
+    console.warn('[hub] Could not persist bootstrap MCP_TOKEN to .env:', err instanceof Error ? err.message : String(err));
+  }
+}
 
 if (BOT_TOKEN && !ALLOWED_USER_ID) throw new Error('ALLOWED_USER_ID env var required when BOT_TOKEN is set');
 const allowedUserId = parseInt(ALLOWED_USER_ID ?? '0', 10);
@@ -47,18 +101,18 @@ const buildInfo = getBuildInfo();
 console.log(`[hub] AnyAgent v${buildInfo.version} on ${buildInfo.node}`);
 emitEvent('hub.started', { detail: `v${buildInfo.version}` });
 
-// Phase 5: Opt-in OTel telemetry, Cedar policy-as-code, and StorageAdapter (SQLite default / Postgres HA)
+// Opt-in OTel telemetry, Cedar policy-as-code, and cron scheduler
 startTelemetry();
 initCedarFromEnv();
 startCronScheduler();
-initStorageAdapter().catch((err) => {
-  console.error('[storage] Failed to initialize storage adapter:', err instanceof Error ? err.message : String(err));
-});
 
 // Operator Console (Phase 4 — loopback-default :3030, installable PWA cockpit)
 let consoleHandle: ConsoleServerHandle | null = null;
 const useTls = Boolean(process.env.TLS_CERT_FILE && process.env.TLS_KEY_FILE);
-const consoleBaseUrl = `${useTls ? 'https' : 'http'}://${UI_HOST === '0.0.0.0' ? '127.0.0.1' : UI_HOST}:${UI_PORT}`;
+const scheme = useTls ? 'https' : 'http';
+const consoleBaseUrl = `${scheme}://${UI_HOST === '0.0.0.0' ? '127.0.0.1' : UI_HOST}:${UI_PORT}`;
+const mcpDisplayHost = MCP_HOST === '0.0.0.0' ? '127.0.0.1' : MCP_HOST;
+const mcpEndpointUrl = `${scheme}://${mcpDisplayHost}:${MCP_PORT}/mcp`;
 
 // Headless Unix Admin Socket (`$ANYAGENT_HUB_DIR/run/admin.sock`, mode 0600) — V1/V2/V14
 let adminHandle: AdminSocketHandle | null = null;
@@ -75,17 +129,29 @@ if (UI_ENABLED) {
   startConsoleServer({
     port: UI_PORT,
     host: UI_HOST,
-    adminToken: MCP_TOKEN,
+    adminToken,
     wsPort: WS_PORT,
     wsSecret: WS_SECRET,
     mcpPort: MCP_PORT,
   })
     .then((handle) => {
       consoleHandle = handle;
+      const magic = handle.createMagicLink();
+      console.log(
+        `\n┌──────────────────────────────────────────────────────────────\n` +
+        `│ AnyAgent Hub Ready (v${buildInfo.version})\n` +
+        `│ MCP Endpoint : ${mcpEndpointUrl}\n` +
+        `│ Console URL  : ${handle.url}\n` +
+        `│ Magic Login  : ${magic.url}\n` +
+        (bootstrappedToken ? `│ Admin Token  : saved to ${hubEnvPath} (mode 0600)\n` : '') +
+        `└──────────────────────────────────────────────────────────────`,
+      );
     })
     .catch((err) => {
       console.error('[hub] Failed to start Operator Console:', err instanceof Error ? err.message : String(err));
     });
+} else if (bootstrappedToken) {
+  console.log(`[hub] Auto-generated MCP_TOKEN saved to ${hubEnvPath} (mode 0600) — MCP endpoint: ${mcpEndpointUrl}`);
 }
 
 // Modular Chat Plugins (Discord, Slack) subscribed to EventBus (P1.3)
@@ -104,7 +170,6 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
       chatPluginsPromise.then(p => p.stopAll()),
       consoleHandle?.close(),
       adminHandle?.close(),
-      getStorageAdapter().close(),
     ]).finally(() => {
       stopCronScheduler();
       stopTelemetry();
@@ -115,25 +180,18 @@ for (const sig of ['SIGTERM', 'SIGINT'] as const) {
 }
 
 // WebSocket gateway (always starts)
-const bot = BOT_TOKEN ? createBot(BOT_TOKEN, allowedUserId, { wsPort: WS_PORT, wsSecret: WS_SECRET, mcpPort: MCP_PORT, mcpToken: MCP_TOKEN }) : null;
+const bot = BOT_TOKEN ? createBot(BOT_TOKEN, allowedUserId, { wsPort: WS_PORT, wsSecret: WS_SECRET, mcpPort: MCP_PORT, mcpToken: adminToken }) : null;
 createGateway(WS_PORT, bot, allowedUserId, WS_SECRET);
 
-// Re-offer any queued tasks whenever a worker comes online. This covers:
-//   - Hub was restarted and the worker reconnects with queued rows waiting
-//   - Worker briefly dropped, reconnected within the grace window
-// Loop until empty so a chain of queued tasks doesn't stall at 1-per-reconnect.
+// Re-offer any queued tasks whenever a worker comes online.
 onWorkerOnline((nodeId) => {
-  // processNextQueued spawns the next queued task and returns 'started' or 'empty'.
-  // If the worker becomes busy immediately after spawning one, that's fine —
-  // the next one will fire on the next 'session end' event.
   const result = processNextQueued(nodeId);
   if (result.outcome === 'started') {
     console.log(`[hub] Worker ${nodeId} came back — dispatched queued task ${result.taskId}`);
   }
 });
 
-// Single canonical queue dispatcher (prevents duplicate spawns when both
-// CLI and Telegram are active — fixes 01 §4.1 double-dispatch bug).
+// Single canonical queue dispatcher (prevents duplicate spawns when both CLI and Telegram are active).
 onSessionEnd((nodeId) => {
   const qr = processNextQueued(nodeId);
   if (qr.outcome === 'started') {
@@ -152,18 +210,14 @@ onSessionEnd((nodeId) => {
 setInterval(() => { expireStaleApprovals(); }, 30_000).unref();
 
 // MCP server — enabled by MCP_TOKEN (admin) and/or scoped tokens from `token create`
-if (MCP_TOKEN || hasScopedTokens()) {
-  createMcpServer(MCP_PORT, MCP_TOKEN);
+if (adminToken || hasScopedTokens()) {
+  createMcpServer(MCP_PORT, adminToken);
 
   if (bot) {
-    // Always deliver interactive Approve/Deny cards when an MCP or A2A task
-    // enters pending_approval (V5).
     onApprovalPending((task) => {
       sendApprovalPrompt(bot, allowedUserId, task).catch(() => {});
     });
 
-    // Respect PRIVACY.md:25 ("MCP traffic stays entirely local — no Telegram
-    // involvement") unless the operator explicitly opts in with NOTIFY_MCP_TO_TELEGRAM=1 (SEC-16).
     if (process.env.NOTIFY_MCP_TO_TELEGRAM === '1') {
       onMcpTask((task) => {
         if (task.status === 'pending_approval') return;
@@ -176,7 +230,7 @@ if (MCP_TOKEN || hasScopedTokens()) {
     }
   }
 
-  console.log(`[hub] MCP server on port ${MCP_PORT}${MCP_TOKEN ? '' : ' (scoped tokens only; MCP_TOKEN unset)'}`);
+  console.log(`[hub] MCP server on port ${MCP_PORT}${adminToken ? '' : ' (scoped tokens only; MCP_TOKEN unset)'}`);
 } else {
   console.log('[hub] MCP server disabled (set MCP_TOKEN, or run "token create <label>" and restart)');
 }
@@ -190,7 +244,6 @@ if (bot) {
 }
 
 // Interactive stdin CLI only when attached to a real TTY (V1/V2/V14).
-// Headless daemons (systemd/launchd/Docker) are controlled cleanly via `anyagent ctl` over admin.sock.
 if (process.stdin.isTTY && process.env.ANYAGENT_HEADLESS !== '1') {
   startCli();
 } else {
@@ -198,7 +251,7 @@ if (process.stdin.isTTY && process.env.ANYAGENT_HEADLESS !== '1') {
 }
 
 // Daily cleanup
-setInterval(() => cleanOldTasks(30), 24 * 60 * 60 * 1000);
+setInterval(() => cleanOldTasks(30), 24 * 60 * 60 * 1000).unref();
 
 console.log(`[hub] WebSocket gateway on port ${WS_PORT}`);
 console.log('[hub] Ready. Type "help" for CLI commands.');

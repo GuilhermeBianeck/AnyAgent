@@ -15,13 +15,18 @@ export interface DriverHandle {
   resize?: (cols: number, rows: number) => void;
 }
 
+export interface DriverResultExtra {
+  worktreeDiff?: string;
+  verifyPassed?: boolean;
+}
+
 export interface DriverCallbacks {
   onSpawned: (pid?: number) => void;
   onChunk: (stream: 'stdout' | 'stderr' | 'tty', text: string) => void;
   onRawOutput?: (data: Buffer) => void;
   onStatus: (text: string) => void;
   onProgress: (current: number, total: number, label?: string) => void;
-  onResult: (markdown: string) => void;
+  onResult: (markdown: string, extra?: DriverResultExtra) => void;
   onError: (message: string) => void;
   onExit: (code: number) => void;
 }

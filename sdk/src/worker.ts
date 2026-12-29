@@ -11,6 +11,7 @@ import type {
   AuthChallengeParams,
   AuthResult,
   SpawnParams,
+  StdinParams,
   ResizeParams,
   KillParams,
   ChunkParams,
@@ -24,9 +25,14 @@ import type {
 import { PROTOCOL_VERSION } from './types.js';
 
 export type SpawnHandler = (params: SpawnParams) => void;
-export type KillHandler = (executionId?: string) => void;
-export type ResizeHandler = (cols: number, rows: number, executionId?: string) => void;
-export type InputHandler = (data: string) => void;
+export type KillHandler = (executionId?: string, taskId?: string) => void;
+export type ResizeHandler = (cols: number, rows: number, executionId?: string, taskId?: string) => void;
+export type InputHandler = (data: string, taskId?: string, executionId?: string) => void;
+
+export interface ResultExtra {
+  worktreeDiff?: string;
+  verifyPassed?: boolean;
+}
 
 export interface WorkerEvents {
   onSpawn?: SpawnHandler;
@@ -43,7 +49,7 @@ export interface WorkerClient {
   /** Send a streaming stdout/stderr/tty chunk (v3) */
   sendChunk: (taskId: string, stream: 'stdout' | 'stderr' | 'tty', text: string, executionId?: string) => void;
   /** Send the final result for the current (or specific) task (marks task complete) */
-  sendResult: (markdown: string, taskId?: string, executionId?: string) => void;
+  sendResult: (markdown: string, taskId?: string, executionId?: string, extra?: ResultExtra) => void;
   /** Send an error for the current (or specific) task (marks task failed) */
   sendError: (message: string, taskId?: string, executionId?: string) => void;
   /** Send raw binary data (legacy TTY mode) */
@@ -206,10 +212,15 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
         sendJson(currentWs, makeRpc('chunk', params));
       }
     },
-    sendResult(markdown: string, taskId?: string, executionId?: string) {
+    sendResult(markdown: string, taskId?: string, executionId?: string, extra?: ResultExtra) {
       const tid = taskId ?? client.currentTaskId;
       if (tid && currentWs) {
-        sendOutput(currentWs, tid, 'result', { text: markdown }, executionId);
+        const payload: ResultPayload = {
+          text: markdown,
+          ...(extra?.worktreeDiff !== undefined ? { worktreeDiff: extra.worktreeDiff } : {}),
+          ...(extra?.verifyPassed !== undefined ? { verifyPassed: extra.verifyPassed } : {}),
+        };
+        sendOutput(currentWs, tid, 'result', payload, executionId);
       }
       if (executionId) activeExecutions.delete(executionId);
     },
@@ -464,22 +475,42 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
           break;
         }
 
+        case 'stdin': {
+          const params = (req.params ?? {}) as Partial<StdinParams> & { text?: string; input?: string };
+          const text = typeof params.data === 'string'
+            ? params.data
+            : typeof params.text === 'string'
+              ? params.text
+              : typeof params.input === 'string'
+                ? params.input
+                : '';
+          if (text.length > 0) {
+            events.onInput?.(text, params.taskId, params.executionId);
+          }
+          break;
+        }
+
         case 'resize': {
           const params = req.params as ResizeParams;
-          events.onResize?.(params.cols, params.rows, params.executionId);
+          events.onResize?.(params.cols, params.rows, params.executionId, params.taskId);
           break;
         }
 
         case 'kill': {
           const params = (req.params ?? {}) as KillParams;
-          console.log(`[sdk] Kill received${params.executionId ? ` (exec: ${params.executionId})` : ''}`);
+          console.log(`[sdk] Kill received${params.executionId ? ` (exec: ${params.executionId})` : params.taskId ? ` (task: ${params.taskId})` : ''}`);
           if (params.executionId) {
             activeExecutions.delete(params.executionId);
+          } else if (params.taskId) {
+            for (const [eid, tid] of [...activeExecutions]) {
+              if (tid === params.taskId) activeExecutions.delete(eid);
+            }
+            if (client.currentTaskId === params.taskId) client.currentTaskId = null;
           } else {
             client.currentTaskId = null;
             activeExecutions.clear();
           }
-          events.onKill?.(params.executionId);
+          events.onKill?.(params.executionId, params.taskId);
           break;
         }
 

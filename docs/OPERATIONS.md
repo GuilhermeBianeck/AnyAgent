@@ -81,7 +81,7 @@ The MCP HTTP server exposes three unauthenticated endpoints for supervisors:
 Example:
 ```bash
 curl -s http://localhost:3000/health | jq
-# { "ok": true, "version": "1.0.0", "node": "v20.11.0",
+# { "ok": true, "version": "1.1.0", "node": "v22.22.2",
 #   "uptime_s": 3421, "workers": { "total": 2, "online": 2 } }
 ```
 
@@ -153,8 +153,7 @@ SQLite-aware tool:
 sqlite3 hub/data/anyagent.db ".backup '/backups/anyagent-$(date +%F).db'"
 ```
 
-Contents: nodes (workers), agents, tasks, sessions, default-agent + approval
-config. No secrets — `WS_SECRET`/`MCP_TOKEN` live in `hub/.env`, not the DB.
+Contents: nodes (workers), agents, tasks (with Privacy Shield scrubbing applied prior to persistence), sessions, Ed25519 receipts, and policy config. Keep `anyagent.db` permissions at `0600` alongside `hub/.env` (`WS_SECRET`/`MCP_TOKEN`).
 
 ---
 

@@ -7,7 +7,7 @@ agents:
   - name: aider
     driver: exec
     binary: aider
-    args: ["--yes-always", "--no-auto-commits", "--message"]
+    args: ["--yes-always", "--no-auto-commits", "--message", "{{prompt}}"]
     parser: plain
     description: Aider AI coding CLI
     capabilities: [coding, git, patch, refactoring]

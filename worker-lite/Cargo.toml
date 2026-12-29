@@ -1,6 +1,6 @@
 [package]
 name = "anyagent-worker-lite"
-version = "1.0.1"
+version = "1.1.0"
 edition = "2021"
 license = "MIT"
 description = "Lightweight native Rust edge worker for AnyAgent Protocol v3 (<10 MB RSS, all 4 drivers, OS + OCI container sandboxing)"

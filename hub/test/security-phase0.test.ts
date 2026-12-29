@@ -189,27 +189,32 @@ test('SEC-06: nodes.alias is frozen on declare rename and token nodeBindings pre
   assert.equal(scopeAllows(scope, 'claude', 'alpha', 'node_hijack'), false);
 });
 
-test('SEC-08 & RT-04: buildSpawnContext isolates task history by token_label and gates shared context on allowContext', () => {
+test('SEC-08 & RT-04: buildSpawnContext isolates task history by token_label/session and never bleeds globally on stateless calls', () => {
   setContext('TOP_SECRET_ADMIN_CONTEXT');
   insertNode('node_ctx', 'pk', 'ctxbox');
 
   const tAdmin = 'task_ctx_admin';
-  insertTask(tAdmin, 'mcp', 'admin private prompt', 0, 0, 'admin');
+  insertTask(tAdmin, 'mcp', 'admin private prompt', 0, 0, 'admin', { conversationSessionId: 'sess-sec08' });
   updateTaskStatus(tAdmin, 'complete', { agent_name: 'claude', node_id: 'node_ctx', result_summary: 'ADMIN_RESULT_SECRET' });
 
   const tTokB = 'task_ctx_tokb';
-  insertTask(tTokB, 'mcp', 'token b prompt', 0, 0, 'tok-b');
+  insertTask(tTokB, 'mcp', 'token b prompt', 0, 0, 'tok-b', { conversationSessionId: 'sess-sec08' });
   updateTaskStatus(tTokB, 'complete', { agent_name: 'claude', node_id: 'node_ctx', result_summary: 'TOKEN_B_RESULT' });
 
-  const ctxDenied = buildSpawnContext(0, 'tok-a prompt', { tokenLabel: 'tok-a', allowContext: false });
+  const ctxDenied = buildSpawnContext(0, 'tok-a prompt', { tokenLabel: 'tok-a', allowContext: false, conversationSessionId: 'sess-sec08' });
   assert.ok(!ctxDenied.includes('TOP_SECRET_ADMIN_CONTEXT'), 'context.md hidden when allowContext=false');
   assert.ok(!ctxDenied.includes('ADMIN_RESULT_SECRET'), 'admin tasks hidden from tok-a');
   assert.ok(!ctxDenied.includes('TOKEN_B_RESULT'), 'tok-b tasks hidden from tok-a');
 
-  const ctxTokB = buildSpawnContext(0, 'tok-b follow-up', { tokenLabel: 'tok-b', allowContext: true });
+  const ctxTokB = buildSpawnContext(0, 'tok-b follow-up', { tokenLabel: 'tok-b', allowContext: true, conversationSessionId: 'sess-sec08' });
   assert.ok(ctxTokB.includes('TOP_SECRET_ADMIN_CONTEXT'), 'context.md visible when allowContext=true');
-  assert.ok(ctxTokB.includes('TOKEN_B_RESULT'), 'tok-b sees its own completed tasks');
+  assert.ok(ctxTokB.includes('TOKEN_B_RESULT'), 'tok-b sees its own session tasks');
   assert.ok(!ctxTokB.includes('ADMIN_RESULT_SECRET'), 'tok-b does NOT see admin tasks');
+
+  // Stateless call (no conversationSessionId) must NEVER bleed [Recent tasks] even for same token!
+  const ctxStateless = buildSpawnContext(0, 'tok-b stateless', { tokenLabel: 'tok-b', allowContext: false });
+  assert.ok(!ctxStateless.includes('[Recent tasks]'), 'stateless call must not inject [Recent tasks]');
+  assert.ok(!ctxStateless.includes('TOKEN_B_RESULT'), 'stateless call must not bleed prior tasks');
 });
 
 test('SEC-10: /.well-known/agent-card.json ignores forged Host header and sets Cache-Control: private, no-store', async () => {

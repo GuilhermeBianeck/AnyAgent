@@ -57,7 +57,6 @@ jobs:
           node-version: '22.x'
           cache: npm
           cache-dependency-path: |
-            protocol/package-lock.json
             sdk/package-lock.json
             hub/package-lock.json
             worker/package-lock.json
@@ -78,12 +77,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-${{ matrix.triple }}-cargo-
 
-      - name: Install protocol + sdk + hub + worker + cli deps
+      - name: Install sdk + hub + worker + cli deps
         # Worker deps are required because the SEA build embeds node-pty's
         # prebuilds (pty.node + spawn-helper) as SEA assets for the target
-        # platform. Build protocol first since sdk, hub, and worker depend on it.
+        # platform.
         run: |
-          (cd protocol && npm ci && npm run build)
           (cd sdk && npm ci && npm run build)
           (cd hub && npm ci)
           (cd worker && npm ci)
@@ -101,18 +99,32 @@ jobs:
           cp worker-lite/target/release/anyagent-worker-lite "dist/anyagent-worker-lite-${{ matrix.triple }}"
           chmod +x "dist/anyagent-worker-lite-${{ matrix.triple }}"
 
-      - name: Compute checksums
+      - name: Package compressed tarballs & compute checksums
         shell: bash
         run: |
           cd dist
-          for bin in "anyagent-${{ matrix.triple }}" "anyagent-worker-lite-${{ matrix.triple }}"; do
+          cp "anyagent-${{ matrix.triple }}" anyagent
+          chmod +x anyagent
+          tar -czf "anyagent-${{ matrix.triple }}.tar.gz" anyagent
+          rm -f anyagent
+
+          cp "anyagent-worker-lite-${{ matrix.triple }}" anyagent-worker-lite
+          chmod +x anyagent-worker-lite
+          tar -czf "anyagent-worker-lite-${{ matrix.triple }}.tar.gz" anyagent-worker-lite
+          rm -f anyagent-worker-lite
+
+          for asset in \
+            "anyagent-${{ matrix.triple }}" \
+            "anyagent-${{ matrix.triple }}.tar.gz" \
+            "anyagent-worker-lite-${{ matrix.triple }}" \
+            "anyagent-worker-lite-${{ matrix.triple }}.tar.gz"; do
             if command -v shasum >/dev/null; then
-              shasum -a 256 "$bin" > "${bin}.sha256"
+              shasum -a 256 "$asset" > "${asset}.sha256"
             else
-              sha256sum "$bin" > "${bin}.sha256"
+              sha256sum "$asset" > "${asset}.sha256"
             fi
           done
-          ls -la
+          ls -lh
 
       - name: Upload artifact (for workflow_dispatch testing)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -121,8 +133,12 @@ jobs:
           path: |
             dist/anyagent-${{ matrix.triple }}
             dist/anyagent-${{ matrix.triple }}.sha256
+            dist/anyagent-${{ matrix.triple }}.tar.gz
+            dist/anyagent-${{ matrix.triple }}.tar.gz.sha256
             dist/anyagent-worker-lite-${{ matrix.triple }}
             dist/anyagent-worker-lite-${{ matrix.triple }}.sha256
+            dist/anyagent-worker-lite-${{ matrix.triple }}.tar.gz
+            dist/anyagent-worker-lite-${{ matrix.triple }}.tar.gz.sha256
           if-no-files-found: error
 
   publish:
@@ -152,20 +168,36 @@ jobs:
           files: |
             dist/anyagent-darwin-arm64
             dist/anyagent-darwin-arm64.sha256
+            dist/anyagent-darwin-arm64.tar.gz
+            dist/anyagent-darwin-arm64.tar.gz.sha256
             dist/anyagent-darwin-x64
             dist/anyagent-darwin-x64.sha256
+            dist/anyagent-darwin-x64.tar.gz
+            dist/anyagent-darwin-x64.tar.gz.sha256
             dist/anyagent-linux-x64
             dist/anyagent-linux-x64.sha256
+            dist/anyagent-linux-x64.tar.gz
+            dist/anyagent-linux-x64.tar.gz.sha256
             dist/anyagent-linux-arm64
             dist/anyagent-linux-arm64.sha256
+            dist/anyagent-linux-arm64.tar.gz
+            dist/anyagent-linux-arm64.tar.gz.sha256
             dist/anyagent-worker-lite-darwin-arm64
             dist/anyagent-worker-lite-darwin-arm64.sha256
+            dist/anyagent-worker-lite-darwin-arm64.tar.gz
+            dist/anyagent-worker-lite-darwin-arm64.tar.gz.sha256
             dist/anyagent-worker-lite-darwin-x64
             dist/anyagent-worker-lite-darwin-x64.sha256
+            dist/anyagent-worker-lite-darwin-x64.tar.gz
+            dist/anyagent-worker-lite-darwin-x64.tar.gz.sha256
             dist/anyagent-worker-lite-linux-x64
             dist/anyagent-worker-lite-linux-x64.sha256
+            dist/anyagent-worker-lite-linux-x64.tar.gz
+            dist/anyagent-worker-lite-linux-x64.tar.gz.sha256
             dist/anyagent-worker-lite-linux-arm64
             dist/anyagent-worker-lite-linux-arm64.sha256
+            dist/anyagent-worker-lite-linux-arm64.tar.gz
+            dist/anyagent-worker-lite-linux-arm64.tar.gz.sha256
             dist/anyagent.rb
           generate_release_notes: true
           fail_on_unmatched_files: true

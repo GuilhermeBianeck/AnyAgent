@@ -6,7 +6,7 @@
 
 use crate::config::{LocalAgentConfig, McpProxyConfig, McpProxyEntry, resolve_validated_cwd};
 use crate::sandbox::wrap_with_sandbox;
-use crate::worktree::{format_worktree_report, WorktreeSession};
+use crate::worktree::{format_worktree_report, validate_caller_verify_cmd, WorktreeSession};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -132,6 +132,30 @@ async fn kill_child_tree(child: &mut Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
+pub fn substitute_prompt_args(args: &[String], prompt: Option<&str>) -> (Vec<String>, bool) {
+    let has_placeholder = args.iter().any(|a| a.contains("{{prompt}}"));
+    if !has_placeholder {
+        return (args.to_vec(), false);
+    }
+    let prompt_text = prompt.unwrap_or("");
+    let replaced = args
+        .iter()
+        .map(|a| a.replace("{{prompt}}", prompt_text))
+        .collect();
+    (replaced, true)
+}
+
+pub fn normalize_pty_initial_context(ctx: &str) -> &str {
+    let trimmed_start = ctx.trim_start_matches([' ', '\t']);
+    if let Some(rest) = trimmed_start.strip_prefix("[Current task]\r\n") {
+        rest
+    } else if let Some(rest) = trimmed_start.strip_prefix("[Current task]\n") {
+        rest
+    } else {
+        ctx
+    }
+}
+
 pub fn spawn_exec_task(
     agent: LocalAgentConfig,
     task_id: String,
@@ -140,13 +164,60 @@ pub fn spawn_exec_task(
     requested_cwd: Option<String>,
     requested_worktree: bool,
     tx: mpsc::UnboundedSender<WorkerOutbound>,
+    ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    spawn_exec_task_ext(
+        agent,
+        task_id,
+        execution_id,
+        context,
+        requested_cwd,
+        requested_worktree,
+        None,
+        None,
+        tx,
+        ctrl_rx,
+        on_done,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_exec_task_ext(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    requested_cwd: Option<String>,
+    requested_worktree: bool,
+    requested_verify_cmd: Option<Vec<String>>,
+    base_patch: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
     mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
     on_done: oneshot::Sender<()>,
 ) -> Result<Option<u32>, String> {
     let base_cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
-    let use_worktree = requested_worktree || agent.worktree.unwrap_or(false);
+    let effective_verify_command: Option<Vec<String>> = match &agent.verify_command {
+        Some(cmd) if !cmd.is_empty() => Some(cmd.clone()),
+        _ => match requested_verify_cmd {
+            Some(ref caller_cmd) if !caller_cmd.is_empty() => {
+                Some(validate_caller_verify_cmd(caller_cmd)?)
+            }
+            _ => None,
+        },
+    };
+
+    let has_base_patch = base_patch
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let use_worktree = requested_worktree || agent.worktree.unwrap_or(false) || has_base_patch;
     let mut wt_session = if use_worktree {
-        Some(WorktreeSession::create(&base_cwd, &task_id)?)
+        Some(WorktreeSession::create_with_patch(
+            &base_cwd,
+            &task_id,
+            base_patch.as_deref(),
+        )?)
     } else {
         None
     };
@@ -161,14 +232,25 @@ pub fn spawn_exec_task(
         .map(|wt| wt.sandbox_allowed_cwds(agent.allowed_cwds.as_deref()));
     let effective_allowed = wt_allowed.as_deref().or(agent.allowed_cwds.as_deref());
 
-    let wrapped = wrap_with_sandbox(
+    let (effective_args, has_prompt_placeholder) =
+        substitute_prompt_args(&agent.args, context.as_deref());
+
+    let wrapped = match wrap_with_sandbox(
         &agent.binary,
-        &agent.args,
+        &effective_args,
         &agent.sandbox,
         &cwd,
         effective_allowed,
         agent.container.as_ref(),
-    )?;
+    ) {
+        Ok(w) => w,
+        Err(e) => {
+            if let Some(mut wt) = wt_session.take() {
+                wt.cleanup();
+            }
+            return Err(e);
+        }
+    };
 
     let mut cmd = Command::new(&wrapped.command);
     cmd.args(&wrapped.args)
@@ -181,19 +263,33 @@ pub fn spawn_exec_task(
     #[cfg(unix)]
     cmd.process_group(0);
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("Failed to spawn {}: {e}", wrapped.command))?;
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(mut wt) = wt_session.take() {
+                wt.cleanup();
+            }
+            return Err(format!("Failed to spawn {}: {e}", wrapped.command));
+        }
+    };
     let pid = child.id();
 
     if let Some(mut stdin) = child.stdin.take() {
-        if let Some(ctx) = context {
+        if has_prompt_placeholder {
+            tokio::spawn(async move {
+                let _ = stdin.shutdown().await;
+            });
+        } else if let Some(ctx) = context {
             tokio::spawn(async move {
                 let mut payload = ctx;
                 if !payload.ends_with('\n') {
                     payload.push('\n');
                 }
                 let _ = stdin.write_all(payload.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            });
+        } else {
+            tokio::spawn(async move {
                 let _ = stdin.shutdown().await;
             });
         }
@@ -294,7 +390,7 @@ pub fn spawn_exec_task(
                 };
                 let outcome = wt
                     .capture_diff_and_verify(
-                        agent.verify_command.as_deref(),
+                        effective_verify_command.as_deref(),
                         agent.env_allowlist.as_deref(),
                     )
                     .await;
@@ -318,12 +414,19 @@ pub fn spawn_exec_task(
                     }
                 }
 
+                let mut result_payload = json!({
+                    "text": cap_head_tail(&report),
+                    "worktreeDiff": outcome.diff,
+                });
+                if let Some(ref v) = outcome.verified {
+                    result_payload["verifyPassed"] = json!(v.passed);
+                }
                 send_output(
                     &tx,
                     &task_id,
                     execution_id.as_deref(),
                     "result",
-                    json!({ "text": cap_head_tail(&report) }),
+                    result_payload,
                 );
                 send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
                 let _ = on_done.send(());
@@ -454,18 +557,21 @@ pub fn spawn_pty_task(
     unsafe { libc::close(slave_fd) };
     let pid = child.id();
 
-    // Write initial context if provided
+    // Write initial context if provided (strip bare `[Current task]\n` header when no prior history exists)
     if let Some(ctx) = context {
-        let mut payload = ctx;
-        if !payload.ends_with('\n') {
-            payload.push('\n');
-        }
-        unsafe {
-            libc::write(
-                master_fd,
-                payload.as_ptr() as *const libc::c_void,
-                payload.len(),
-            );
+        let cleaned = normalize_pty_initial_context(&ctx);
+        if !cleaned.is_empty() {
+            let mut payload = cleaned.to_string();
+            if !payload.ends_with('\n') {
+                payload.push('\n');
+            }
+            unsafe {
+                libc::write(
+                    master_fd,
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                );
+            }
         }
     }
 
@@ -565,12 +671,19 @@ pub fn spawn_pty_task(
                     }
                 }
 
+                let mut result_payload = json!({
+                    "text": cap_head_tail(&report),
+                    "worktreeDiff": outcome.diff,
+                });
+                if let Some(ref v) = outcome.verified {
+                    result_payload["verifyPassed"] = json!(v.passed);
+                }
                 send_output(
                     &tx,
                     &task_id,
                     execution_id.as_deref(),
                     "result",
-                    json!({ "text": cap_head_tail(&report) }),
+                    result_payload,
                 );
                 send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
                 let _ = on_done.send(());
@@ -642,7 +755,14 @@ pub fn spawn_http_task(
         }
         for (hdr, env_var) in &http_cfg.headers_env {
             if let Ok(secret) = env::var(env_var) {
-                req = req.header(hdr, secret);
+                if !secret.is_empty() {
+                    let val = if hdr.eq_ignore_ascii_case("authorization") && !secret.contains(' ') {
+                        format!("Bearer {secret}")
+                    } else {
+                        secret
+                    };
+                    req = req.header(hdr, val);
+                }
             }
         }
 

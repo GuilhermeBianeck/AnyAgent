@@ -79,8 +79,10 @@ export interface SpawnParams {
   cwd?: string;
   /** Run inside an isolated ephemeral Git worktree and return unified diff + verification result. */
   worktree?: boolean;
-  /** Optional worker-allowlisted verification profile name. */
-  verifyCmd?: string;
+  /** Optional worker-allowlisted verification command/profile. */
+  verifyCmd?: string | string[];
+  /** Optional uncommitted caller `git diff` applied inside the isolated ephemeral worktree before execution. */
+  basePatch?: string;
   /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
   interactive?: boolean;
 }
@@ -130,6 +132,9 @@ export interface NodeRow {
   alias: string; // human-friendly short handle, derived from name on pair/rename (v2.1)
   approved: number; // 0 or 1
   max_concurrency?: number; // Phase 1 multi-slot host limit (default 1)
+  platform?: string;
+  allowed_cwds?: string; // JSON-encoded string[]
+  projects_json?: string; // JSON-encoded Record<string, string>
   created_at: string;
 }
 
@@ -138,6 +143,7 @@ export interface PairCodeRow {
   created_at: string;
   expires_at: string;
   ws_id: string;
+  auto_approve?: number;
 }
 
 // Agent registry row
@@ -206,6 +212,7 @@ export interface TaskRow {
   execution_id?: string | null;
   slot_index?: number | null;
   approval_expires_at?: string | null;
+  worktree_diff?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -225,6 +232,8 @@ export interface PendingPair {
   name?: string;
   description?: string;
   clientNonce?: string;
+  remoteAddress?: string;
+  requestedAt?: string;
 }
 
 // Session persistence
@@ -248,6 +257,9 @@ export interface DeclareParams {
   description: string;
   protocolVersion?: number; // 1 = v1 (TTY), 2 = v2 (structured), 3 = v3 (multi-slot + 4-driver)
   maxConcurrency?: number; // host-level slot limit (default 1)
+  platform?: string; // e.g. 'darwin' | 'linux' | 'win32'
+  allowedCwds?: string[]; // optional worker-declared allowed working directory roots
+  projects?: Record<string, string>; // optional logical project -> worker path map
   agents: Array<{
     name: string;
     binary: string;

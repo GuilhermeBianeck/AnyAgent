@@ -1,5 +1,5 @@
 export { createWorker } from './worker.js';
-export type { WorkerClient, WorkerEvents, SpawnHandler, KillHandler, ResizeHandler, InputHandler } from './worker.js';
+export type { WorkerClient, WorkerEvents, SpawnHandler, KillHandler, ResizeHandler, InputHandler, ResultExtra } from './worker.js';
 export type {
   JsonRpcRequest,
   JsonRpcResponse,
@@ -23,6 +23,7 @@ export type {
   ProgressPayload,
   ResultPayload,
   ErrorPayload,
+  StdinParams,
   ResizeParams,
   KillParams,
   ExitParams,

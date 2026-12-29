@@ -13,12 +13,8 @@
 export async function runWorkerCommand(argv: string[]): Promise<number> {
   // Mirror the original standalone --doctor shortcut.
   if (argv.includes('--doctor')) {
-    // cli/src/commands/doctor.ts is the binary-friendly doctor (no node-pty
-    // dependency). It reads a .env path from argv[0].
     const { runDoctor } = await import('./doctor.js');
-    // Default path is worker/.env; override with first non-flag positional.
-    const positional = argv.find(a => !a.startsWith('-'));
-    return await runDoctor(positional ? [positional] : []);
+    return await runDoctor(argv.filter(a => a !== '--doctor'));
   }
 
   const { runWorker } = await import('../../../worker/src/run.js');

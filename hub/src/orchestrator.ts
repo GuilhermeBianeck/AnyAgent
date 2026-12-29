@@ -23,7 +23,7 @@ import {
 } from './manager.js';
 import { isNodeOnline } from './gateway.js';
 import { buildProjectMemoryPreamble } from './memory.js';
-import { isLocalPrivateAgent, scanSecrets, type PrivacyShieldMode } from './privacy-shield.js';
+import { isLocalPrivateAgent, scanSecrets, scrubTextForStorage, type PrivacyShieldMode } from './privacy-shield.js';
 import { getInjectionGuardMode, wrapUntrustedAgentData } from './injection-guard.js';
 import type { AgentRow, TaskSource } from './types.js';
 
@@ -38,7 +38,17 @@ export interface OrchestratorMeta {
   allowAgent?: (agent: AgentRow) => boolean;
 }
 
-function resolveAgentSpec(spec: string, allowAgent?: (a: AgentRow) => boolean): AgentRow | undefined {
+export interface OrchestratorExecOptions {
+  worktree?: boolean;
+  verifyCmd?: string | string[];
+  basePatch?: string;
+}
+
+function resolveAgentSpec(
+  spec: string,
+  allowAgent?: (a: AgentRow) => boolean,
+  routingOpts?: { cwd?: string; project?: string },
+): AgentRow | undefined {
   const s = spec.trim();
   if (!s || s === 'route') return undefined;
   let found: AgentRow | undefined;
@@ -46,7 +56,7 @@ function resolveAgentSpec(spec: string, allowAgent?: (a: AgentRow) => boolean): 
     const at = s.lastIndexOf('@');
     found = getAgentByNameAndAlias(s.slice(0, at), s.slice(at + 1));
   } else {
-    found = resolveShortFormAgent(s);
+    found = resolveShortFormAgent(s, routingOpts);
   }
   if (!found) return undefined;
   if (allowAgent && !allowAgent(found)) return undefined;
@@ -65,7 +75,7 @@ async function dispatchOne(
   meta: OrchestratorMeta,
   timeoutMs: number,
   cwd?: string,
-  execExtra?: { worktree?: boolean; verifyCmd?: string },
+  execExtra?: OrchestratorExecOptions,
 ): Promise<{
   agent: string;
   nodeAlias: string;
@@ -73,6 +83,7 @@ async function dispatchOne(
   status: string;
   durationMs: number;
   output: string;
+  worktreeDiff?: string;
   error?: string;
 }> {
   const lbl = agentLabel(agent);
@@ -89,9 +100,11 @@ async function dispatchOne(
     tokenLabel: meta.tokenLabel,
     allowContext: false,
     cwd,
+    project: meta.project,
     privacyMode: meta.privacyMode,
     worktree: execExtra?.worktree,
     verifyCmd: execExtra?.verifyCmd,
+    basePatch: execExtra?.basePatch,
   });
 
   if (started.outcome === 'failed' || started.outcome === 'offline' || started.outcome === 'queue_full') {
@@ -117,7 +130,8 @@ async function dispatchOne(
     };
   }
 
-  const finalTask = await waitForTerminal(taskId, Math.max(1000, Math.min(600_000, timeoutMs)));
+  const clampedWait = Math.max(1000, Math.min(600_000, timeoutMs));
+  const finalTask = await waitForTerminal(taskId, clampedWait);
   const durationMs = Date.now() - t0;
   if (!finalTask || !['complete', 'failed', 'timeout', 'cancelled'].includes(finalTask.status)) {
     return {
@@ -127,7 +141,7 @@ async function dispatchOne(
       status: 'timeout',
       durationMs,
       output: finalTask?.result_summary ?? '',
-      error: `Timed out after ${timeoutMs}ms`,
+      error: `Timed out after ${clampedWait}ms`,
     };
   }
   return {
@@ -137,6 +151,7 @@ async function dispatchOne(
     status: finalTask.status,
     durationMs,
     output: finalTask.result_summary ?? '',
+    ...(finalTask.worktree_diff ? { worktreeDiff: finalTask.worktree_diff } : {}),
     ...(finalTask.error ? { error: finalTask.error } : {}),
   };
 }
@@ -152,6 +167,7 @@ export interface CouncilMemberResult {
   status: string;
   durationMs: number;
   output: string;
+  worktreeDiff?: string;
   error?: string;
 }
 
@@ -173,14 +189,17 @@ export async function runCouncil(params: {
   timeoutMs?: number;
   cwd?: string;
   worktree?: boolean;
-  verifyCmd?: string;
+  verifyCmd?: string | string[];
+  basePatch?: string;
   meta: OrchestratorMeta;
 }): Promise<CouncilResult> {
   const id = `orch_${randomBytes(6).toString('hex')}`;
   const t0 = Date.now();
-  const timeoutMs = params.timeoutMs ?? 90_000;
+  const timeoutMs = params.timeoutMs ?? 60_000;
   const memPrefix = params.meta.project ? buildProjectMemoryPreamble(params.meta.project, params.prompt) : '';
   const fullPrompt = memPrefix + params.prompt;
+  const scrubbedPrompt = scrubTextForStorage(params.prompt);
+  const routingOpts = { cwd: params.cwd, project: params.meta.project };
 
   // Select target agents: explicit list OR all online scoped agents (max 6)
   let targets: AgentRow[] = [];
@@ -192,7 +211,7 @@ export async function runCouncil(params: {
   } else {
     const seen = new Set<string>();
     for (const s of specs) {
-      const a = resolveAgentSpec(s, params.meta.allowAgent);
+      const a = resolveAgentSpec(s, params.meta.allowAgent, routingOpts);
       if (a && !seen.has(`${a.name}@${a.node_id}`)) {
         seen.add(`${a.name}@${a.node_id}`);
         targets.push(a);
@@ -208,21 +227,30 @@ export async function runCouncil(params: {
     const empty: CouncilResult = {
       id,
       kind: 'council',
-      prompt: params.prompt,
+      prompt: scrubbedPrompt,
       project: params.meta.project,
       status: 'failed',
       durationMs: Date.now() - t0,
       responses: [],
     };
-    saveOrchestrationRun({ id, kind: 'council', title: 'Council (0 agents)', input: params.prompt, status: 'failed', result_json: JSON.stringify(empty), duration_ms: empty.durationMs });
+    saveOrchestrationRun({
+      id,
+      kind: 'council',
+      title: 'Council (0 agents)',
+      input: scrubbedPrompt,
+      status: 'failed',
+      result_json: JSON.stringify(empty),
+      duration_ms: empty.durationMs,
+    });
     return empty;
   }
 
-  // Fan out to all selected models in parallel (optionally in isolated Git worktrees + verifyCmd!)
+  // Fan out to all selected models in parallel (optionally in isolated Git worktrees + verifyCmd + basePatch)
   const responses = await Promise.all(
     targets.map(agent => dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
       worktree: params.worktree,
       verifyCmd: params.verifyCmd,
+      basePatch: params.basePatch,
     })),
   );
 
@@ -230,8 +258,8 @@ export async function runCouncil(params: {
   const successful = responses.filter(r => r.status === 'complete' && r.output.trim());
   if (params.judge?.trim() && successful.length > 0) {
     const judgeAgent = params.judge.trim() === 'route'
-      ? findAgentByCapability(params.prompt, params.meta.allowAgent).agent
-      : resolveAgentSpec(params.judge.trim(), params.meta.allowAgent);
+      ? findAgentByCapability(params.prompt, params.meta.allowAgent, routingOpts).agent
+      : resolveAgentSpec(params.judge.trim(), params.meta.allowAgent, routingOpts);
     if (judgeAgent) {
       const formatted = successful
         .map((r, i) => `### Candidate ${i + 1}: ${r.agent} (${r.durationMs}ms)\n${r.output}`)
@@ -252,7 +280,7 @@ export async function runCouncil(params: {
   const result: CouncilResult = {
     id,
     kind: 'council',
-    prompt: params.prompt,
+    prompt: scrubbedPrompt,
     project: params.meta.project,
     status,
     durationMs,
@@ -264,7 +292,7 @@ export async function runCouncil(params: {
     id,
     kind: 'council',
     title: `Council (${responses.map(r => r.agent.split('@')[0]).join(', ')})`,
-    input: params.prompt,
+    input: scrubbedPrompt,
     status,
     result_json: JSON.stringify(result),
     duration_ms: durationMs,
@@ -283,6 +311,9 @@ export interface PipelineStepSpec {
   prompt?: string;
   timeoutMs?: number;
   cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string | string[];
+  basePatch?: string;
 }
 
 export interface PipelineStepResult {
@@ -293,6 +324,7 @@ export interface PipelineStepResult {
   status: string;
   durationMs: number;
   output: string;
+  worktreeDiff?: string;
   error?: string;
 }
 
@@ -321,24 +353,32 @@ export async function runPipeline(params: {
   input: string;
   steps: PipelineStepSpec[];
   timeoutMs?: number;
+  cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string | string[];
+  basePatch?: string;
   meta: OrchestratorMeta;
 }): Promise<PipelineResult> {
   const id = `pipe_${randomBytes(6).toString('hex')}`;
   const t0 = Date.now();
-  const defaultTimeout = params.timeoutMs ?? 90_000;
+  const defaultTimeout = params.timeoutMs ?? 60_000;
   const memPrefix = params.meta.project ? buildProjectMemoryPreamble(params.meta.project, params.input) : '';
+  const scrubbedInput = scrubTextForStorage(params.input);
 
   const stepResults: PipelineStepResult[] = [];
   const stepOutputs: string[] = [];
   let prev = params.input;
   let prevAgentName = 'user';
-  let finalStatus: PipelineResult['status'] = 'complete';
+  let finalStatus: PipelineResult['status'] = params.steps.length === 0 ? 'failed' : 'complete';
   const guardMode = getInjectionGuardMode();
 
   for (let i = 0; i < params.steps.length; i++) {
     const spec = params.steps[i];
     const stepName = spec.name?.trim() || `Step ${i + 1} (${spec.agent})`;
+    const stepCwd = spec.cwd ?? params.cwd;
+    const routingOpts = { cwd: stepCwd, project: params.meta.project };
     let effectivePrev = prev;
+
     if (i > 0 && guardMode !== 'off') {
       const wrappedPrev = wrapUntrustedAgentData(prev, prevAgentName);
       if (wrappedPrev.scan.risk === 'high' && (guardMode === 'block' || guardMode === 'quarantine')) {
@@ -365,8 +405,8 @@ export async function runPipeline(params: {
     const promptToSend = i === 0 ? memPrefix + rendered : rendered;
 
     const agent = spec.agent === 'route'
-      ? findAgentByCapability(promptToSend, params.meta.allowAgent).agent
-      : resolveAgentSpec(spec.agent, params.meta.allowAgent);
+      ? findAgentByCapability(promptToSend, params.meta.allowAgent, routingOpts).agent
+      : resolveAgentSpec(spec.agent, params.meta.allowAgent, routingOpts);
 
     if (!agent) {
       stepResults.push({
@@ -383,7 +423,11 @@ export async function runPipeline(params: {
       break;
     }
 
-    const res = await dispatchOne(agent, promptToSend, params.meta, spec.timeoutMs ?? defaultTimeout, spec.cwd);
+    const res = await dispatchOne(agent, promptToSend, params.meta, spec.timeoutMs ?? defaultTimeout, stepCwd, {
+      worktree: spec.worktree ?? params.worktree,
+      verifyCmd: spec.verifyCmd ?? params.verifyCmd,
+      basePatch: spec.basePatch ?? params.basePatch,
+    });
     stepResults.push({
       step: i + 1,
       name: stepName,
@@ -392,6 +436,7 @@ export async function runPipeline(params: {
       status: res.status,
       durationMs: res.durationMs,
       output: res.output,
+      ...(res.worktreeDiff ? { worktreeDiff: res.worktreeDiff } : {}),
       ...(res.error ? { error: res.error } : {}),
     });
 
@@ -413,7 +458,7 @@ export async function runPipeline(params: {
   const result: PipelineResult = {
     id,
     kind: 'pipeline',
-    input: params.input,
+    input: scrubbedInput,
     project: params.meta.project,
     status: finalStatus,
     durationMs,
@@ -425,7 +470,7 @@ export async function runPipeline(params: {
     id,
     kind: 'pipeline',
     title: `Pipeline (${params.steps.map(s => s.agent).join(' → ')})`,
-    input: params.input,
+    input: scrubbedInput,
     status: finalStatus,
     result_json: JSON.stringify(result),
     duration_ms: durationMs,
@@ -446,6 +491,7 @@ export interface FallbackResult {
   status: 'complete' | 'failed';
   winner?: string;
   output: string;
+  worktreeDiff?: string;
   durationMs: number;
   attempts: CouncilMemberResult[];
 }
@@ -455,6 +501,9 @@ export async function runFallbackChain(params: {
   agents?: string[];
   timeoutMs?: number;
   cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string | string[];
+  basePatch?: string;
   meta: OrchestratorMeta;
 }): Promise<FallbackResult> {
   const id = `fb_${randomBytes(6).toString('hex')}`;
@@ -462,12 +511,14 @@ export async function runFallbackChain(params: {
   const timeoutMs = params.timeoutMs ?? 60_000;
   const memPrefix = params.meta.project ? buildProjectMemoryPreamble(params.meta.project, params.prompt) : '';
   const fullPrompt = memPrefix + params.prompt;
+  const scrubbedPrompt = scrubTextForStorage(params.prompt);
+  const routingOpts = { cwd: params.cwd, project: params.meta.project };
 
   let candidates: AgentRow[] = [];
   const specs = (params.agents ?? []).map(s => s.trim()).filter(Boolean);
   if (specs.length > 0) {
     for (const s of specs) {
-      const a = resolveAgentSpec(s, params.meta.allowAgent);
+      const a = resolveAgentSpec(s, params.meta.allowAgent, routingOpts);
       if (a) candidates.push(a);
     }
   } else {
@@ -481,9 +532,14 @@ export async function runFallbackChain(params: {
   const attempts: CouncilMemberResult[] = [];
   let winner: string | undefined;
   let output = '';
+  let winnerDiff: string | undefined;
 
   for (const agent of candidates) {
-    const res = await dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd);
+    const res = await dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
+      worktree: params.worktree,
+      verifyCmd: params.verifyCmd,
+      basePatch: params.basePatch,
+    });
     const hitRateLimit = res.status === 'complete' && RATE_LIMIT_RE.test(res.output) && res.output.length < 400;
     if (hitRateLimit) {
       attempts.push({ ...res, status: 'rate_limited', error: 'Detected rate limit / quota error in response' });
@@ -493,6 +549,7 @@ export async function runFallbackChain(params: {
     if (res.status === 'complete') {
       winner = res.agent;
       output = res.output;
+      winnerDiff = res.worktreeDiff;
       break;
     }
   }
@@ -502,11 +559,12 @@ export async function runFallbackChain(params: {
   const result: FallbackResult = {
     id,
     kind: 'fallback',
-    prompt: params.prompt,
+    prompt: scrubbedPrompt,
     project: params.meta.project,
     status,
     winner,
     output,
+    ...(winnerDiff ? { worktreeDiff: winnerDiff } : {}),
     durationMs,
     attempts,
   };
@@ -515,7 +573,7 @@ export async function runFallbackChain(params: {
     id,
     kind: 'fallback',
     title: `Fallback (${candidates.map(c => c.name).join(' → ')})`,
-    input: params.prompt,
+    input: scrubbedPrompt,
     status,
     result_json: JSON.stringify(result),
     duration_ms: durationMs,

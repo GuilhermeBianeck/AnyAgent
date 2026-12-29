@@ -32,7 +32,7 @@ test('UX-01 & SEC-16: wire-mcp writes type:"http", honors ANYAGENT_MCP_TOKEN, en
     assert.equal(updated.theme, 'dark');
     assert.deepEqual(updated.mcpServers.anyagent, {
       type: 'http',
-      url: 'http://127.0.0.1:3000',
+      url: 'http://127.0.0.1:3000/mcp',
       headers: { Authorization: 'Bearer env-secret-tok' },
     });
     assert.ok(existsSync(cfgPath + '.bak'));

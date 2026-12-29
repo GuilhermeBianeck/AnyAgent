@@ -34,8 +34,11 @@ export function clearContext(): void {
 
 /**
  * Build the spawn context for a task.
- * Strictly isolates recent-task history by (chatId, tokenLabel) so scoped
- * MCP/A2A tokens never see admin or other tokens' tasks (SEC-08 / RT-04).
+ * - Strictly isolates recent-task history by (chatId, tokenLabel, conversationSessionId).
+ * - NEVER prepends global `[Recent tasks]` when `conversationSessionId` is empty/undefined
+ *   unless `chatId > 0` (Telegram multi-turn chat without session override).
+ * - Stateless MCP calls and Council/Pipeline steps receive clean, isolated prompts
+ *   with zero cross-task bleed!
  */
 export function buildSpawnContext(
   chatId: number | null,
@@ -54,20 +57,30 @@ export function buildSpawnContext(
     }
   }
 
-  // Recent completed tasks scoped strictly to the caller's principal (and conversation session if provided)
-  const recent = getRecentCompletedTasksByScope(chatId, opts?.tokenLabel, 5, opts?.conversationSessionId);
-  if (recent.length > 0) {
-    parts.push('[Recent tasks]');
-    for (const t of recent) {
-      const summary = t.result_summary ? t.result_summary.slice(0, 100) : 'no output';
-      parts.push(`- ${t.intent.slice(0, 80)} → ${t.status}: ${summary}`);
+  const sessionId = typeof opts?.conversationSessionId === 'string' ? opts.conversationSessionId.trim() : '';
+  const allowMultiTurnHistory =
+    sessionId.length > 0 || (!opts?.tokenLabel && typeof chatId === 'number' && chatId > 0);
+
+  if (allowMultiTurnHistory) {
+    const recent = getRecentCompletedTasksByScope(chatId, opts?.tokenLabel, 5, sessionId || null);
+    if (recent.length > 0) {
+      parts.push('[Recent tasks]');
+      for (const t of recent) {
+        const summary = t.result_summary ? t.result_summary.slice(0, 100) : 'no output';
+        parts.push(`- ${t.intent.slice(0, 80)} → ${t.status}: ${summary}`);
+      }
+      parts.push('');
     }
-    parts.push('');
   }
 
-  // Current intent
+  if (parts.length === 0) {
+    return intent;
+  }
+
   parts.push('[Current task]');
   parts.push(intent);
 
   return parts.join('\n');
 }
+
+export const buildTaskContext = buildSpawnContext;

@@ -3,9 +3,10 @@
 How to connect a worker on machine B to a hub on machine A — from same-LAN
 through public VPS.
 
-The hub listens on two TCP ports:
+The hub listens on three TCP ports:
 - **8080** — WebSocket for workers (`ws://hub:8080`)
-- **3000** — HTTP for MCP clients (`http://hub:3000`)
+- **3000** — HTTP for MCP & A2A clients (`http://hub:3000/mcp`, loopback-default unless `MCP_HOST=0.0.0.0`)
+- **3030** — Embedded Operator Console Web App (`http://127.0.0.1:3030`, loopback-default unless `UI_HOST=0.0.0.0`)
 
 Both ports must be reachable from the clients that use them. Pick a pattern
 below based on trust and network topology.
@@ -168,12 +169,6 @@ real address for subsequent connects.
 
 ---
 
-## Service discovery (LAN)
+## Host discovery (LAN & Tailscale)
 
-`./add-worker.sh` runs a 3-second mDNS scan if `dns-sd` (macOS) or
-`avahi-browse` (Linux) is installed. If your hub is already announced by
-another mDNS tool it'll show up. Otherwise the script falls back to asking
-for the hub URL.
-
-Native mDNS broadcast from the hub is on the roadmap — for now, rely on the
-hub's LAN IP or a DNS record.
+`anyagent ctl pair` automatically detects your machine's Tailscale (`100.64.0.0/10`) or LAN IPv4 address when minting `anyagent://join/<token>` URIs (override anytime with `anyagent ctl pair --url wss://hub.ts.net:8080`).

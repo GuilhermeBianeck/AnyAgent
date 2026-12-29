@@ -27,7 +27,7 @@ import { insertPairCode, setApprovalMode } from '../src/db.js';
 import { onSessionEnd } from '../src/gateway.js';
 import { processNextQueued, setHubPaused } from '../src/manager.js';
 import { eventBus } from '../src/event-bus.js';
-import { startConsoleServer, type ConsoleServerHandle } from '../src/console.js';
+import { startConsoleServer, sanitizeAndFoldTerminalLog, type ConsoleServerHandle } from '../src/console.js';
 import { buildSessionCookie, createConsoleSession } from '../src/console-auth.js';
 import { startAdminSocket, type AdminSocketHandle } from '../src/admin-socket.js';
 import { renderQrSvg } from '../src/qr.js';
@@ -831,4 +831,219 @@ test('P4.2 Web Push VAPID (0600), ntfy + Gotify wakeup notifications, and admin.
   const meCli = await apiJson('/api/auth/me', { cookie: cliCookie });
   assert.equal(meCli.data.authenticated, true);
   assert.equal(meCli.data.principal.principal, 'cli-operator');
+});
+
+// ---------------------------------------------------------------------------
+// 7. v1.1.0 4-View WCAG AA Cockpit UI, Default Pipeline JSON & Themed Magic 401
+// ---------------------------------------------------------------------------
+
+test('v1.1.0 4-View WCAG AA Cockpit: 4 roving-tabindex views, valid default pipeline JSON, themed magic-link 401, light-mode AA contrast & modifier-safe shortcuts', async () => {
+  const html = await (await fetch(`${ui.url}/`)).text();
+  const css = await (await fetch(`${ui.url}/styles.css`)).text();
+  const js = await (await fetch(`${ui.url}/app.js`)).text();
+
+  // 1. Streamlined 4-View navigation with ARIA controls & roving tabindex
+  const tabMatches = [...html.matchAll(/<button[^>]*role="tab"[^>]*data-tab="([^"]+)"[^>]*>/g)];
+  assert.deepEqual(tabMatches.map(m => m[1]), ['fleet', 'runs', 'arena', 'security']);
+  assert.match(html, /aria-controls="tab-fleet"[^>]*tabindex="0"/);
+  assert.match(html, /aria-controls="tab-runs"[^>]*tabindex="-1"/);
+  assert.match(html, /id="tab-fleet"[^>]*role="tabpanel"[^>]*aria-labelledby="tabbtn-fleet"/);
+  assert.match(html, /id="tab-security"[^>]*role="tabpanel"[^>]*aria-labelledby="tabbtn-security"/);
+
+  // High-frequency terminal log must NOT carry aria-live="polite"; fake push button removed
+  const inspectorTag = html.match(/<div id="inspectorLog"[^>]*>/)?.[0] ?? '';
+  assert.ok(inspectorTag && !inspectorTag.includes('aria-live'), '#inspectorLog must not spam aria-live');
+  assert.ok(!html.includes('id="enablePushBtn"'), 'Unwired Enable Browser Web Push button must be removed');
+
+  // Guided onboarding, Visual Pipeline Step Builder, Worktree cwd, Cedar editor, OIDC & no-token login states
+  assert.match(html, /id="onboardingCard"/);
+  assert.match(html, /id="pipeStepsVisual"/);
+  assert.match(html, /id="councilCwd"/);
+  assert.match(html, /id="orchestrationsList"/);
+  assert.match(html, /id="cedarEditor"/);
+  assert.match(html, /id="saveCedarBtn"/);
+  assert.match(html, /id="oidcLoginBtn"/);
+  assert.match(html, /id="noAdminTokenBox"/);
+  assert.match(html, /id="themeToggleBtn"/);
+
+  // 2. Default #pipeSteps JSON in static HTML must parse cleanly with zero 0x0A control character errors
+  const pipeTaMatch = html.match(/<textarea[^>]*id="pipeSteps"[^>]*>([\s\S]*?)<\/textarea>/);
+  assert.ok(pipeTaMatch?.[1], 'Expected default #pipeSteps JSON');
+  const parsedDefaultSteps = JSON.parse(pipeTaMatch![1]);
+  assert.ok(Array.isArray(parsedDefaultSteps) && parsedDefaultSteps.length === 2);
+  assert.ok(parsedDefaultSteps[0].prompt.includes('\n{{input}}'));
+  assert.ok(parsedDefaultSteps[1].prompt.includes('\n{{prev}}'));
+
+  // 3. WCAG AA light-mode contrast variables, 390px mobile responsive grid, and modifier-key guard
+  assert.match(css, /:root\[data-theme="light"\]/);
+  assert.match(css, /minmax\(min\(100%, 320px\), 1fr\)/);
+  assert.match(css, /#0369a1/);
+  assert.match(css, /#6d28d9/);
+  assert.match(css, /#15803d/);
+  assert.match(js, /if \(e\.metaKey \|\| e\.ctrlKey \|\| e\.altKey\) return;/);
+  assert.match(js, /Number\.isNaN\(parsed\) \? 100 : parsed/);
+
+  // 4. Invalid / expired magic link serves dark/light themed Console card with "Back to Sign In" link
+  const badMagic = await fetch(`${ui.url}/auth/magic?token=aaml_invalid_or_expired_test`, { redirect: 'manual' });
+  assert.equal(badMagic.status, 401);
+  const badMagicHtml = await badMagic.text();
+  assert.match(badMagicHtml, /href="\/styles\.css"/);
+  assert.match(badMagicHtml, /class="auth-card stack"/);
+  assert.match(badMagicHtml, /Back to Sign In/);
+});
+
+// ---------------------------------------------------------------------------
+// 8. v1.1.0 SGR + \r Terminal Folding, PTY-Only Stdin, Cedar, Memory Edit & Audit
+// ---------------------------------------------------------------------------
+
+test('v1.1.0 Terminal & API: SGR/CR overwrite folding, PTY-only task-scoped stdin, Cedar editor API, priority-0 policy, memory edit & Console audit', async () => {
+  // 1. SGR color preservation + \r / \x1b[2K spinner overwrite folding + OSC/bidi stripping
+  const foldedSpinner = sanitizeAndFoldTerminalLog(
+    '',
+    '\x1b]0;malicious-title\x07\x1b[1;36mCompiling 10%\x1b[0m\r\x1b[2K\x1b[32m✔ Built in 0.8s\x1b[0m\u202E\n',
+  );
+  assert.equal(foldedSpinner, '\x1b[32m✔ Built in 0.8s\x1b[0m\n');
+
+  // Split CRLF across chunk boundaries must preserve the line intact
+  const crChunk1 = sanitizeAndFoldTerminalLog('', 'First line\r');
+  const crChunk2 = sanitizeAndFoldTerminalLog(crChunk1, '\nSecond line\n');
+  assert.equal(crChunk2, 'First line\nSecond line\n');
+
+  const login = await apiJson('/auth/login', { method: 'POST', body: { adminToken: ADMIN_TOKEN } });
+  const cookie = extractCookiePair(login.headers.get('set-cookie'));
+
+  // 2. Loopback Join URI warning vs explicit LAN/Tailscale hubUrl
+  const localOffer = await apiJson('/api/pair', { method: 'POST', cookie, body: {} });
+  assert.equal(localOffer.status, 200);
+  assert.equal(localOffer.data.isLoopback, true);
+  assert.match(localOffer.data.loopbackWarning, /loopback/i);
+
+  const lanOffer = await apiJson('/api/pair', { method: 'POST', cookie, body: { hubUrl: 'ws://100.64.10.25:8080' } });
+  assert.equal(lanOffer.status, 200);
+  assert.equal(lanOffer.data.isLoopback, false);
+  assert.equal(lanOffer.data.loopbackWarning, undefined);
+
+  // 3. Task-scoped PTY stdin allowed ONLY on driver === 'pty', rejected (409) on driver === 'exec'
+  const worker = await connectInteractiveWorker('v110-node', [
+    { name: 'pty_sh', binary: '/usr/bin/echo', description: 'Interactive PTY agent', capabilities: ['pty'], driver: 'pty' },
+    { name: 'exec_job', binary: '/usr/bin/echo', description: 'Batch exec agent', capabilities: ['exec'], driver: 'exec' },
+  ]);
+  try {
+    const execRun = await apiJson('/api/tasks', {
+      method: 'POST',
+      cookie,
+      body: { agent: 'exec_job@v110-node', intent: 'run batch report' },
+    });
+    assert.equal(execRun.status, 200);
+    const execSpawn = await worker.nextSpawn();
+    const execTaskId = execRun.data.task.task_id as string;
+
+    // Exec task MUST reject /input with 409
+    const rejectedInput = await apiJson(`/api/tasks/${encodeURIComponent(execTaskId)}/input`, {
+      method: 'POST',
+      cookie,
+      body: { data: 'unauthorized-stdin\n' },
+    });
+    assert.equal(rejectedInput.status, 409);
+    assert.match(rejectedInput.data.error, /PTY/i);
+
+    worker.output(execTaskId, 'result', { text: 'batch complete' });
+    worker.exit(0, execSpawn.executionId);
+    await new Promise(r => setTimeout(r, 30));
+
+    // PTY task accepts /input and overview exposes agentDriver === 'pty' vs 'exec'
+    const ptyRun = await apiJson('/api/tasks', {
+      method: 'POST',
+      cookie,
+      body: { agent: 'pty_sh@v110-node', intent: 'interactive shell' },
+    });
+    assert.equal(ptyRun.status, 200);
+    const ptySpawn = await worker.nextSpawn();
+    const ptyTaskId = ptyRun.data.task.task_id as string;
+
+    const stdinWait = worker.nextStdin();
+    const okInput = await apiJson(`/api/tasks/${encodeURIComponent(ptyTaskId)}/input`, {
+      method: 'POST',
+      cookie,
+      body: { data: 'continue\n' },
+    });
+    assert.equal(okInput.status, 200);
+    assert.equal(await stdinWait, 'continue\n');
+
+    const ov = await apiJson('/api/overview', { cookie });
+    const ptyTaskRow = ov.data.tasks.find((t: any) => t.task_id === ptyTaskId);
+    const execTaskRow = ov.data.tasks.find((t: any) => t.task_id === execTaskId);
+    assert.equal(ptyTaskRow.agentDriver, 'pty');
+    assert.equal(execTaskRow.agentDriver, 'exec');
+
+    worker.output(ptyTaskId, 'result', { text: 'pty complete' });
+    worker.exit(0, ptySpawn.executionId);
+    await new Promise(r => setTimeout(r, 30));
+  } finally {
+    await worker.close();
+  }
+
+  // 4. Priority 0 policy rule preserved as 0 (not coerced to 100)
+  const p0Res = await apiJson('/api/policies', {
+    method: 'POST',
+    cookie,
+    body: { priority: 0, surface: 'mcp', agentPattern: 'prod*', principalPattern: '*', action: 'require_approval', description: 'Highest precedence rule' },
+  });
+  assert.equal(p0Res.status, 201);
+  assert.equal(p0Res.data.policy.priority, 0);
+  assert.equal(p0Res.data.policy.description, 'Highest precedence rule');
+  await apiJson(`/api/policies/${p0Res.data.policy.id}`, { method: 'DELETE', cookie });
+
+  // 5. Opt-In Cedar Policy-as-Code live validation & save via Console API
+  const badCedar = await apiJson('/api/cedar', {
+    method: 'PUT',
+    cookie,
+    body: { source: 'forbid (principal, action == );' },
+  });
+  assert.equal(badCedar.status, 400);
+
+  const validCedarSrc = '@id("console-test-rule")\nforbid (principal, action == Action::"run", resource == Agent::"blocked-bot");';
+  const goodCedar = await apiJson('/api/cedar', {
+    method: 'PUT',
+    cookie,
+    body: { source: validCedarSrc },
+  });
+  assert.equal(goodCedar.status, 200);
+  assert.equal(goodCedar.data.count, 1);
+
+  const ovWithCedar = await apiJson('/api/overview', { cookie });
+  assert.equal(ovWithCedar.data.cedarCount, 1);
+  assert.equal(ovWithCedar.data.cedarSource, validCedarSrc);
+
+  await apiJson('/api/cedar', { method: 'PUT', cookie, body: { source: '' } });
+
+  // 6. In-place Shared Memory Vault edit/update (PUT /api/memory/:id)
+  const memCreated = await apiJson('/api/memory', {
+    method: 'POST',
+    cookie,
+    body: { project: 'cockpit', key: 'db-choice', value: 'SQLite', tags: 'db' },
+  });
+  assert.equal(memCreated.status, 201);
+  const memId = memCreated.data.item.id as number;
+
+  const memUpdated = await apiJson(`/api/memory/${memId}`, {
+    method: 'PUT',
+    cookie,
+    body: { project: 'cockpit', key: 'db-engine', value: 'SQLite WAL + Ed25519 receipts', tags: 'db,security' },
+  });
+  assert.equal(memUpdated.status, 200);
+  assert.equal(memUpdated.data.item.key, 'db-engine');
+  assert.equal(memUpdated.data.item.value, 'SQLite WAL + Ed25519 receipts');
+
+  const memList = await apiJson('/api/memory?project=cockpit', { cookie });
+  assert.equal(memList.data.items.length, 1, 'Renamed memory key must not leave stale duplicate');
+  await apiJson(`/api/memory/${memUpdated.data.item.id}`, { method: 'DELETE', cookie });
+
+  // 7. Unified Audit Explorer records Console mutations with console:<principal> attribution
+  const auditCheck = await apiJson('/api/audit?limit=50&q=console.', { cookie });
+  assert.equal(auditCheck.status, 200);
+  const toolsLogged = auditCheck.data.records.map((r: any) => r.tool);
+  assert.ok(toolsLogged.includes('console.task.launch'), 'Expected console.task.launch in audit log');
+  assert.ok(toolsLogged.includes('console.cedar.update'), 'Expected console.cedar.update in audit log');
+  assert.ok(toolsLogged.includes('console.memory.update'), 'Expected console.memory.update in audit log');
 });

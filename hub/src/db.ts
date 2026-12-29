@@ -19,6 +19,7 @@ import { incTask } from './metrics.js';
 import { emit as emitEvent } from './events.js';
 import { eventBus } from './event-bus.js';
 import { dataDir as resolveDataDir } from './paths.js';
+import { scrubIntentForStorage } from './privacy-shield.js';
 
 const resolvedDataDir = resolveDataDir();
 mkdirSync(resolvedDataDir, { recursive: true, mode: 0o700 });
@@ -158,6 +159,19 @@ try { db.exec(`ALTER TABLE agents ADD COLUMN resource_lock TEXT NOT NULL DEFAULT
 try { db.exec(`ALTER TABLE agents ADD COLUMN sandbox TEXT NOT NULL DEFAULT 'standard'`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE agents ADD COLUMN input_schema_json TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE nodes ADD COLUMN max_concurrency INTEGER NOT NULL DEFAULT 1`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE nodes ADD COLUMN platform TEXT NOT NULL DEFAULT ''`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE nodes ADD COLUMN allowed_cwds TEXT NOT NULL DEFAULT '[]'`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE nodes ADD COLUMN projects_json TEXT NOT NULL DEFAULT '{}'`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE pair_codes ADD COLUMN auto_approve INTEGER NOT NULL DEFAULT 1`); } catch { /* already exists */ }
+
+// Persistent Hub key-value runtime settings (Privacy Shield mode, Injection Guard mode, Cedar policy source)
+db.exec(`
+  CREATE TABLE IF NOT EXISTS hub_kv (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+`);
 
 // Durable definition pins (SEC-01). Survives agent removal from a `declare`
 // payload so a compromised worker cannot bypass AR-3 in 2 frames by declaring
@@ -226,6 +240,7 @@ try { db.exec(`ALTER TABLE tasks ADD COLUMN surface TEXT`); } catch { /* already
 try { db.exec(`ALTER TABLE tasks ADD COLUMN conversation_session_id TEXT`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE tasks ADD COLUMN execution_id TEXT`); } catch { /* already exists */ }
 try { db.exec(`ALTER TABLE tasks ADD COLUMN slot_index INTEGER`); } catch { /* already exists */ }
+try { db.exec(`ALTER TABLE tasks ADD COLUMN worktree_diff TEXT DEFAULT ''`); } catch { /* already exists */ }
 
 // Declarative approval policy rules (Phase 1 — P1.1)
 db.exec(`
@@ -464,11 +479,34 @@ export function touchMcpToken(id: number): void {
   db.prepare(`UPDATE mcp_tokens SET last_used_at = datetime('now') WHERE id = ?`).run(id);
 }
 
-// Pair code operations
-export function insertPairCode(code: string, expiresAt: Date, wsId: string): void {
+// Persistent Hub settings (hub_kv)
+export function getHubKv(key: string): string | undefined {
+  const row = db.prepare(`SELECT value FROM hub_kv WHERE key = ?`).get(key) as { value: string } | undefined;
+  return row?.value;
+}
+
+export function setHubKv(key: string, value: string): void {
   db.prepare(
-    `INSERT INTO pair_codes (code, expires_at, ws_id) VALUES (?, ?, ?)`
-  ).run(code, expiresAt.toISOString(), wsId);
+    `INSERT INTO hub_kv (key, value, updated_at) VALUES (?, ?, datetime('now'))
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')`
+  ).run(key, value);
+}
+
+export function deleteHubKv(key: string): boolean {
+  return db.prepare(`DELETE FROM hub_kv WHERE key = ?`).run(key).changes > 0;
+}
+
+// Pair code operations
+export function insertPairCode(
+  code: string,
+  expiresAt: Date,
+  wsId: string,
+  opts?: { autoApprove?: boolean },
+): void {
+  const autoApprove = opts?.autoApprove === false ? 0 : 1;
+  db.prepare(
+    `INSERT INTO pair_codes (code, expires_at, ws_id, auto_approve) VALUES (?, ?, ?, ?)`
+  ).run(code, expiresAt.toISOString(), wsId, autoApprove);
 }
 
 export function getPairCode(code: string): PairCodeRow | undefined {
@@ -548,6 +586,39 @@ export function updateNodeMaxConcurrency(nodeId: string, maxConcurrency: number)
   db.prepare(`UPDATE nodes SET max_concurrency = ? WHERE node_id = ?`).run(clamped, nodeId);
 }
 
+export function updateNodeRoutingMetadata(
+  nodeId: string,
+  meta: { platform?: string; allowedCwds?: string[]; projects?: Record<string, string> },
+): void {
+  const sets: string[] = [];
+  const vals: unknown[] = [];
+  if (typeof meta.platform === 'string') {
+    sets.push('platform = ?');
+    vals.push(meta.platform.trim().slice(0, 32));
+  }
+  if (Array.isArray(meta.allowedCwds)) {
+    const cleanCwds = meta.allowedCwds
+      .filter((c): c is string => typeof c === 'string' && c.trim().length > 0)
+      .slice(0, 64)
+      .map(c => c.trim().slice(0, 512));
+    sets.push('allowed_cwds = ?');
+    vals.push(JSON.stringify(cleanCwds));
+  }
+  if (meta.projects && typeof meta.projects === 'object' && !Array.isArray(meta.projects)) {
+    const cleanProj: Record<string, string> = {};
+    for (const [k, v] of Object.entries(meta.projects).slice(0, 64)) {
+      if (typeof v === 'string' && k.trim() && v.trim()) {
+        cleanProj[k.trim().slice(0, 64)] = v.trim().slice(0, 512);
+      }
+    }
+    sets.push('projects_json = ?');
+    vals.push(JSON.stringify(cleanProj));
+  }
+  if (sets.length === 0) return;
+  vals.push(nodeId);
+  db.prepare(`UPDATE nodes SET ${sets.join(', ')} WHERE node_id = ?`).run(...vals);
+}
+
 export function getNodeById(nodeId: string): NodeRow | undefined {
   return db.prepare(`SELECT * FROM nodes WHERE node_id = ?`).get(nodeId) as NodeRow | undefined;
 }
@@ -574,11 +645,29 @@ export function nodeDisplayAlias(node: Pick<NodeRow, 'alias' | 'node_id' | 'name
 }
 
 /**
- * Resolve a node_id by alias. Used when a user types `claude@spot` and we
- * need to find the corresponding worker.
+ * Resolve a node_id by alias. Used when a user types `claude@spot` (or
+ * `shared-reviewer@mac-laptop` when stored alias is `mac_laptop`) and we
+ * need to find the corresponding worker seamlessly.
  */
 export function getNodeByAlias(alias: string): NodeRow | undefined {
-  return db.prepare(`SELECT * FROM nodes WHERE alias = ? AND approved = 1`).get(alias) as NodeRow | undefined;
+  const trimmed = (alias ?? '').trim();
+  if (!trimmed) return undefined;
+  const exact = db.prepare(`SELECT * FROM nodes WHERE alias = ? AND approved = 1`).get(trimmed) as NodeRow | undefined;
+  if (exact) return exact;
+  const lower = trimmed.toLowerCase();
+  if (lower !== trimmed) {
+    const ci = db.prepare(`SELECT * FROM nodes WHERE lower(alias) = ? AND approved = 1`).get(lower) as NodeRow | undefined;
+    if (ci) return ci;
+  }
+  const derived = deriveAlias(trimmed);
+  if (derived) {
+    const byDerived = db.prepare(`SELECT * FROM nodes WHERE alias = ? AND approved = 1`).get(derived) as NodeRow | undefined;
+    if (byDerived) return byDerived;
+  }
+  const canonical = lower.replace(/[-_]+/g, '_');
+  return db.prepare(
+    `SELECT * FROM nodes WHERE replace(lower(alias), '-', '_') = ? AND approved = 1 LIMIT 1`
+  ).get(canonical) as NodeRow | undefined;
 }
 
 // One-time backfill at startup: any approved node whose alias is blank gets
@@ -832,16 +921,20 @@ export function getAgentByName(name: string): AgentRow | undefined {
 
 /**
  * Look up an agent by (name, node alias) — the canonical form for explicit
- * addressing like `claude@spot`. Returns undefined if either the alias doesn't
- * exist or the node has no agent by that name.
+ * addressing like `claude@spot`. Normalizes hyphen-vs-underscore aliases so
+ * `shared-reviewer@mac-laptop` resolves `shared-reviewer@mac_laptop` seamlessly.
  */
 export function getAgentByNameAndAlias(name: string, alias: string): AgentRow | undefined {
-  return db.prepare(
+  const exact = db.prepare(
     `SELECT a.* FROM agents a
      JOIN nodes n ON n.node_id = a.node_id
      WHERE a.name = ? AND n.alias = ? AND n.approved = 1 AND a.${APPROVED}
      LIMIT 1`
   ).get(name, alias) as AgentRow | undefined;
+  if (exact) return exact;
+  const node = getNodeByAlias(alias);
+  if (!node) return undefined;
+  return getAgentByNameAndNode(name, node.node_id);
 }
 
 /**
@@ -927,11 +1020,14 @@ export function insertTask(
 ): void {
   const principalId = meta?.principalId ?? derivePrincipalId(source, chatId, tokenLabel);
   const surface = meta?.surface ?? source;
+  // Zero-disk-write secrets: scrub raw secrets BEFORE writing tasks.intent to SQLite,
+  // stashing the raw intent only in ephemeral RAM for task execution!
+  const safeStoredIntent = scrubIntentForStorage(taskId, intent);
   db.prepare(
     `INSERT INTO tasks (task_id, source, chat_id, intent, status, retry_count, token_label, principal_id, surface, conversation_session_id)
      VALUES (?, ?, ?, ?, 'submitted', ?, ?, ?, ?, ?)`
   ).run(
-    taskId, source, chatId ?? null, intent, retryCount ?? 0,
+    taskId, source, chatId ?? null, safeStoredIntent, retryCount ?? 0,
     tokenLabel ?? null, principalId, surface, meta?.conversationSessionId ?? null,
   );
 }
@@ -958,6 +1054,7 @@ export function updateTaskStatus(
     approval_expires_at?: string | null;
     execution_id?: string | null;
     slot_index?: number | null;
+    worktree_diff?: string;
   },
 ): void {
   const prev = db.prepare(
@@ -976,6 +1073,7 @@ export function updateTaskStatus(
   if (extra?.approval_expires_at !== undefined) { sets.push('approval_expires_at = ?'); values.push(extra.approval_expires_at); }
   if (extra?.execution_id !== undefined) { sets.push('execution_id = ?'); values.push(extra.execution_id); }
   if (extra?.slot_index !== undefined) { sets.push('slot_index = ?'); values.push(extra.slot_index); }
+  if (extra?.worktree_diff !== undefined) { sets.push('worktree_diff = ?'); values.push(extra.worktree_diff); }
   values.push(taskId);
   db.prepare(`UPDATE tasks SET ${sets.join(', ')} WHERE task_id = ?`).run(...values);
 
@@ -1050,9 +1148,10 @@ export function getRecentCompletedTasksByChatId(chatId: number, limit: number = 
 
 /**
  * Scope-isolated recent completed tasks for spawn context (SEC-08 / RT-04).
- * - MCP/A2A tokens see ONLY their own token_label's tasks (never admin/other tokens).
- * - CLI (chatId=0, no tokenLabel) sees ONLY CLI tasks.
- * - Telegram (chatId>0) sees ONLY that chat's tasks.
+ * - Multi-turn history ONLY runs when an explicit non-empty `conversationSessionId`
+ *   is provided, OR for a positive Telegram `chatId > 0` without session override.
+ * - Stateless MCP calls (`conversationSessionId` omitted/empty) and `chatId <= 0`
+ *   NEVER receive global `[Recent tasks]` bleed!
  */
 export function getRecentCompletedTasksByScope(
   chatId: number | null,
@@ -1060,28 +1159,26 @@ export function getRecentCompletedTasksByScope(
   limit: number = 5,
   conversationSessionId?: string | null,
 ): TaskRow[] {
-  if (tokenLabel) {
-    if (conversationSessionId) {
+  const session = typeof conversationSessionId === 'string' ? conversationSessionId.trim() : '';
+  if (session.length > 0) {
+    if (tokenLabel) {
       return db.prepare(
         `SELECT * FROM tasks WHERE token_label = ? AND conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
-      ).all(tokenLabel, conversationSessionId, limit) as TaskRow[];
+      ).all(tokenLabel, session, limit) as TaskRow[];
+    }
+    if (chatId !== null && chatId !== undefined) {
+      return db.prepare(
+        `SELECT * FROM tasks WHERE chat_id = ? AND conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+      ).all(chatId, session, limit) as TaskRow[];
     }
     return db.prepare(
-      `SELECT * FROM tasks WHERE token_label = ? AND conversation_session_id IS NULL AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
-    ).all(tokenLabel, limit) as TaskRow[];
+      `SELECT * FROM tasks WHERE conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
+    ).all(session, limit) as TaskRow[];
   }
-  if (chatId === null || chatId === undefined) return [];
-  if (conversationSessionId) {
-    return db.prepare(
-      `SELECT * FROM tasks WHERE chat_id = ? AND conversation_session_id = ? AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
-    ).all(chatId, conversationSessionId, limit) as TaskRow[];
+  if (!tokenLabel && typeof chatId === 'number' && chatId > 0) {
+    return getRecentCompletedTasksByChatId(chatId, limit);
   }
-  if (chatId === 0) {
-    return db.prepare(
-      `SELECT * FROM tasks WHERE source = 'cli' AND chat_id = 0 AND status = 'complete' ORDER BY updated_at DESC LIMIT ?`
-    ).all(limit) as TaskRow[];
-  }
-  return getRecentCompletedTasksByChatId(chatId, limit);
+  return [];
 }
 
 export function listRecentTasksPage(limit: number = 50, offset: number = 0): TaskRow[] {

@@ -28,17 +28,20 @@ const BASE_CSS = `
   button:hover { background: rgba(148, 163, 184, 0.15); }
 `;
 
-export function renderTaskCardHtml(): string {
+export function renderTaskCardHtml(defaultMode: 'smart' | 'compact' | 'explicit' = 'smart'): string {
+  const statusHint = defaultMode === 'compact'
+    ? 'anyagent_task (action: "status")'
+    : 'anyagent_task_status';
   return `<!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AnyAgent Task</title><style>${BASE_CSS}</style></head>
 <body>
-  <div class="card" id="root">
+  <div class="card" id="root" data-tool-mode="${defaultMode}">
     <div class="row">
       <strong id="title">AnyAgent Task</strong>
       <span class="badge working" id="status">waiting</span>
     </div>
-    <div class="meta" id="meta">Awaiting tool result payload...</div>
+    <div class="meta" id="meta">Awaiting tool result payload (poll via ${statusHint})...</div>
     <pre id="out" hidden></pre>
     <div class="row" id="actions" hidden>
       <button id="refreshBtn" type="button">Refresh Status</button>
@@ -46,6 +49,8 @@ export function renderTaskCardHtml(): string {
     </div>
   </div>
   <script>
+    const DEFAULT_MODE = ${JSON.stringify(defaultMode)};
+    let activeMode = DEFAULT_MODE;
     const rootStatus = document.getElementById('status');
     const titleEl = document.getElementById('title');
     const metaEl = document.getElementById('meta');
@@ -61,6 +66,9 @@ export function renderTaskCardHtml(): string {
     }
     function render(data) {
       if (!data || typeof data !== 'object') return;
+      if (data.toolMode === 'compact' || data.toolMode === 'smart' || data.toolMode === 'explicit') {
+        activeMode = data.toolMode;
+      }
       currentTaskId = typeof data.taskId === 'string' ? data.taskId : currentTaskId;
       const rawSt = String(data.taskStatus || data.status || 'working');
       const st = ALLOWED_STATUS.has(rawSt) ? rawSt : 'working';
@@ -71,8 +79,11 @@ export function renderTaskCardHtml(): string {
       if (data.sessionId) bits.push('session: ' + data.sessionId);
       if (data.routingDecision && data.routingDecision.reason) bits.push(data.routingDecision.reason);
       if (data.queuePosition) bits.push('queue #' + data.queuePosition);
+      if (st === 'working') {
+        bits.push('poll: ' + (activeMode === 'compact' ? 'anyagent_task (action: "status")' : 'anyagent_task_status'));
+      }
       metaEl.textContent = bits.join(' · ') || (data.intent || '');
-      const body = data.result || data.error || '';
+      const body = data.result || data.error || data.liveOutput || '';
       outEl.hidden = !body;
       outEl.textContent = body;
       const terminal = ['completed', 'failed', 'cancelled'].includes(st);
@@ -82,10 +93,20 @@ export function renderTaskCardHtml(): string {
       window.parent.postMessage({ jsonrpc: '2.0', id: Date.now(), method: 'tools/call', params: { name, arguments: args } }, resolveParentOrigin());
     }
     document.getElementById('refreshBtn').addEventListener('click', () => {
-      if (currentTaskId) callHostTool('anyagent_task_status', { task_id: currentTaskId });
+      if (!currentTaskId) return;
+      if (activeMode === 'compact') {
+        callHostTool('anyagent_task', { action: 'status', task_id: currentTaskId });
+      } else {
+        callHostTool('anyagent_task_status', { task_id: currentTaskId });
+      }
     });
     document.getElementById('cancelBtn').addEventListener('click', () => {
-      if (currentTaskId) callHostTool('anyagent_task_cancel', { task_id: currentTaskId });
+      if (!currentTaskId) return;
+      if (activeMode === 'compact') {
+        callHostTool('anyagent_task', { action: 'cancel', task_id: currentTaskId });
+      } else {
+        callHostTool('anyagent_task_cancel', { task_id: currentTaskId });
+      }
     });
     window.addEventListener('message', (ev) => {
       const msg = ev.data;

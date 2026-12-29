@@ -16,6 +16,7 @@ import { isTerminalStatus } from './types.js';
 import {
   findAgentByCapability, createTaskId, startAgentForTask,
   getAgentList, getWorkerList, resolveShortFormAgent, cancelTask, waitForTerminal,
+  getTaskLiveOutput, sendTtyInput,
 } from './manager.js';
 import { getContext } from './context.js';
 import { onStructuredOutput } from './gateway.js';
@@ -114,39 +115,51 @@ function describeOutput(p: OutputParams): string | undefined {
 
 const READ_ONLY: ToolAnnotations = {
   readOnlyHint: true,
-  destructiveHint: false,
-  idempotentHint: true,
   openWorldHint: false,
 };
 
 const RUNS_AGENT: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
-  idempotentHint: false,
   openWorldHint: true,
 };
 
 const CANCELS_TASK: ToolAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
-  idempotentHint: true,
+  openWorldHint: false,
+};
+
+const SENDS_TASK_INPUT: ToolAnnotations = {
+  readOnlyHint: false,
+  destructiveHint: false,
   openWorldHint: false,
 };
 
 const TASK_CARD_META = { ui: { resourceUri: MCP_APP_TASK_CARD_URI } } as const;
 const FLEET_CARD_META = { ui: { resourceUri: MCP_APP_FLEET_URI } } as const;
 
+export const MAX_LONG_POLL_WAIT_MS = 120_000;
+
 const timeoutParam = z.number().int().min(0).max(MAX_TIMEOUT_MS).optional()
   .describe('Wait ms (default 60000, max 600000; 0=async)');
 const asyncParam = z.boolean().optional().describe('Return task handle immediately');
 const sessionIdParam = z.string().max(128).optional().describe('Multi-turn session ID');
 const cwdParam = z.string().max(512).optional().describe('Scoped working directory');
+const worktreeParam = z.boolean().optional().describe('Isolated ephemeral Git worktree');
+const verifyCmdParam = z.array(z.string()).optional().describe('Worktree verify command argv');
+const basePatchParam = z.string().optional().describe('Uncommitted local git diff synced to worktree');
+const waitMsParam = z.number().int().min(0).max(MAX_LONG_POLL_WAIT_MS).optional()
+  .describe('Long-poll wait ms (0..120000)');
 
 // Hoisted static input schemas so buildMcpServer allocates ZERO new Zod ASTs per request.
 const ROUTE_INPUT_SCHEMA = {
   intent: z.string().describe('Task prompt'),
   session_id: sessionIdParam,
   cwd: cwdParam,
+  worktree: worktreeParam,
+  verify_cmd: verifyCmdParam,
+  base_patch: basePatchParam,
   timeout_ms: timeoutParam,
   async: asyncParam,
 };
@@ -156,6 +169,9 @@ const AGENT_INPUT_SCHEMA = {
   arguments: z.record(z.string(), z.unknown()).optional().describe('Structured JSON args'),
   session_id: sessionIdParam,
   cwd: cwdParam,
+  worktree: worktreeParam,
+  verify_cmd: verifyCmdParam,
+  base_patch: basePatchParam,
   timeout_ms: timeoutParam,
   async: asyncParam,
 };
@@ -166,17 +182,32 @@ const COMPACT_RUN_INPUT_SCHEMA = {
   arguments: z.record(z.string(), z.unknown()).optional().describe('Structured JSON args'),
   session_id: sessionIdParam,
   cwd: cwdParam,
+  worktree: worktreeParam,
+  verify_cmd: verifyCmdParam,
+  base_patch: basePatchParam,
   timeout_ms: timeoutParam,
   async: asyncParam,
 };
 
 const COMPACT_TASK_INPUT_SCHEMA = {
-  action: z.enum(['status', 'cancel']).describe('status or cancel'),
+  action: z.enum(['status', 'cancel', 'input', 'diff']).describe('status | cancel | input | diff'),
   task_id: z.string().describe('Task ID'),
+  wait_ms: waitMsParam,
+  data: z.string().optional().describe('PTY stdin text when action="input"'),
 };
 
 const TASK_ID_INPUT_SCHEMA = {
   task_id: z.string().describe('Task ID'),
+};
+
+const TASK_STATUS_INPUT_SCHEMA = {
+  task_id: z.string().describe('Task ID'),
+  wait_ms: waitMsParam,
+};
+
+const TASK_INPUT_TOOL_SCHEMA = {
+  task_id: z.string().describe('Running task ID'),
+  data: z.string().describe('Stdin text to write to task PTY'),
 };
 
 // Task lifecycle in the MCP Tasks extension's vocabulary (SEP-2663)
@@ -208,6 +239,8 @@ const TASK_OUTPUT_SHAPE = {
   node: z.string().optional(),
   intent: z.string().optional(),
   result: z.string().optional(),
+  liveOutput: z.string().optional(),
+  worktreeDiff: z.string().optional(),
   error: z.string().optional(),
   queuePosition: z.number().optional(),
   sessionId: z.string().optional(),
@@ -232,17 +265,36 @@ const LIST_AGENTS_OUTPUT_SCHEMA = z.object({
 const CONTEXT_OUTPUT_SCHEMA = z.object({ context: z.string() });
 
 // Pre-built static JSON Schemas for zero-allocation cached `tools/list` responses.
+// Every `type: 'array'` MUST define `items` for strict OpenAI / Gemini JSON Schema validation.
 const JSON_SCHEMA_EMPTY = { type: 'object', properties: {} } as const;
 const JSON_SCHEMA_TASK_ID = {
   type: 'object',
-  properties: { task_id: { type: 'string', description: 'Task ID' } },
+  properties: { task_id: { type: 'string' } },
   required: ['task_id'],
+} as const;
+const JSON_SCHEMA_TASK_STATUS = {
+  type: 'object',
+  properties: {
+    task_id: { type: 'string' },
+    wait_ms: { type: 'integer' },
+  },
+  required: ['task_id'],
+} as const;
+const JSON_SCHEMA_TASK_INPUT = {
+  type: 'object',
+  properties: {
+    task_id: { type: 'string' },
+    data: { type: 'string' },
+  },
+  required: ['task_id', 'data'],
 } as const;
 const JSON_SCHEMA_COMPACT_TASK = {
   type: 'object',
   properties: {
-    action: { type: 'string', enum: ['status', 'cancel'] },
+    action: { type: 'string', enum: ['status', 'cancel', 'input', 'diff'] },
     task_id: { type: 'string' },
+    wait_ms: { type: 'integer' },
+    data: { type: 'string' },
   },
   required: ['action', 'task_id'],
 } as const;
@@ -252,7 +304,7 @@ const JSON_SCHEMA_ROUTE = {
     intent: { type: 'string' },
     session_id: { type: 'string' },
     cwd: { type: 'string' },
-    timeout_ms: { type: 'integer', minimum: 0, maximum: MAX_TIMEOUT_MS },
+    timeout_ms: { type: 'integer' },
     async: { type: 'boolean' },
   },
   required: ['intent'],
@@ -277,6 +329,9 @@ const JSON_SCHEMA_COMPACT_RUN = {
     arguments: { type: 'object' },
     session_id: { type: 'string' },
     cwd: { type: 'string' },
+    worktree: { type: 'boolean' },
+    verify_cmd: { type: 'array', items: { type: 'string' } },
+    base_patch: { type: 'string' },
     timeout_ms: { type: 'integer' },
     async: { type: 'boolean' },
   },
@@ -285,25 +340,52 @@ const JSON_SCHEMA_COMPACT_RUN = {
 const JSON_SCHEMA_ORCHESTRATE = {
   type: 'object',
   properties: {
-    mode: { type: 'string' },
+    mode: {
+      type: 'string',
+      enum: ['council', 'pipeline', 'fallback', 'failover'],
+      description: 'council | pipeline | fallback (alias: failover)',
+    },
     prompt: { type: 'string' },
     agents: { type: 'array', items: { type: 'string' } },
     judge: { type: 'string' },
-    steps: { type: 'array' },
+    steps: {
+      type: 'array',
+      items: {
+        type: 'object',
+        properties: {
+          name: { type: 'string' },
+          agent: { type: 'string' },
+          prompt: { type: 'string' },
+        },
+        required: ['agent'],
+      },
+    },
     project: { type: 'string' },
-    privacy: { type: 'string' },
+    privacy: { type: 'string', enum: ['off', 'warn', 'redact', 'pseudonymize', 'local_only', 'block'] },
+    cwd: { type: 'string' },
+    worktree: { type: 'boolean' },
+    verify_cmd: { type: 'array', items: { type: 'string' } },
+    base_patch: { type: 'string' },
+    timeout_ms: {
+      type: 'number',
+      description: 'Wait ms (default 60000, max 600000)',
+    },
   },
   required: ['mode', 'prompt'],
 } as const;
 const JSON_SCHEMA_MEMORY = {
   type: 'object',
   properties: {
-    action: { type: 'string' },
+    action: {
+      type: 'string',
+      enum: ['save', 'search', 'list', 'delete'],
+      description: 'save | search | list | delete',
+    },
     project: { type: 'string' },
     key: { type: 'string' },
     value: { type: 'string' },
     query: { type: 'string' },
-    tags: { type: 'array' },
+    tags: { type: 'array', items: { type: 'string' } },
   },
   required: ['action'],
 } as const;
@@ -319,6 +401,8 @@ const JSON_SCHEMA_TASK_OUTPUT = {
     node: { type: 'string' },
     intent: { type: 'string' },
     result: { type: 'string' },
+    liveOutput: { type: 'string' },
+    worktreeDiff: { type: 'string' },
     error: { type: 'string' },
     queuePosition: { type: 'number' },
     sessionId: { type: 'string' },
@@ -338,6 +422,8 @@ type TaskOutput = {
   node?: string;
   intent?: string;
   result?: string;
+  liveOutput?: string;
+  worktreeDiff?: string;
   error?: string;
   queuePosition?: number;
   sessionId?: string;
@@ -373,12 +459,15 @@ function handle(taskId: string, status: string): Pick<TaskOutput, 'taskId' | 'st
 }
 
 export function taskToOutput(task: TaskRow): TaskOutput {
+  const live = !isTerminalStatus(task.status) ? getTaskLiveOutput(task.task_id) : '';
   return compact({
     ...handle(task.task_id, task.status),
     agent: task.agent_name ?? undefined,
     node: nodeAliasFor(task.node_id),
     intent: task.intent,
     result: task.result_summary ?? undefined,
+    liveOutput: live ? live : undefined,
+    worktreeDiff: task.worktree_diff ? task.worktree_diff : undefined,
     error: task.error ?? undefined,
     sessionId: task.conversation_session_id ?? undefined,
     createdAt: task.created_at,
@@ -466,8 +555,12 @@ interface HandleCallOptions {
   toolArgs?: Record<string, unknown>;
   sessionId?: string;
   cwd?: string;
+  worktree?: boolean;
+  verifyCmd?: string[];
+  basePatch?: string;
   isAsync?: boolean;
   defaultWaitMs?: number;
+  mode?: McpToolMode;
   routingDecision?: Record<string, unknown>;
 }
 
@@ -482,7 +575,7 @@ async function handleToolCall(
   const { getAgentByNameAndAlias } = await import('./db.js');
   const agent = options?.explicitAlias
     ? getAgentByNameAndAlias(agentName, options.explicitAlias)
-    : resolveShortFormAgent(agentName);
+    : resolveShortFormAgent(agentName, { cwd: options?.cwd });
   if (!agent) {
     const hint = options?.explicitAlias
       ? `Agent "${agentName}@${options.explicitAlias}" not found (alias may be stale — try anyagent_list_agents).`
@@ -506,6 +599,9 @@ async function handleToolCall(
     conversationSessionId: sessionId,
     toolArgs: options?.toolArgs,
     cwd: options?.cwd,
+    worktree: options?.worktree,
+    verifyCmd: options?.verifyCmd,
+    basePatch: options?.basePatch,
   });
 
   if (result.outcome !== 'offline' && result.outcome !== 'queue_full') {
@@ -535,6 +631,10 @@ async function handleToolCall(
   }
 
   const effectiveWaitMs = resolveEffectiveWaitMs(timeoutMs, options?.isAsync, options?.defaultWaitMs);
+
+  const statusToolHint = options?.mode === 'compact'
+    ? 'anyagent_task (action: "status")'
+    : 'anyagent_task_status';
 
   // Blocking mode (default 60s unless async=true or timeout_ms=0 or MCP_DEFAULT_WAIT_MS=0)
   if (effectiveWaitMs > 0) {
@@ -571,7 +671,12 @@ async function handleToolCall(
       }
       return textResult(`Task failed${ranOn}: ${stripTerminalControl(completed.error ?? 'unknown')}`, out, true);
     }
-    return textResult(`Task ${taskId}${ranOn} still running after ${effectiveWaitMs}ms. Use anyagent_task_status or tasks/get to check.`, current());
+    const curOut = current();
+    const liveSnippet = curOut.liveOutput ? `\nLatest output:\n${curOut.liveOutput}` : '';
+    return textResult(
+      `Task ${taskId}${ranOn} still running after ${effectiveWaitMs}ms. Use ${statusToolHint} or tasks/get to check.${liveSnippet}`,
+      curOut,
+    );
   }
 
   // Async mode
@@ -583,7 +688,7 @@ async function handleToolCall(
     : `Task ${taskId} started on ${target}.`;
   const out = current();
   if (result.queuePosition !== undefined) out.queuePosition = result.queuePosition;
-  return textResult(`${statusMsg} Use anyagent_task_status to check.`, out);
+  return textResult(`${statusMsg} Use ${statusToolHint} to check.`, out);
 }
 
 // --- Tool naming & registry ---
@@ -642,17 +747,58 @@ class ToolRegistry {
   }
 }
 
-async function runTaskStatus(scope: TokenScope, taskId: string): Promise<ToolResult> {
+async function runTaskStatus(scope: TokenScope, taskId: string, waitMs?: number): Promise<ToolResult> {
+  let task = getTask(taskId);
+  if (!task) return textResult(`Task ${taskId} not found.`, undefined, true);
+  const outOfScope = taskOutOfScope(scope, task);
+  if (outOfScope) return deniedResult(`Task ${taskId} not found.`, outOfScope);
+
+  if (typeof waitMs === 'number' && Number.isFinite(waitMs) && waitMs > 0 && !isTerminalStatus(task.status)) {
+    const clampedWait = Math.min(MAX_LONG_POLL_WAIT_MS, Math.max(0, Math.floor(waitMs)));
+    const finished = await waitForTask(taskId, clampedWait);
+    task = finished ?? getTask(taskId) ?? task;
+  }
+
+  const out = taskToOutput(task);
+  const onNode = out.node ? `@${out.node}` : '';
+  let text = `Task: ${task.task_id}\nStatus: ${task.status}\nAgent: ${task.agent_name ? task.agent_name + onNode : 'none'}\nIntent: ${task.intent}`;
+  if (out.liveOutput && !task.result_summary) {
+    text += `\nLive Output:\n${out.liveOutput}`;
+  }
+  if (task.result_summary) text += `\nResult: ${task.result_summary}`;
+  if (task.worktree_diff) text += `\nWorktree Diff (${task.worktree_diff.length} chars):\n${task.worktree_diff}`;
+  if (task.error) text += `\nError: ${task.error}`;
+  return textResult(text, out);
+}
+
+async function runTaskDiff(scope: TokenScope, taskId: string): Promise<ToolResult> {
+  const task = getTask(taskId);
+  if (!task) return textResult(`Task ${taskId} not found.`, undefined, true);
+  const outOfScope = taskOutOfScope(scope, task);
+  if (outOfScope) return deniedResult(`Task ${taskId} not found.`, outOfScope);
+  const diff = task.worktree_diff ?? '';
+  const out = { ...taskToOutput(task), worktreeDiff: diff };
+  return textResult(diff || `No worktree diff captured for task ${taskId}.`, out);
+}
+
+async function runTaskInput(scope: TokenScope, taskId: string, data?: string): Promise<ToolResult> {
+  if (scope.readonly) return deniedResult('Read-only token cannot send input to tasks.', 'readonly token');
   const task = getTask(taskId);
   if (!task) return textResult(`Task ${taskId} not found.`, undefined, true);
   const outOfScope = taskOutOfScope(scope, task);
   if (outOfScope) return deniedResult(`Task ${taskId} not found.`, outOfScope);
   const out = taskToOutput(task);
-  const onNode = out.node ? `@${out.node}` : '';
-  let text = `Task: ${task.task_id}\nStatus: ${task.status}\nAgent: ${task.agent_name ? task.agent_name + onNode : 'none'}\nIntent: ${task.intent}`;
-  if (task.result_summary) text += `\nResult: ${task.result_summary}`;
-  if (task.error) text += `\nError: ${task.error}`;
-  return textResult(text, out);
+  if (typeof data !== 'string' || data.length === 0) {
+    return textResult(`Missing non-empty "data" string for task ${taskId} input.`, out, true);
+  }
+  if (task.status !== 'running' || !task.node_id) {
+    return textResult(`Task ${taskId} is not currently running (status: ${task.status}).`, out, true);
+  }
+  const ok = sendTtyInput(task.node_id, data, task.task_id);
+  if (!ok) {
+    return textResult(`Failed to send input to ${taskId}: worker is offline.`, out, true);
+  }
+  return textResult(`Sent ${Buffer.byteLength(data, 'utf-8')} byte(s) of stdin to task ${taskId}.`, out);
 }
 
 async function runTaskCancel(scope: TokenScope, taskId: string): Promise<ToolResult> {
@@ -756,7 +902,8 @@ function registerStaticTools(reg: ToolRegistry): void {
         },
         reg.handler('anyagent_run', async (args: {
           agent: string; intent: string; arguments?: Record<string, unknown>;
-          session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+          session_id?: string; cwd?: string; worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
+          timeout_ms?: number; async?: boolean;
         }, extra) => {
           const atIdx = args.agent.lastIndexOf('@');
           const agentName = atIdx > 0 ? args.agent.slice(0, atIdx) : args.agent;
@@ -767,8 +914,12 @@ function registerStaticTools(reg: ToolRegistry): void {
             toolArgs: args.arguments,
             sessionId: args.session_id,
             cwd: args.cwd,
+            worktree: args.worktree,
+            verifyCmd: args.verify_cmd,
+            basePatch: args.base_patch,
             isAsync: args.async,
             defaultWaitMs: reg.defaultWaitMsOverride,
+            mode: reg.mode,
           });
         }),
       );
@@ -784,9 +935,11 @@ function registerStaticTools(reg: ToolRegistry): void {
           _meta: TASK_CARD_META,
         },
         reg.handler('anyagent_route', async (args: {
-          intent: string; session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+          intent: string; session_id?: string; cwd?: string;
+          worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
+          timeout_ms?: number; async?: boolean;
         }, extra) => {
-          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd });
           if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
           const agent = routing.agent ?? routing.agents?.[0];
           if (!agent) return textResult('No matching agent found.', undefined, true);
@@ -795,8 +948,12 @@ function registerStaticTools(reg: ToolRegistry): void {
             progress: progressReporter(extra),
             sessionId: args.session_id,
             cwd: args.cwd,
+            worktree: args.worktree,
+            verifyCmd: args.verify_cmd,
+            basePatch: args.base_patch,
             isAsync: args.async,
             defaultWaitMs: reg.defaultWaitMsOverride,
+            mode: reg.mode,
             routingDecision: routing.decision as unknown as Record<string, unknown> | undefined,
           });
         }),
@@ -807,15 +964,24 @@ function registerStaticTools(reg: ToolRegistry): void {
     server.registerTool(
       'anyagent_task',
       {
-        title: 'Task status / cancel',
-        description: scope.readonly ? 'Check status of a task.' : 'Check status or cancel a task.',
+        title: 'Task status / cancel / input / diff',
+        description: scope.readonly ? 'Check status or diff of a task.' : 'Check status/diff, send PTY input, or cancel a task.',
         annotations: scope.readonly ? READ_ONLY : CANCELS_TASK,
         inputSchema: COMPACT_TASK_INPUT_SCHEMA,
         _meta: TASK_CARD_META,
       },
-      reg.handler('anyagent_task', async ({ action, task_id }: { action: 'status' | 'cancel'; task_id: string }) => {
+      reg.handler('anyagent_task', async ({
+        action, task_id, wait_ms, data,
+      }: {
+        action: 'status' | 'cancel' | 'input' | 'diff';
+        task_id: string;
+        wait_ms?: number;
+        data?: string;
+      }) => {
         if (action === 'cancel') return runTaskCancel(scope, task_id);
-        return runTaskStatus(scope, task_id);
+        if (action === 'input') return runTaskInput(scope, task_id, data);
+        if (action === 'diff') return runTaskDiff(scope, task_id);
+        return runTaskStatus(scope, task_id, wait_ms);
       }),
     );
   } else {
@@ -832,9 +998,11 @@ function registerStaticTools(reg: ToolRegistry): void {
           _meta: TASK_CARD_META,
         },
         reg.handler('anyagent_route', async (args: {
-          intent: string; session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+          intent: string; session_id?: string; cwd?: string;
+          worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
+          timeout_ms?: number; async?: boolean;
         }, extra) => {
-          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id));
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd });
           if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
           const agent = routing.agent ?? routing.agents?.[0];
           if (!agent) return textResult('No matching agent found.', undefined, true);
@@ -843,8 +1011,12 @@ function registerStaticTools(reg: ToolRegistry): void {
             progress: progressReporter(extra),
             sessionId: args.session_id,
             cwd: args.cwd,
+            worktree: args.worktree,
+            verifyCmd: args.verify_cmd,
+            basePatch: args.base_patch,
             isAsync: args.async,
             defaultWaitMs: reg.defaultWaitMsOverride,
+            mode: reg.mode,
             routingDecision: routing.decision as unknown as Record<string, unknown> | undefined,
           });
         }),
@@ -856,13 +1028,14 @@ function registerStaticTools(reg: ToolRegistry): void {
       'anyagent_task_status',
       {
         title: 'Task status',
-        description: 'Check status and result of a task by ID.',
+        description: 'Check status, live output, diff, and result of a task (supports wait_ms long-poll).',
         annotations: READ_ONLY,
-        inputSchema: TASK_ID_INPUT_SCHEMA,
+        inputSchema: TASK_STATUS_INPUT_SCHEMA,
         ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
         _meta: TASK_CARD_META,
       },
-      reg.handler('anyagent_task_status', ({ task_id }: { task_id: string }) => runTaskStatus(scope, task_id)),
+      reg.handler('anyagent_task_status', ({ task_id, wait_ms }: { task_id: string; wait_ms?: number }) =>
+        runTaskStatus(scope, task_id, wait_ms)),
     );
 
     if (!scope.readonly) {
@@ -878,6 +1051,21 @@ function registerStaticTools(reg: ToolRegistry): void {
           _meta: TASK_CARD_META,
         },
         reg.handler('anyagent_task_cancel', ({ task_id }: { task_id: string }) => runTaskCancel(scope, task_id)),
+      );
+
+      reg.claim('anyagent_task_input');
+      server.registerTool(
+        'anyagent_task_input',
+        {
+          title: 'Send task PTY input',
+          description: 'Send stdin input to a running interactive PTY task.',
+          annotations: SENDS_TASK_INPUT,
+          inputSchema: TASK_INPUT_TOOL_SCHEMA,
+          ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
+          _meta: TASK_CARD_META,
+        },
+        reg.handler('anyagent_task_input', ({ task_id, data }: { task_id: string; data: string }) =>
+          runTaskInput(scope, task_id, data)),
       );
     }
   }
@@ -908,27 +1096,39 @@ function registerStaticTools(reg: ToolRegistry): void {
         description: 'Run council (parallel multi-model + judge), pipeline, or failover chain.',
         annotations: RUNS_AGENT,
         inputSchema: {
-          mode: z.enum(['council', 'pipeline', 'fallback']),
-          prompt: z.string(),
-          agents: z.array(z.string()).optional(),
-          judge: z.string().optional(),
+          mode: z.enum(['council', 'pipeline', 'fallback', 'failover'])
+            .describe('council (parallel+judge), pipeline (sequential), or fallback/failover'),
+          prompt: z.string().describe('Prompt or pipeline input'),
+          agents: z.array(z.string()).optional().describe('Target agents (name or name@node)'),
+          judge: z.string().optional().describe('Optional consensus judge agent'),
           steps: z.array(z.object({
             name: z.string().optional(),
             agent: z.string(),
             prompt: z.string().optional(),
-          })).optional(),
+          })).optional().describe('Pipeline steps'),
           project: z.string().optional(),
           privacy: z.enum(['off', 'warn', 'redact', 'pseudonymize', 'local_only', 'block']).optional(),
+          cwd: cwdParam,
+          worktree: worktreeParam,
+          verify_cmd: verifyCmdParam,
+          base_patch: basePatchParam,
+          timeout_ms: z.number().int().min(1000).max(MAX_TIMEOUT_MS).optional()
+            .describe('Per-step/member wait ms (default 60000, max 600000)'),
         },
       },
       reg.handler('anyagent_orchestrate', async (args: {
-        mode: 'council' | 'pipeline' | 'fallback';
+        mode: 'council' | 'pipeline' | 'fallback' | 'failover';
         prompt: string;
         agents?: string[];
         judge?: string;
         steps?: PipelineStepSpec[];
         project?: string;
         privacy?: PrivacyShieldMode;
+        cwd?: string;
+        worktree?: boolean;
+        verify_cmd?: string[];
+        base_patch?: string;
+        timeout_ms?: number;
       }) => {
         const allowAgent = (a: AgentRow): boolean => {
           const n = getNodeById(a.node_id);
@@ -943,19 +1143,77 @@ function registerStaticTools(reg: ToolRegistry): void {
           privacyMode: args.privacy,
           allowAgent,
         };
-        if (args.mode === 'council') {
-          const res = await runCouncil({ prompt: args.prompt, agents: args.agents, judge: args.judge, meta });
+        const normalizedMode = args.mode === 'failover' ? 'fallback' : args.mode;
+        if (normalizedMode === 'council') {
+          const res = await runCouncil({
+            prompt: args.prompt,
+            agents: args.agents,
+            judge: args.judge,
+            timeoutMs: args.timeout_ms,
+            cwd: args.cwd,
+            worktree: args.worktree,
+            verifyCmd: args.verify_cmd,
+            basePatch: args.base_patch,
+            meta,
+          });
+          const perMember = res.responses
+            .map(r => `[${r.agent} · ${r.status} · ${r.durationMs}ms]\n${r.output || r.error || 'failed'}`)
+            .join('\n\n');
           const summary = res.synthesis?.output
-            ? `[Consensus Verdict — ${res.synthesis.agent}]\n${res.synthesis.output}\n\n` + res.responses.map(r => `[${r.agent} · ${r.status} · ${r.durationMs}ms]\n${r.output || r.error || ''}`).join('\n\n')
-            : res.responses.map(r => `[${r.agent} · ${r.status} · ${r.durationMs}ms]\n${r.output || r.error || ''}`).join('\n\n');
-          return textResult(summary || 'No responses from council.', res as unknown as Record<string, unknown>);
+            ? `[Consensus Verdict — ${res.synthesis.agent}]\n${res.synthesis.output}\n\n${perMember}`
+            : perMember || 'Council failed: no eligible online agents matched.';
+          return textResult(summary, res as unknown as Record<string, unknown>, res.status === 'failed');
         }
-        if (args.mode === 'pipeline') {
-          const res = await runPipeline({ input: args.prompt, steps: args.steps ?? [], meta });
-          return textResult(res.finalOutput || `Pipeline ${res.status}`, res as unknown as Record<string, unknown>);
+        if (normalizedMode === 'pipeline') {
+          const res = await runPipeline({
+            input: args.prompt,
+            steps: args.steps ?? [],
+            timeoutMs: args.timeout_ms,
+            cwd: args.cwd,
+            worktree: args.worktree,
+            verifyCmd: args.verify_cmd,
+            basePatch: args.base_patch,
+            meta,
+          });
+          if (res.status === 'failed') {
+            const stepErrors = res.steps
+              .filter(s => s.status !== 'complete')
+              .map(s => `Step ${s.step} (${s.name} — ${s.agent}): ${s.error || s.status}`)
+              .join('\n');
+            const detail = stepErrors
+              ? `Pipeline failed:\n${stepErrors}`
+              : (res.steps.length === 0 ? 'Pipeline failed: steps[] must contain at least one step.' : 'Pipeline failed.');
+            return textResult(detail, res as unknown as Record<string, unknown>, true);
+          }
+          if (res.status === 'pending_approval') {
+            const pendingStep = res.steps.find(s => s.status === 'pending_approval');
+            return textResult(
+              `Pipeline pending approval${pendingStep ? ` at Step ${pendingStep.step} (${pendingStep.agent}, task ${pendingStep.taskId})` : ''}.`,
+              res as unknown as Record<string, unknown>,
+            );
+          }
+          return textResult(res.finalOutput || 'Pipeline complete.', res as unknown as Record<string, unknown>);
         }
-        const res = await runFallbackChain({ prompt: args.prompt, agents: args.agents, meta });
-        return textResult(res.output || `Fallback chain failed across ${res.attempts.length} agent(s).`, res as unknown as Record<string, unknown>);
+        const res = await runFallbackChain({
+          prompt: args.prompt,
+          agents: args.agents,
+          timeoutMs: args.timeout_ms,
+          cwd: args.cwd,
+          worktree: args.worktree,
+          verifyCmd: args.verify_cmd,
+          basePatch: args.base_patch,
+          meta,
+        });
+        if (res.status === 'failed') {
+          const attemptDetails = res.attempts
+            .map(a => `- ${a.agent} (${a.status}): ${a.error || 'failed'}`)
+            .join('\n');
+          const msg = attemptDetails
+            ? `Failover chain failed across ${res.attempts.length} agent(s):\n${attemptDetails}`
+            : 'Failover chain failed: no eligible agents matched.';
+          return textResult(msg, res as unknown as Record<string, unknown>, true);
+        }
+        return textResult(res.output, res as unknown as Record<string, unknown>);
       }),
     );
   }
@@ -969,7 +1227,7 @@ function registerStaticTools(reg: ToolRegistry): void {
         description: 'Save, search, list, or delete local project memory shared across all models.',
         annotations: scope.readonly ? READ_ONLY : { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
         inputSchema: {
-          action: z.enum(['save', 'search', 'list', 'delete']),
+          action: z.enum(['save', 'search', 'list', 'delete']).describe('Memory vault action: save | search | list | delete'),
           project: z.string().optional(),
           key: z.string().optional(),
           value: z.string().optional(),
@@ -1023,7 +1281,8 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
 
   type AgentArgs = {
     intent: string; arguments?: Record<string, unknown>;
-    session_id?: string; cwd?: string; timeout_ms?: number; async?: boolean;
+    session_id?: string; cwd?: string; worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
+    timeout_ms?: number; async?: boolean;
   };
 
   if (mode === 'smart') {
@@ -1053,8 +1312,12 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
               toolArgs: args.arguments,
               sessionId: args.session_id,
               cwd: args.cwd,
+              worktree: args.worktree,
+              verifyCmd: args.verify_cmd,
+              basePatch: args.base_patch,
               isAsync: args.async,
               defaultWaitMs: reg.defaultWaitMsOverride,
+              mode: reg.mode,
             }),
           ),
         );
@@ -1079,8 +1342,12 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
                 toolArgs: args.arguments,
                 sessionId: args.session_id,
                 cwd: args.cwd,
+                worktree: args.worktree,
+                verifyCmd: args.verify_cmd,
+                basePatch: args.base_patch,
                 isAsync: args.async,
                 defaultWaitMs: reg.defaultWaitMsOverride,
+                mode: reg.mode,
               }),
             ),
           );
@@ -1116,8 +1383,12 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
           toolArgs: args.arguments,
           sessionId: args.session_id,
           cwd: args.cwd,
+          worktree: args.worktree,
+          verifyCmd: args.verify_cmd,
+          basePatch: args.base_patch,
           isAsync: args.async,
           defaultWaitMs: reg.defaultWaitMsOverride,
+          mode: reg.mode,
         }),
       ),
     );
@@ -1144,15 +1415,19 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
           toolArgs: args.arguments,
           sessionId: args.session_id,
           cwd: args.cwd,
+          worktree: args.worktree,
+          verifyCmd: args.verify_cmd,
+          basePatch: args.base_patch,
           isAsync: args.async,
           defaultWaitMs: reg.defaultWaitMsOverride,
+          mode: reg.mode,
         }),
       ),
     );
   }
 }
 
-function registerMcpAppResources(server: McpServer): void {
+function registerMcpAppResources(server: McpServer, mode: McpToolMode = 'smart'): void {
   server.registerResource(
     'anyagent-task-card',
     MCP_APP_TASK_CARD_URI,
@@ -1162,7 +1437,7 @@ function registerMcpAppResources(server: McpServer): void {
       mimeType: MCP_APP_MIME_TYPE,
     },
     async () => ({
-      contents: [{ uri: MCP_APP_TASK_CARD_URI, mimeType: MCP_APP_MIME_TYPE, text: renderTaskCardHtml() }],
+      contents: [{ uri: MCP_APP_TASK_CARD_URI, mimeType: MCP_APP_MIME_TYPE, text: renderTaskCardHtml(mode) }],
     }),
   );
 
@@ -1193,7 +1468,7 @@ export function buildMcpServer(
   const reg = new ToolRegistry(server, ctx, mode, defaultWaitMsOverride);
   registerStaticTools(reg);
   registerDynamicAgentTools(reg);
-  registerMcpAppResources(server);
+  registerMcpAppResources(server, mode);
   return server;
 }
 
@@ -1253,10 +1528,10 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
   add({
     name: 'anyagent_list_agents',
     title: 'List agents',
-    description: 'List agents by machine with status and tool names.',
+    description: 'List agents by machine with status.',
     inputSchema: JSON_SCHEMA_EMPTY,
     annotations: READ_ONLY,
-    _meta: FLEET_CARD_META,
+    ...(explicitOut ? { _meta: FLEET_CARD_META } : {}),
   });
 
   if (mode === 'compact') {
@@ -1264,58 +1539,60 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
       add({
         name: 'anyagent_run',
         title: 'Run agent',
-        description: 'Run a named agent ("name" or "name@node") on a worker.',
+        description: 'Run agent ("name" or "name@node").',
         inputSchema: JSON_SCHEMA_COMPACT_RUN,
         annotations: RUNS_AGENT,
-        _meta: TASK_CARD_META,
       });
       add({
         name: 'anyagent_route',
         title: 'Route task',
-        description: 'Route task to best online agent by capabilities and load.',
+        description: 'Route task by capabilities and load.',
         inputSchema: JSON_SCHEMA_ROUTE,
         annotations: RUNS_AGENT,
-        _meta: TASK_CARD_META,
       });
     }
     add({
       name: 'anyagent_task',
-      title: 'Task status / cancel',
-      description: scope.readonly ? 'Check status of a task.' : 'Check status or cancel a task.',
+      title: 'Task control',
+      description: scope.readonly ? 'Check task status or diff.' : 'Status, diff, stdin input, or cancel.',
       inputSchema: JSON_SCHEMA_COMPACT_TASK,
       annotations: scope.readonly ? READ_ONLY : CANCELS_TASK,
-      _meta: TASK_CARD_META,
     });
   } else {
     if (!scope.readonly) {
       add({
         name: 'anyagent_route',
-        title: 'Route task to best agent',
-        description: 'Route task to best online agent by capabilities and load.',
+        title: 'Route task',
+        description: 'Route task by capabilities and load.',
         inputSchema: JSON_SCHEMA_ROUTE,
-        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT, _meta: TASK_CARD_META } : {}),
         annotations: RUNS_AGENT,
-        _meta: TASK_CARD_META,
       });
     }
     add({
       name: 'anyagent_task_status',
       title: 'Task status',
-      description: 'Check status and result of a task by ID.',
-      inputSchema: JSON_SCHEMA_TASK_ID,
-      ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+      description: 'Check task status, live output, or diff.',
+      inputSchema: JSON_SCHEMA_TASK_STATUS,
+      ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT, _meta: TASK_CARD_META } : {}),
       annotations: READ_ONLY,
-      _meta: TASK_CARD_META,
     });
     if (!scope.readonly) {
       add({
         name: 'anyagent_task_cancel',
         title: 'Cancel task',
-        description: 'Cancel a queued, pending, or running task.',
+        description: 'Cancel a task.',
         inputSchema: JSON_SCHEMA_TASK_ID,
-        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT } : {}),
+        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT, _meta: TASK_CARD_META } : {}),
         annotations: CANCELS_TASK,
-        _meta: TASK_CARD_META,
+      });
+      add({
+        name: 'anyagent_task_input',
+        title: 'Task input',
+        description: 'Send stdin to a running PTY task.',
+        inputSchema: JSON_SCHEMA_TASK_INPUT,
+        ...(explicitOut ? { outputSchema: JSON_SCHEMA_TASK_OUTPUT, _meta: TASK_CARD_META } : {}),
+        annotations: SENDS_TASK_INPUT,
       });
     }
   }
@@ -1323,8 +1600,8 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
   if (scope.allowContext) {
     add({
       name: 'anyagent_context',
-      title: 'Operator context',
-      description: 'Read operator context notes.',
+      title: 'Context',
+      description: 'Read operator context.',
       inputSchema: JSON_SCHEMA_EMPTY,
       annotations: READ_ONLY,
     });
@@ -1334,7 +1611,7 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
     add({
       name: 'anyagent_orchestrate',
       title: 'Orchestrate',
-      description: 'Multi-model council(+judge), pipeline, or failover.',
+      description: 'Council, pipeline, or failover.',
       inputSchema: JSON_SCHEMA_ORCHESTRATE,
       annotations: RUNS_AGENT,
     });
@@ -1343,8 +1620,8 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
   if (scope.allowContext) {
     add({
       name: 'anyagent_memory',
-      title: 'Memory vault',
-      description: 'Shared local memory (save|search|list|delete).',
+      title: 'Memory',
+      description: 'Shared memory vault.',
       inputSchema: JSON_SCHEMA_MEMORY,
       annotations: scope.readonly ? READ_ONLY : { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
     });
@@ -1371,7 +1648,6 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
             description: `${a.description || name}${caps}`,
             inputSchema: JSON_SCHEMA_AGENT_LEAN,
             annotations: RUNS_AGENT,
-            _meta: TASK_CARD_META,
           });
         } else {
           for (const a of variants) {
@@ -1382,7 +1658,6 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
               description: `${a.description || a.name} (${a.nodeAlias})${caps}`,
               inputSchema: JSON_SCHEMA_AGENT_LEAN,
               annotations: RUNS_AGENT,
-              _meta: TASK_CARD_META,
             });
           }
         }
@@ -1867,7 +2142,8 @@ export function createMcpServer(
         return;
       }
       const p = (parsed && typeof parsed === 'object' ? parsed : {}) as Record<string, unknown>;
-      const mode = String(p.mode ?? 'council');
+      const rawMode = String(p.mode ?? 'council');
+      const mode = rawMode === 'failover' ? 'fallback' : rawMode;
       const prompt = String(p.prompt ?? '').trim();
       if (!prompt) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1887,11 +2163,58 @@ export function createMcpServer(
         privacyMode: typeof p.privacy === 'string' ? (p.privacy as PrivacyShieldMode) : undefined,
         allowAgent,
       };
+      const cwd = typeof p.cwd === 'string' && p.cwd.trim() ? p.cwd.trim() : undefined;
+      const worktree = p.worktree === true;
+      const verifyCmd = Array.isArray(p.verify_cmd)
+        ? p.verify_cmd.map(String)
+        : Array.isArray(p.verifyCmd)
+          ? p.verifyCmd.map(String)
+          : typeof p.verifyCmd === 'string'
+            ? p.verifyCmd
+            : undefined;
+      const basePatch = typeof p.base_patch === 'string'
+        ? p.base_patch
+        : typeof p.basePatch === 'string'
+          ? p.basePatch
+          : undefined;
+      const timeoutMs = typeof p.timeout_ms === 'number'
+        ? p.timeout_ms
+        : typeof p.timeoutMs === 'number'
+          ? p.timeoutMs
+          : undefined;
       const out = mode === 'pipeline'
-        ? await runPipeline({ input: prompt, steps: Array.isArray(p.steps) ? (p.steps as PipelineStepSpec[]) : [], meta })
+        ? await runPipeline({
+            input: prompt,
+            steps: Array.isArray(p.steps) ? (p.steps as PipelineStepSpec[]) : [],
+            timeoutMs,
+            cwd,
+            worktree,
+            verifyCmd,
+            basePatch,
+            meta,
+          })
         : mode === 'fallback'
-          ? await runFallbackChain({ prompt, agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined, meta })
-          : await runCouncil({ prompt, agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined, judge: typeof p.judge === 'string' ? p.judge : undefined, meta });
+          ? await runFallbackChain({
+              prompt,
+              agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined,
+              timeoutMs,
+              cwd,
+              worktree,
+              verifyCmd,
+              basePatch,
+              meta,
+            })
+          : await runCouncil({
+              prompt,
+              agents: Array.isArray(p.agents) ? p.agents.map(String) : undefined,
+              judge: typeof p.judge === 'string' ? p.judge : undefined,
+              timeoutMs,
+              cwd,
+              worktree,
+              verifyCmd,
+              basePatch,
+              meta,
+            });
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       res.end(JSON.stringify(out));
       return;

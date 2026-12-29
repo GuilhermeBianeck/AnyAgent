@@ -28,9 +28,42 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 use tokio::time::timeout;
 
-pub const MAX_WORKTREE_DIFF_BYTES: usize = 128 * 1024;
+pub const MAX_WORKTREE_DIFF_BYTES: usize = 512 * 1024;
 pub const MAX_VERIFY_OUTPUT_BYTES: usize = 4096;
 pub const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 60_000;
+
+pub const ALLOWED_VERIFY_RUNNERS: &[&str] = &[
+    "node", "npm", "npx", "pnpm", "yarn", "bun", "pytest", "python", "python3", "cargo", "go",
+    "make", "ctest",
+];
+
+pub fn validate_caller_verify_cmd(verify_cmd: &[String]) -> Result<Vec<String>, String> {
+    if verify_cmd.is_empty() {
+        return Err("Invalid verifyCmd: expected a non-empty array of strings".into());
+    }
+    if verify_cmd.iter().any(|p| p.contains('\0')) {
+        return Err("Invalid verifyCmd: elements must not contain NUL bytes".into());
+    }
+    let raw_bin = verify_cmd[0].trim();
+    if raw_bin.is_empty() {
+        return Err("Invalid verifyCmd: binary (first element) must be non-empty".into());
+    }
+    if raw_bin.contains('/') || raw_bin.contains('\\') || raw_bin.contains("..") {
+        return Err(format!(
+            "Rejected verifyCmd: \"{raw_bin}\" must be a bare allowlisted test-runner name"
+        ));
+    }
+    let base = raw_bin.strip_suffix(".exe").unwrap_or(raw_bin);
+    if !ALLOWED_VERIFY_RUNNERS.contains(&base) {
+        return Err(format!(
+            "Rejected verifyCmd: \"{raw_bin}\" is not in the safe test-runner allowlist"
+        ));
+    }
+    let mut out = Vec::with_capacity(verify_cmd.len());
+    out.push(raw_bin.to_string());
+    out.extend(verify_cmd[1..].iter().cloned());
+    Ok(out)
+}
 
 fn worktree_admin_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -400,6 +433,73 @@ impl WorktreeSession {
         Ok(session)
     }
 
+    pub fn create_with_patch(
+        base_cwd: &Path,
+        task_id: &str,
+        base_patch: Option<&str>,
+    ) -> Result<Self, String> {
+        let mut session = Self::create(base_cwd, task_id)?;
+        if let Some(patch) = base_patch {
+            if !patch.trim().is_empty() {
+                if let Err(err) = session.apply_base_patch(patch) {
+                    session.cleanup();
+                    return Err(err);
+                }
+            }
+        }
+        Ok(session)
+    }
+
+    pub fn apply_base_patch(&self, base_patch: &str) -> Result<(), String> {
+        if base_patch.trim().is_empty() {
+            return Ok(());
+        }
+        if base_patch.contains('\0') {
+            return Err("Invalid basePatch: contains NUL bytes".into());
+        }
+        if base_patch.len() > MAX_WORKTREE_DIFF_BYTES {
+            return Err(format!(
+                "Invalid basePatch: exceeds {} byte limit",
+                MAX_WORKTREE_DIFF_BYTES
+            ));
+        }
+        let patch_name = format!(".anyagent-base-{}.patch", random_nonce_hex(4));
+        let patch_path = self.worktree_path.join(&patch_name);
+        let mut normalized = base_patch.to_string();
+        if !normalized.ends_with('\n') {
+            normalized.push('\n');
+        }
+        fs::write(&patch_path, normalized.as_bytes())
+            .map_err(|e| format!("Failed to write temporary basePatch file: {e}"))?;
+
+        let clean_env = sanitize_env(None);
+        let apply_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&self.worktree_path)
+            .args(["apply", "--whitespace=nowarn", &patch_name])
+            .env_clear()
+            .envs(&clean_env)
+            .stdin(Stdio::null())
+            .output();
+
+        let _ = fs::remove_file(&patch_path);
+
+        let out = apply_out.map_err(|e| format!("Failed to run git apply for basePatch: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            return Err(format!(
+                "Failed to apply basePatch in isolated worktree: {detail}"
+            ));
+        }
+        Ok(())
+    }
+
     pub fn sandbox_allowed_cwds(&self, base_allowed: Option<&[String]>) -> Vec<String> {
         let mut out = vec![self.worktree_path.to_string_lossy().to_string()];
         if self.worktree_cwd != self.worktree_path {
@@ -456,11 +556,7 @@ impl WorktreeSession {
         .map(|(_, out)| out)
         .unwrap_or_default();
 
-        let diff = cap_utf8_bytes(
-            diff_raw.trim(),
-            MAX_WORKTREE_DIFF_BYTES,
-            Some("\n...[diff truncated at 128 KiB]..."),
-        );
+        let diff = cap_utf8_bytes(diff_raw.trim(), MAX_WORKTREE_DIFF_BYTES, None);
 
         if !diff.is_empty() && changed_files.is_empty() {
             let count = diff.matches("diff --git ").count().max(1);
@@ -853,5 +949,87 @@ mod tests {
         assert_eq!(run_git(mono, &["status", "--porcelain"]).trim(), "");
         let wt_list = run_git(mono, &["worktree", "list"]);
         assert_eq!(wt_list.lines().filter(|l| !l.trim().is_empty()).count(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn base_patch_verify_cmd_allowlist_and_prompt_substitution_work_cleanly() {
+        use crate::drivers::{normalize_pty_initial_context, spawn_exec_task_ext, substitute_prompt_args};
+
+        // 1. {{prompt}} substitution + PTY [Current task] header stripping
+        let (sub_args, did_sub) = substitute_prompt_args(
+            &["-p".to_string(), "{{prompt}}".to_string()],
+            Some("hello $(not_shell)"),
+        );
+        assert!(did_sub);
+        assert_eq!(sub_args, vec!["-p", "hello $(not_shell)"]);
+        assert_eq!(
+            normalize_pty_initial_context("[Current task]\nuser line"),
+            "user line"
+        );
+
+        // 2. Caller verifyCmd allowlist validation
+        assert!(validate_caller_verify_cmd(&["pytest".to_string(), "-q".to_string()]).is_ok());
+        assert!(validate_caller_verify_cmd(&["sh".to_string(), "-c".to_string(), "id".to_string()]).is_err());
+        assert!(validate_caller_verify_cmd(&["./pytest".to_string()]).is_err());
+
+        // 3. basePatch applied inside isolated worktree + uncapped worktreeDiff emitted in result payload
+        let repo_guard = TempDirGuard::new("basepatch");
+        let repo = repo_guard.path();
+        run_git(repo, &["init"]);
+        run_git(repo, &["config", "user.email", "test@anyagent.local"]);
+        run_git(repo, &["config", "user.name", "AnyAgent Rust Test"]);
+        fs::write(repo.join("val.txt"), "base=1\nagent=0\n").unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", "init"]);
+
+        fs::write(repo.join("val.txt"), "base=99\nagent=0\n").unwrap();
+        let dirty_patch = run_git(repo, &["diff", "HEAD"]);
+        run_git(repo, &["checkout", "--", "val.txt"]);
+
+        let agent = make_test_agent(
+            "patch-worker",
+            "grep -q 'base=99' val.txt && printf 'base=99\\nagent=100\\n' > val.txt",
+            repo,
+            "none",
+            None,
+            Some(10_000),
+        );
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<WorkerOutbound>();
+        let (_ctrl_tx, ctrl_rx) = mpsc::unbounded_channel::<TaskControl>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+
+        spawn_exec_task_ext(
+            agent,
+            "task_bp".to_string(),
+            Some("exec_bp".to_string()),
+            None,
+            None,
+            true,
+            None,
+            Some(dirty_patch),
+            tx,
+            ctrl_rx,
+            done_tx,
+        )
+        .expect("spawn_exec_task_ext should succeed");
+
+        let _ = done_rx.await;
+
+        let mut found_wt_diff = String::new();
+        while let Ok(frame) = rx.try_recv() {
+            if let WorkerOutbound::JsonRpc(v) = frame {
+                if v.pointer("/params/type").and_then(|t| t.as_str()) == Some("result") {
+                    found_wt_diff = v
+                        .pointer("/params/payload/worktreeDiff")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                }
+            }
+        }
+        assert!(found_wt_diff.contains("+base=99"), "diff={found_wt_diff}");
+        assert!(found_wt_diff.contains("+agent=100"), "diff={found_wt_diff}");
+        assert_eq!(fs::read_to_string(repo.join("val.txt")).unwrap(), "base=1\nagent=0\n");
     }
 }

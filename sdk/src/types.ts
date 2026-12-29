@@ -109,7 +109,8 @@ export interface SpawnParams {
   toolArgs?: Record<string, unknown>; // v3: structured JSON args for mcp-proxy tools
   cwd?: string; // v3/Phase 2: optional caller working directory (validated against worker allowedCwds)
   worktree?: boolean; // isolated ephemeral git worktree execution + diff capture
-  verifyCmd?: string; // optional label selecting worker-local allowlisted verification command
+  verifyCmd?: string[] | string; // optional allowlisted test-runner verification command (or legacy label)
+  basePatch?: string; // optional unified git diff from caller's dirty workspace applied inside isolated worktree
   interactive?: boolean; // true for TTY-attached sessions (do not send EOF)
 }
 
@@ -151,6 +152,8 @@ export interface ProgressPayload {
 
 export interface ResultPayload {
   text: string; // markdown
+  worktreeDiff?: string; // full uncapped unified git diff (up to 512 KiB)
+  verifyPassed?: boolean; // deterministic verification verdict when verifyCommand/verifyCmd ran
 }
 
 export interface ErrorPayload {
@@ -158,14 +161,22 @@ export interface ErrorPayload {
 }
 
 // Terminal control
+export interface StdinParams {
+  data: string;
+  taskId?: string;
+  executionId?: string;
+}
+
 export interface ResizeParams {
   cols: number;
   rows: number;
   executionId?: string;
+  taskId?: string;
 }
 
 export interface KillParams {
   executionId?: string;
+  taskId?: string;
 }
 
 export interface ExitParams {

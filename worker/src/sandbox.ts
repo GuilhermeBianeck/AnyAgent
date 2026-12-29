@@ -77,22 +77,42 @@ function canonicalizePaths(p: string): string[] {
   }
 }
 
+const CLI_STATE_REL_DIRS = [
+  '.claude',
+  '.codex',
+  '.gemini',
+  '.aider',
+  join('.config', 'goose'),
+] as const;
+
+function isBroadHomeOrRoot(targetPath: string, homeSet: ReadonlySet<string>): boolean {
+  for (const c of canonicalizePaths(targetPath)) {
+    if (c === '/' || homeSet.has(c)) return true;
+  }
+  return false;
+}
+
 /**
  * Generate a macOS Seatbelt (.sb) profile.
  * Canonicalizes paths via realpathSync (macOS Seatbelt evaluates canonical
  * /private/... paths rather than /var or /tmp symlinks).
  * Denies reading well-known credential directories and `.env` files, restricts
- * file writes to allowed working directories + temp dirs, and optionally blocks
- * all network access when `level === 'strict'`.
+ * file writes to allowed working directories + temp dirs + coding CLI state dirs,
+ * NEVER grants broad `(allow file-write* (subpath "$HOME"))` even if `cwd === $HOME`,
+ * and optionally blocks all network access when `level === 'strict'`.
  */
 export function buildMacosSeatbeltProfile(opts: {
   level: SandboxLevel;
   cwd: string;
+  binary?: string;
   allowedCwds?: string[];
+  writePaths?: string[];
   extraDeniedReadPaths?: string[];
   homeDir?: string;
 }): string {
   const home = resolve(opts.homeDir ?? homedir());
+  const homeSet = new Set<string>(['/', ...canonicalizePaths(home)]);
+
   const writePaths = new Set<string>([
     '/tmp',
     '/private/tmp',
@@ -101,8 +121,28 @@ export function buildMacosSeatbeltProfile(opts: {
     '/dev/tty',
     '/dev/zero',
   ]);
-  for (const p of [opts.cwd, tmpdir(), ...(opts.allowedCwds ?? [])]) {
+
+  for (const c of canonicalizePaths(tmpdir())) {
+    if (!homeSet.has(c)) writePaths.add(c);
+  }
+
+  if (isBroadHomeOrRoot(opts.cwd, homeSet)) {
+    console.warn(
+      `[sandbox] Warning: agent cwd (${resolve(opts.cwd)}) equals $HOME; refusing to grant Seatbelt write access to entire $HOME (restricting writes to /tmp and CLI state dirs).`,
+    );
+  } else {
+    for (const c of canonicalizePaths(opts.cwd)) writePaths.add(c);
+  }
+
+  for (const p of [...(opts.allowedCwds ?? []), ...(opts.writePaths ?? [])]) {
+    if (isBroadHomeOrRoot(p, homeSet)) continue;
     for (const c of canonicalizePaths(p)) writePaths.add(c);
+  }
+
+  // Allow coding CLIs (claude, codex, gemini, aider, goose) to write session/auth state
+  // under their dedicated state folders without exposing ~/.zshrc or ~/Library/LaunchAgents.
+  for (const rel of CLI_STATE_REL_DIRS) {
+    for (const c of canonicalizePaths(join(home, rel))) writePaths.add(c);
   }
 
   const denyReadSubpaths = new Set<string>();
@@ -163,8 +203,17 @@ export function buildBwrapArgs(opts: {
     }
   }
 
-  // Bind allowed working directories read-write
-  const rwDirs = new Set<string>([resolve(opts.cwd), ...(opts.allowedCwds ?? []).map(p => resolve(p))]);
+  // Bind allowed working directories read-write (never bind entire $HOME or /)
+  const homeSet = new Set<string>(['/', ...canonicalizePaths(home)]);
+  const rwDirs = new Set<string>();
+  for (const candidate of [resolve(opts.cwd), ...(opts.allowedCwds ?? []).map(p => resolve(p))]) {
+    if (!isBroadHomeOrRoot(candidate, homeSet)) {
+      rwDirs.add(candidate);
+    }
+  }
+  for (const rel of CLI_STATE_REL_DIRS) {
+    rwDirs.add(join(home, rel));
+  }
   for (const dir of rwDirs) {
     if (existsSync(dir)) {
       bwrapArgs.push('--bind', dir, dir);
@@ -322,6 +371,7 @@ export function wrapWithSandbox(params: SandboxWrapParams): SandboxWrapResult {
     const profile = buildMacosSeatbeltProfile({
       level: params.level,
       cwd: params.cwd,
+      binary: params.binary,
       allowedCwds: params.allowedCwds,
       extraDeniedReadPaths: params.extraDeniedReadPaths,
     });
