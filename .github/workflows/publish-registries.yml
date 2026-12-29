@@ -35,9 +35,9 @@ jobs:
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx create --use --name anyagent-reg-builder || docker buildx use anyagent-reg-builder
           docker buildx build --platform linux/amd64,linux/arm64 --push \
-            --label "io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
-            --annotation "index:io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
-            --annotation "manifest:io.modelcontextprotocol.server.name=io.github.guilhermebianeck/anyagent" \
+            --label "io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
+            --annotation "index:io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
+            --annotation "manifest:io.modelcontextprotocol.server.name=io.github.GuilhermeBianeck/anyagent" \
             -t "ghcr.io/${REPO}/hub:${TAG}" \
             -t "ghcr.io/${REPO}/hub:latest" \
             ./hub

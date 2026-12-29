@@ -10,7 +10,7 @@ RUN npm run build
 
 FROM node:22-alpine
 
-LABEL io.modelcontextprotocol.server.name="io.github.guilhermebianeck/anyagent"
+LABEL io.modelcontextprotocol.server.name="io.github.GuilhermeBianeck/anyagent"
 LABEL org.opencontainers.image.source="https://github.com/GuilhermeBianeck/AnyAgent"
 LABEL org.opencontainers.image.licenses="MIT"
 
