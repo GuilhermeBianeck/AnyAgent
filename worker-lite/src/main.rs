@@ -5,6 +5,7 @@ mod config;
 mod drivers;
 mod protocol;
 mod sandbox;
+mod worktree;
 
 use client::{run_worker_loop, RuntimeOptions};
 use config::{load_dotenv, parse_worker_yaml, write_join_env};

@@ -1,8 +1,12 @@
 /**
- * Zero-dependency Cedar-Compatible Policy-as-Code Engine (Phase 5 — P5.2).
+ * Official Cedar Policy-as-Code Engine powered by `@cedar-policy/cedar-wasm`
+ * (Rust-compiled official Cedar authorization engine) (Phase 5 — P5.2).
  *
- * Parses and evaluates deterministic Cedar policy statements with strict
- * Cedar forbid-overrides-permit semantics:
+ * Parses and evaluates full official Cedar policies (`checkParsePolicySet` /
+ * `isAuthorized`) with strict forbid-overrides-permit semantics, entity
+ * hierarchy (`in Role::"..."`, `in Group::"..."`, `in Node::"..."`,
+ * `in Driver::"..."`, `in Sandbox::"..."`), `has`, `like`, `unless`, sets, and
+ * `@require_approval("true")` annotation support:
  *
  *   @id("deny-prod-rm")
  *   forbid (
@@ -24,6 +28,7 @@
  */
 
 import { existsSync, readFileSync } from 'fs';
+import * as cedar from '@cedar-policy/cedar-wasm/nodejs';
 
 export interface CedarEntityRef {
   type: string;
@@ -42,6 +47,8 @@ export interface CedarPolicy {
   principal: CedarScopeMatcher;
   action: CedarScopeMatcher;
   resource: CedarScopeMatcher;
+  rawText?: string;
+  ast?: cedar.PolicyJson;
   whenExpr?: string;
   unlessExpr?: string;
 }
@@ -68,387 +75,389 @@ export interface CedarDecision {
   reason: string;
 }
 
-function stripComments(src: string): string {
-  return src.replace(/\/\/[^\n]*/g, '');
-}
-
-function parseEntityRef(raw: string): CedarEntityRef {
-  const m = raw.trim().match(/^([A-Za-z_][A-Za-z0-9_:]*)::"([^"]*)"$/);
-  if (!m) throw new Error(`Invalid Cedar entity reference: "${raw.trim()}"`);
-  return { type: m[1], id: m[2] };
-}
-
-function parseScopePart(clause: string, expectedVar: 'principal' | 'action' | 'resource'): CedarScopeMatcher {
-  const c = clause.trim();
-  if (c === expectedVar) return { op: 'any' };
-  const eqMatch = c.match(new RegExp(`^${expectedVar}\\s*==\\s*(.+)$`));
-  if (eqMatch) return { op: '==', entity: parseEntityRef(eqMatch[1]) };
-  const inMatch = c.match(new RegExp(`^${expectedVar}\\s+in\\s+(.+)$`));
-  if (inMatch) return { op: 'in', entity: parseEntityRef(inMatch[1]) };
-  throw new Error(`Invalid Cedar ${expectedVar} scope clause: "${c}"`);
-}
-
-function splitTopLevelCommas(s: string): string[] {
-  const parts: string[] = [];
-  let cur = '';
-  let inStr = false;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (ch === '"' && s[i - 1] !== '\\') inStr = !inStr;
-    if (ch === ',' && !inStr) {
-      parts.push(cur.trim());
-      cur = '';
-    } else {
-      cur += ch;
-    }
+function extractEntityRef(uid: cedar.EntityUidJson | undefined): CedarEntityRef | undefined {
+  if (!uid) return undefined;
+  if ('__entity' in uid && uid.__entity) {
+    return { type: uid.__entity.type, id: uid.__entity.id };
   }
-  if (cur.trim()) parts.push(cur.trim());
-  return parts;
+  const direct = uid as cedar.TypeAndId;
+  if (typeof direct.type === 'string' && typeof direct.id === 'string') {
+    return { type: direct.type, id: direct.id };
+  }
+  return undefined;
 }
 
-/** Parse one or more Cedar policies from text (throws on syntax errors — fail closed). */
-export function parseCedarPolicies(source: string): CedarPolicy[] {
-  const clean = stripComments(source).trim();
-  if (!clean) return [];
+function mapConstraintToMatcher(
+  constraint: cedar.PrincipalConstraint | cedar.ActionConstraint | cedar.ResourceConstraint,
+): CedarScopeMatcher {
+  if (constraint.op === 'All') {
+    return { op: 'any' };
+  }
+  if (constraint.op === '==') {
+    if ('entity' in constraint) {
+      return { op: '==', entity: extractEntityRef(constraint.entity) };
+    }
+    return { op: 'any' };
+  }
+  if (constraint.op === 'in') {
+    if ('entity' in constraint) {
+      return { op: 'in', entity: extractEntityRef(constraint.entity) };
+    }
+    if ('entities' in constraint && constraint.entities.length > 0) {
+      return { op: 'in', entity: extractEntityRef(constraint.entities[0]) };
+    }
+    return { op: 'any' };
+  }
+  if (constraint.op === 'is') {
+    if (constraint.in && 'entity' in constraint.in) {
+      return { op: 'in', entity: extractEntityRef(constraint.in.entity) };
+    }
+    return { op: 'any' };
+  }
+  return { op: 'any' };
+}
 
-  // Split statements terminated by `;` outside quotes/braces
+/**
+ * Split a validated Cedar policy set string into individual top-level `;`-terminated
+ * policy statements in exact source order, respecting `"..."` string literals and `//` comments.
+ */
+function splitCedarStatements(source: string): string[] {
   const stmts: string[] = [];
   let cur = '';
   let depth = 0;
   let inStr = false;
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    if (ch === '"' && clean[i - 1] !== '\\') inStr = !inStr;
-    if (!inStr) {
-      if (ch === '{' || ch === '(') depth++;
-      else if (ch === '}' || ch === ')') depth = Math.max(0, depth - 1);
-      else if (ch === ';' && depth === 0) {
-        if (cur.trim()) stmts.push(cur.trim());
-        cur = '';
-        continue;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i];
+    if (inStr) {
+      cur += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        cur += source[++i];
+      } else if (ch === '"') {
+        inStr = false;
       }
+      continue;
     }
+
+    // Skip `// ...` line comments outside string literals
+    if (ch === '/' && source[i + 1] === '/') {
+      while (i < source.length && source[i] !== '\n') i++;
+      cur += '\n';
+      continue;
+    }
+
+    if (ch === '"') {
+      inStr = true;
+      cur += ch;
+      continue;
+    }
+
+    if (ch === '(' || ch === '{' || ch === '[') {
+      depth++;
+      cur += ch;
+      continue;
+    }
+    if (ch === ')' || ch === '}' || ch === ']') {
+      depth = Math.max(0, depth - 1);
+      cur += ch;
+      continue;
+    }
+
+    if (ch === ';' && depth === 0) {
+      const trimmed = cur.trim();
+      if (trimmed) stmts.push(`${trimmed};`);
+      cur = '';
+      continue;
+    }
+
     cur += ch;
   }
-  if (cur.trim()) stmts.push(cur.trim());
 
+  const tail = cur.trim();
+  if (tail) stmts.push(tail);
+  return stmts;
+}
+
+/**
+ * Parse one or more Cedar policies using the official `@cedar-policy/cedar-wasm`
+ * parser (`checkParsePolicySet` + `policyToJson`). Throws on invalid Cedar syntax (fail-closed).
+ */
+export function parseCedarPolicies(source: string): CedarPolicy[] {
+  if (!source || !source.trim()) return [];
+
+  const check = cedar.checkParsePolicySet({ staticPolicies: source });
+  if (check.type === 'failure') {
+    const details = check.errors.map(e => e.message).join('; ');
+    throw new Error(`Invalid Cedar policy syntax: ${details}`);
+  }
+
+  const stmts = splitCedarStatements(source);
+  if (stmts.length === 0) return [];
+
+  const seenIds = new Set<string>();
   return stmts.map((stmt, idx) => {
+    const jsonAns = cedar.policyToJson(stmt);
+    if (jsonAns.type === 'failure') {
+      const details = jsonAns.errors.map(e => e.message).join('; ');
+      throw new Error(`Invalid Cedar policy #${idx + 1}: ${details}`);
+    }
+    const ast = jsonAns.json;
     const annotations: Record<string, string> = {};
-    let rest = stmt;
-    while (rest.startsWith('@')) {
-      const m = rest.match(/^@([A-Za-z_][A-Za-z0-9_]*)\("([^"]*)"\)\s*/);
-      if (!m) throw new Error(`Invalid Cedar annotation near: ${rest.slice(0, 40)}`);
-      annotations[m[1]] = m[2];
-      rest = rest.slice(m[0].length);
+    for (const [k, v] of Object.entries(ast.annotations ?? {})) {
+      annotations[k] = v ?? '';
     }
-
-    const headMatch = rest.match(/^(permit|forbid)\s*\(([\s\S]*?)\)\s*([\s\S]*)$/);
-    if (!headMatch) {
-      throw new Error(`Invalid Cedar policy syntax at policy #${idx + 1}: ${rest.slice(0, 60)}`);
+    const id = annotations.id || `policy_${idx + 1}`;
+    if (seenIds.has(id)) {
+      throw new Error(`Duplicate Cedar policy id "${id}"`);
     }
-    const effect = headMatch[1] as 'permit' | 'forbid';
-    const scopeParts = splitTopLevelCommas(headMatch[2]);
-    if (scopeParts.length !== 3) {
-      throw new Error(`Cedar policy #${idx + 1} must specify (principal, action, resource)`);
-    }
-    const principal = parseScopePart(scopeParts[0], 'principal');
-    const action = parseScopePart(scopeParts[1], 'action');
-    const resource = parseScopePart(scopeParts[2], 'resource');
-
-    let whenExpr: string | undefined;
-    let unlessExpr: string | undefined;
-    const tail = headMatch[3].trim();
-    if (tail) {
-      const whenMatch = tail.match(/\bwhen\s*\{([\s\S]*?)\}/);
-      if (whenMatch) whenExpr = whenMatch[1].trim();
-      const unlessMatch = tail.match(/\bunless\s*\{([\s\S]*?)\}/);
-      if (unlessMatch) unlessExpr = unlessMatch[1].trim();
-      if (!whenMatch && !unlessMatch) {
-        throw new Error(`Unexpected trailing Cedar clause at policy #${idx + 1}: ${tail.slice(0, 40)}`);
-      }
-    }
+    seenIds.add(id);
 
     return {
-      id: annotations.id || `policy_${idx + 1}`,
-      effect,
+      id,
+      effect: ast.effect,
       annotations,
-      principal,
-      action,
-      resource,
-      whenExpr,
-      unlessExpr,
+      principal: mapConstraintToMatcher(ast.principal),
+      action: mapConstraintToMatcher(ast.action),
+      resource: mapConstraintToMatcher(ast.resource),
+      rawText: stmt,
+      ast,
     };
   });
 }
 
-// ---------------------------------------------------------------------------
-// Safe Recursive-Descent Condition Evaluator (zero eval / zero Function)
-// ---------------------------------------------------------------------------
-
-type Tok =
-  | { t: 'op'; v: string }
-  | { t: 'str'; v: string }
-  | { t: 'num'; v: number }
-  | { t: 'bool'; v: boolean }
-  | { t: 'ident'; v: string }
-  | { t: 'punc'; v: string };
-
-function tokenizeExpr(expr: string): Tok[] {
-  const toks: Tok[] = [];
-  let i = 0;
-  while (i < expr.length) {
-    const ch = expr[i];
-    if (/\s/.test(ch)) { i++; continue; }
-    const two = expr.slice(i, i + 2);
-    if (['&&', '||', '==', '!=', '<=', '>='].includes(two)) {
-      toks.push({ t: 'op', v: two });
-      i += 2;
-      continue;
-    }
-    if (['!', '<', '>'].includes(ch)) {
-      toks.push({ t: 'op', v: ch });
-      i++;
-      continue;
-    }
-    if (['(', ')', '[', ']', ','].includes(ch)) {
-      toks.push({ t: 'punc', v: ch });
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      let s = '';
-      i++;
-      while (i < expr.length && expr[i] !== '"') {
-        if (expr[i] === '\\' && i + 1 < expr.length) { s += expr[i + 1]; i += 2; }
-        else { s += expr[i++]; }
-      }
-      i++; // closing quote
-      toks.push({ t: 'str', v: s });
-      continue;
-    }
-    if (/[0-9]/.test(ch) || (ch === '-' && /[0-9]/.test(expr[i + 1] ?? ''))) {
-      let n = ch;
-      i++;
-      while (i < expr.length && /[0-9.]/.test(expr[i])) n += expr[i++];
-      toks.push({ t: 'num', v: Number(n) });
-      continue;
-    }
-    if (/[A-Za-z_]/.test(ch)) {
-      let id = ch;
-      i++;
-      while (i < expr.length && /[A-Za-z0-9_.-]/.test(expr[i])) id += expr[i++];
-      if (id === 'true') toks.push({ t: 'bool', v: true });
-      else if (id === 'false') toks.push({ t: 'bool', v: false });
-      else if (['like', 'in', 'contains'].includes(id)) toks.push({ t: 'op', v: id });
-      else toks.push({ t: 'ident', v: id });
-      continue;
-    }
-    throw new Error(`Unexpected token "${ch}" in Cedar expression`);
-  }
-  return toks;
+function escapeCedarString(s: string): string {
+  return s.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
 }
 
-function globLike(value: string, pattern: string): boolean {
-  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp(`^${escaped}$`, 'i').test(value);
+function synthesizePolicyFromLegacyStruct(pol: CedarPolicy): string {
+  const fmtScope = (v: 'principal' | 'action' | 'resource', m: CedarScopeMatcher): string => {
+    if (m.op === 'any' || !m.entity) return v;
+    return `${v} ${m.op} ${m.entity.type}::"${escapeCedarString(m.entity.id)}"`;
+  };
+  const anns = Object.entries(pol.annotations ?? {})
+    .map(([k, val]) => `@${k}("${escapeCedarString(val)}")`)
+    .join('\n');
+  const whenPart = pol.whenExpr ? ` when { ${pol.whenExpr} }` : '';
+  const unlessPart = pol.unlessExpr ? ` unless { ${pol.unlessExpr} }` : '';
+  return `${anns ? anns + '\n' : ''}${pol.effect} (${fmtScope('principal', pol.principal)}, ${fmtScope('action', pol.action)}, ${fmtScope('resource', pol.resource)})${whenPart}${unlessPart};`;
 }
 
-function resolvePath(path: string, env: Record<string, unknown>): unknown {
-  const parts = path.split('.');
-  let cur: unknown = env;
-  for (const p of parts) {
-    if (cur && typeof cur === 'object' && p in (cur as Record<string, unknown>)) {
-      cur = (cur as Record<string, unknown>)[p];
-    } else {
-      return undefined;
-    }
+function toCedarValue(val: unknown): cedar.CedarValueJson | undefined {
+  if (val === null || val === undefined) return undefined;
+  if (typeof val === 'boolean' || typeof val === 'string') return val;
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return undefined;
+    if (Number.isSafeInteger(val)) return val;
+    return { __extn: { fn: 'decimal', arg: val.toFixed(4) } };
   }
-  return cur;
+  if (Array.isArray(val)) {
+    const out: cedar.CedarValueJson[] = [];
+    for (const item of val) {
+      const converted = toCedarValue(item);
+      if (converted !== undefined) out.push(converted);
+    }
+    return out;
+  }
+  if (typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    if ('__entity' in rec || '__extn' in rec) {
+      return rec as cedar.CedarValueJson;
+    }
+    const out: Record<string, cedar.CedarValueJson> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      const converted = toCedarValue(v);
+      if (converted !== undefined) out[k] = converted;
+    }
+    return out;
+  }
+  return String(val);
 }
 
-function evaluateCondition(expr: string, req: CedarRequest): boolean {
-  const toks = tokenizeExpr(expr);
-  let pos = 0;
-  const env: Record<string, unknown> = {
-    principal: req.principal,
-    action: req.action,
-    resource: req.resource,
-    context: req.context,
-  };
-
-  const peek = () => toks[pos];
-  const next = () => toks[pos++];
-
-  const parseOr = (): unknown => {
-    let left = parseAnd();
-    while (peek()?.t === 'op' && (peek() as { v: string }).v === '||') {
-      next();
-      const right = parseAnd();
-      left = Boolean(left) || Boolean(right);
-    }
-    return left;
-  };
-
-  const parseAnd = (): unknown => {
-    let left = parseUnary();
-    while (peek()?.t === 'op' && (peek() as { v: string }).v === '&&') {
-      next();
-      const right = parseUnary();
-      left = Boolean(left) && Boolean(right);
-    }
-    return left;
-  };
-
-  const parseUnary = (): unknown => {
-    if (peek()?.t === 'op' && (peek() as { v: string }).v === '!') {
-      next();
-      return !Boolean(parseUnary());
-    }
-    return parseComparison();
-  };
-
-  const parseComparison = (): unknown => {
-    const left = parsePrimary();
-    const t = peek();
-    if (t?.t === 'op' && ['==', '!=', '<', '<=', '>', '>=', 'like', 'in', 'contains'].includes(t.v)) {
-      next();
-      const right = parsePrimary();
-      switch (t.v) {
-        case '==': return left === right;
-        case '!=': return left !== right;
-        case '<': return Number(left) < Number(right);
-        case '<=': return Number(left) <= Number(right);
-        case '>': return Number(left) > Number(right);
-        case '>=': return Number(left) >= Number(right);
-        case 'like': return globLike(String(left ?? ''), String(right ?? ''));
-        case 'contains':
-          if (Array.isArray(left)) return left.includes(right);
-          return String(left ?? '').toLowerCase().includes(String(right ?? '').toLowerCase());
-        case 'in':
-          if (Array.isArray(right)) return right.includes(left);
-          return String(right ?? '').includes(String(left ?? ''));
-      }
-    }
-    return left;
-  };
-
-  const parsePrimary = (): unknown => {
-    const t = next();
-    if (!t) return false;
-    if (t.t === 'str' || t.t === 'num' || t.t === 'bool') return t.v;
-    if (t.t === 'ident') return resolvePath(t.v, env);
-    if (t.t === 'punc' && t.v === '(') {
-      const v = parseOr();
-      if (peek()?.t === 'punc' && (peek() as { v: string }).v === ')') next();
-      return v;
-    }
-    if (t.t === 'punc' && t.v === '[') {
-      const arr: unknown[] = [];
-      while (peek() && !(peek()?.t === 'punc' && (peek() as { v: string }).v === ']')) {
-        arr.push(parseOr());
-        if (peek()?.t === 'punc' && (peek() as { v: string }).v === ',') next();
-      }
-      if (peek()?.t === 'punc' && (peek() as { v: string }).v === ']') next();
-      return arr;
-    }
-    return undefined;
-  };
-
-  return Boolean(parseOr());
+function toCedarContext(ctx: Record<string, unknown>): cedar.Context {
+  const out: cedar.Context = {};
+  for (const [k, v] of Object.entries(ctx ?? {})) {
+    const converted = toCedarValue(v);
+    if (converted !== undefined) out[k] = converted;
+  }
+  return out;
 }
 
-function matchesScope(policy: CedarPolicy, req: CedarRequest): boolean {
-  // Principal matcher
-  if (policy.principal.op === '==' && policy.principal.entity) {
-    if (policy.principal.entity.id !== req.principal.id) return false;
-  } else if (policy.principal.op === 'in' && policy.principal.entity) {
-    const { type, id } = policy.principal.entity;
-    if (type === 'Role') {
-      if (req.principal.role !== id) return false;
-    } else if (type === 'Group') {
-      if (!(req.principal.groups ?? []).includes(id)) return false;
-    } else if (req.principal.id !== id) {
-      return false;
+function buildEntitiesForRequest(req: CedarRequest): {
+  principal: cedar.TypeAndId;
+  action: cedar.TypeAndId;
+  resource: cedar.TypeAndId;
+  entities: cedar.Entities;
+} {
+  const entityMap = new Map<string, cedar.EntityJson>();
+  const putEntity = (
+    type: string,
+    id: string,
+    attrs: Record<string, cedar.CedarValueJson>,
+    parents: cedar.TypeAndId[],
+  ) => {
+    const key = `${type}::${id}`;
+    const seenParents = new Set<string>();
+    const dedupedParents: cedar.TypeAndId[] = [];
+    for (const p of parents) {
+      const pk = `${p.type}::${p.id}`;
+      if (pk === key || seenParents.has(pk)) continue;
+      seenParents.add(pk);
+      dedupedParents.push(p);
     }
+    entityMap.set(key, {
+      uid: { type, id },
+      attrs,
+      parents: dedupedParents,
+    });
+  };
+
+  // 1. Principal (`User::"<id>"`) with Role + Group hierarchy
+  const principal: cedar.TypeAndId = { type: 'User', id: req.principal.id };
+  const roleUid: cedar.TypeAndId = { type: 'Role', id: req.principal.role };
+  putEntity('Role', req.principal.role, { id: req.principal.role }, []);
+
+  const groups = (req.principal.groups ?? []).map(g => String(g)).filter(Boolean);
+  const userParents: cedar.TypeAndId[] = [roleUid];
+  for (const g of groups) {
+    putEntity('Group', g, { id: g }, []);
+    userParents.push({ type: 'Group', id: g });
+  }
+  putEntity(
+    'User',
+    req.principal.id,
+    { id: req.principal.id, role: req.principal.role, groups },
+    userParents,
+  );
+
+  // 2. Action (`Action::"<action>"`)
+  const action: cedar.TypeAndId = { type: 'Action', id: req.action };
+  putEntity('Action', req.action, {}, []);
+
+  // 3. Resource (`Agent::"<name>"`) + hierarchy (`Agent::"<name>@<nodeAlias>"`, `Node`, `Driver`, `Sandbox`)
+  const resource: cedar.TypeAndId = { type: 'Agent', id: req.resource.name };
+  const hasAt = req.resource.name.includes('@');
+  const atIdx = req.resource.name.lastIndexOf('@');
+  const baseName = hasAt ? req.resource.name.slice(0, atIdx) : req.resource.name;
+  const effectiveNodeAlias = req.resource.nodeAlias ?? (hasAt ? req.resource.name.slice(atIdx + 1) : undefined);
+
+  const commonResourceParents: cedar.TypeAndId[] = [];
+  const agentAttrs: Record<string, cedar.CedarValueJson> = {
+    name: baseName,
+  };
+  if (effectiveNodeAlias !== undefined) {
+    agentAttrs.nodeAlias = effectiveNodeAlias;
+    putEntity('Node', effectiveNodeAlias, { id: effectiveNodeAlias }, []);
+    commonResourceParents.push({ type: 'Node', id: effectiveNodeAlias });
+  }
+  if (req.resource.driver !== undefined) {
+    agentAttrs.driver = req.resource.driver;
+    putEntity('Driver', req.resource.driver, { id: req.resource.driver }, []);
+    commonResourceParents.push({ type: 'Driver', id: req.resource.driver });
+  }
+  if (req.resource.sandbox !== undefined) {
+    agentAttrs.sandbox = req.resource.sandbox;
+    putEntity('Sandbox', req.resource.sandbox, { id: req.resource.sandbox }, []);
+    commonResourceParents.push({ type: 'Sandbox', id: req.resource.sandbox });
   }
 
-  // Action matcher
-  if (policy.action.op !== 'any' && policy.action.entity) {
-    if (policy.action.entity.id !== req.action) return false;
+  if (effectiveNodeAlias && !hasAt) {
+    const fqId = `${req.resource.name}@${effectiveNodeAlias}`;
+    putEntity('Agent', fqId, { ...agentAttrs, fqn: fqId }, commonResourceParents);
+    putEntity(
+      'Agent',
+      req.resource.name,
+      { ...agentAttrs, fqn: fqId },
+      [{ type: 'Agent', id: fqId }, ...commonResourceParents],
+    );
+  } else if (hasAt && baseName && baseName !== req.resource.name) {
+    putEntity('Agent', baseName, { ...agentAttrs, fqn: req.resource.name }, commonResourceParents);
+    putEntity(
+      'Agent',
+      req.resource.name,
+      { ...agentAttrs, name: req.resource.name, fqn: req.resource.name },
+      [{ type: 'Agent', id: baseName }, ...commonResourceParents],
+    );
+  } else {
+    putEntity('Agent', req.resource.name, agentAttrs, commonResourceParents);
   }
 
-  // Resource matcher
-  if (policy.resource.op === '==' && policy.resource.entity) {
-    const eid = policy.resource.entity.id;
-    const fq = req.resource.nodeAlias ? `${req.resource.name}@${req.resource.nodeAlias}` : req.resource.name;
-    if (eid !== req.resource.name && eid !== fq) return false;
-  } else if (policy.resource.op === 'in' && policy.resource.entity) {
-    const { type, id } = policy.resource.entity;
-    if (type === 'Node') {
-      if (req.resource.nodeAlias !== id) return false;
-    } else if (type === 'Driver') {
-      if (req.resource.driver !== id) return false;
-    } else if (type === 'Sandbox') {
-      if (req.resource.sandbox !== id) return false;
-    } else if (req.resource.name !== id) {
-      return false;
-    }
-  }
-
-  return true;
+  return {
+    principal,
+    action,
+    resource,
+    entities: Array.from(entityMap.values()),
+  };
 }
 
 /**
- * Evaluate parsed Cedar policies against a request using strict forbid-overrides-permit.
+ * Evaluate parsed Cedar policies against a request using the official
+ * `@cedar-policy/cedar-wasm` `isAuthorized` engine (strict forbid-overrides-permit).
  */
 export function evaluateCedarPolicies(policies: CedarPolicy[], req: CedarRequest): CedarDecision {
   if (policies.length === 0) {
     return { decision: 'abstain', matchedPolicyIds: [], reason: 'No Cedar policies loaded' };
   }
 
-  const forbids: CedarPolicy[] = [];
-  const permits: CedarPolicy[] = [];
-  const approvals: CedarPolicy[] = [];
-
+  const staticPolicies: Record<string, cedar.Policy> = {};
+  const byId = new Map<string, CedarPolicy>();
   for (const pol of policies) {
-    if (!matchesScope(pol, req)) continue;
-    if (pol.whenExpr && !evaluateCondition(pol.whenExpr, req)) continue;
-    if (pol.unlessExpr && evaluateCondition(pol.unlessExpr, req)) continue;
-
-    if (pol.effect === 'forbid') {
-      forbids.push(pol);
-    } else if (pol.annotations.require_approval === 'true') {
-      approvals.push(pol);
-    } else {
-      permits.push(pol);
-    }
+    byId.set(pol.id, pol);
+    staticPolicies[pol.id] = pol.ast ?? pol.rawText ?? synthesizePolicyFromLegacyStruct(pol);
   }
 
-  if (forbids.length > 0) {
+  const { principal, action, resource, entities } = buildEntitiesForRequest(req);
+  const context = toCedarContext(req.context);
+
+  const ans = cedar.isAuthorized({
+    principal,
+    action,
+    resource,
+    context,
+    policies: { staticPolicies },
+    entities,
+  });
+
+  if (ans.type === 'failure') {
+    const details = ans.errors.map(e => e.message).join('; ');
     return {
       decision: 'forbid',
-      matchedPolicyIds: forbids.map(p => p.id),
-      reason: `Forbidden by Cedar policy [${forbids.map(p => p.id).join(', ')}]`,
+      matchedPolicyIds: [],
+      reason: `Cedar authorization failure: ${details}`,
     };
   }
-  if (approvals.length > 0) {
+
+  const { decision, diagnostics } = ans.response;
+  const determiningIds = diagnostics.reason;
+
+  if (decision === 'deny') {
+    if (determiningIds.length > 0) {
+      return {
+        decision: 'forbid',
+        matchedPolicyIds: determiningIds,
+        reason: `Forbidden by Cedar policy [${determiningIds.join(', ')}]`,
+      };
+    }
+    return {
+      decision: 'abstain',
+      matchedPolicyIds: [],
+      reason: 'No matching Cedar policy',
+    };
+  }
+
+  // `decision === 'allow'` (guaranteed no matching `forbid` policy in official Cedar)
+  const approvalIds = determiningIds.filter(id => byId.get(id)?.annotations?.require_approval === 'true');
+  if (approvalIds.length > 0) {
     return {
       decision: 'require_approval',
-      matchedPolicyIds: approvals.map(p => p.id),
-      reason: `Approval required by Cedar policy [${approvals.map(p => p.id).join(', ')}]`,
+      matchedPolicyIds: approvalIds,
+      reason: `Approval required by Cedar policy [${approvalIds.join(', ')}]`,
     };
   }
-  if (permits.length > 0) {
-    return {
-      decision: 'permit',
-      matchedPolicyIds: permits.map(p => p.id),
-      reason: `Permitted by Cedar policy [${permits.map(p => p.id).join(', ')}]`,
-    };
-  }
+
   return {
-    decision: 'abstain',
-    matchedPolicyIds: [],
-    reason: 'No matching Cedar policy',
+    decision: 'permit',
+    matchedPolicyIds: determiningIds,
+    reason: `Permitted by Cedar policy [${determiningIds.join(', ')}]`,
   };
 }
 
@@ -464,11 +473,11 @@ export function initCedarFromEnv(): void {
   if (!filePath || !existsSync(filePath)) return;
   const src = readFileSync(filePath, 'utf-8');
   setCedarPolicySource(src);
-  console.log(`[cedar] Loaded ${activeCedarPolicies.length} Cedar policy statement(s) from ${filePath}`);
+  console.log(`[cedar] Loaded ${activeCedarPolicies.length} Cedar policy statement(s) from ${filePath} (engine v${cedar.getCedarVersion()})`);
 }
 
 export function setCedarPolicySource(source: string): CedarPolicy[] {
-  const parsed = parseCedarPolicies(source); // validates fail-closed before replacing
+  const parsed = parseCedarPolicies(source); // validates fail-closed via official checkParsePolicySet before replacing
   activeCedarSource = source;
   activeCedarPolicies = parsed;
   return parsed;

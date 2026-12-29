@@ -15,6 +15,7 @@
     "test": "node --no-warnings=ExperimentalWarning --import tsx --test --test-reporter=spec test/*.test.ts"
   },
   "dependencies": {
+    "@cedar-policy/cedar-wasm": "^4.16.0",
     "@modelcontextprotocol/node": "^2.1.2",
     "@modelcontextprotocol/server": "^2.4.0",
     "dotenv": "^16.4.5",

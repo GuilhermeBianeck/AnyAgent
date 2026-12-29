@@ -46,9 +46,9 @@ import {
   CONSOLE_HTML, CONSOLE_CSS, CONSOLE_JS, CONSOLE_MANIFEST, CONSOLE_SW_JS, CONSOLE_ICON_SVG,
 } from './console-ui.js';
 import {
-  completeOidcCallback, getAllRbacRoles, getOidcConfig, getSamlConfig,
+  completeOidcCallback, getAllRbacRoles, getOidcConfig,
   hasRequiredRole, isValidRole, removePrincipalRole, setPrincipalRole,
-  startOidcAuthorization, verifySamlResponse, type RbacRole,
+  startOidcAuthorization, type RbacRole,
 } from './enterprise-auth.js';
 import { evaluateActiveCedar, getCedarPolicySource, setCedarPolicySource } from './cedar.js';
 import { getTelemetrySnapshot, renderPrometheusMetrics } from './otel.js';
@@ -381,7 +381,7 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
-      // --- Enterprise SSO: Opt-in OIDC (PKCE S256) & SAML 2.0 ACS (Phase 5 — P5.2) ---
+      // --- Enterprise SSO: Opt-in OIDC (PKCE S256 + JWKS) (Phase 5 — P5.2) ---
       if (method === 'GET' && pathname === '/auth/oidc/login') {
         const oidc = getOidcConfig();
         if (!oidc) { sendJson(res, 404, { error: 'OIDC SSO is not configured' }); return; }
@@ -409,48 +409,6 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
         return;
       }
 
-      if (method === 'POST' && pathname === '/auth/saml/acs') {
-        const saml = getSamlConfig();
-        if (!saml) { sendJson(res, 404, { error: 'SAML 2.0 SSO is not configured' }); return; }
-        const rl = consoleAuthFailLimiter.isBlocked(clientIp);
-        if (rl.blocked) {
-          sendJson(res, 429, { error: 'Too many failed SAML attempts', retryAfterSec: rl.retryAfterSec }, { 'Retry-After': String(rl.retryAfterSec) }, useTls);
-          return;
-        }
-        const chunks: Buffer[] = [];
-        let total = 0;
-        for await (const c of req) {
-          const b = Buffer.isBuffer(c) ? c : Buffer.from(c as Uint8Array);
-          total += b.length;
-          if (total > MAX_BODY_BYTES) throw new Error('Body too large');
-          chunks.push(b);
-        }
-        const rawBody = Buffer.concat(chunks).toString('utf-8');
-        let samlResponse = '';
-        if (req.headers['content-type']?.includes('application/json')) {
-          samlResponse = String((JSON.parse(rawBody || '{}') as Record<string, unknown>).SAMLResponse ?? '');
-        } else {
-          samlResponse = new URLSearchParams(rawBody).get('SAMLResponse') ?? '';
-        }
-        if (!samlResponse) { sendJson(res, 400, { error: 'Missing SAMLResponse' }); return; }
-        let verified;
-        try {
-          verified = verifySamlResponse(samlResponse, saml);
-        } catch (err) {
-          consoleAuthFailLimiter.record(clientIp);
-          throw err;
-        }
-        const session = createConsoleSession(verified.principal, 'saml', true, verified.role);
-        sendJson(
-          res,
-          200,
-          { ok: true, principal: session.principal },
-          { 'Set-Cookie': buildSessionCookie(session.rawSessionId, useTls) },
-          useTls,
-        );
-        return;
-      }
-
       if (method === 'GET' && pathname === '/api/auth/me') {
         const principal = resolveConsoleSession(req);
         sendJson(res, 200, {
@@ -467,7 +425,6 @@ export async function startConsoleServer(opts: ConsoleServerOptions = {}): Promi
           requireStepUp: isStepUpRequired(),
           tailscaleTrusted: isTailscaleProxyTrusted(),
           oidcEnabled: Boolean(getOidcConfig()),
-          samlEnabled: Boolean(getSamlConfig()),
         });
         return;
       }

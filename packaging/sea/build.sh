@@ -101,7 +101,20 @@ echo -e "${DIM}bundling with esbuild...${NC}"
 (cd "$REPO_ROOT/cli" && node bundle.mjs)
 
 # --- 3. build SEA blob -------------------------------------------------------
-# Write a platform-specific sea-config with the pty.node asset path injected.
+# Locate cedar_wasm_bg.wasm copied by bundle.mjs (with node_modules fallback)
+if [ -f "$SCRIPT_DIR/build/cedar_wasm_bg.wasm" ]; then
+  CEDAR_WASM_ABS="$SCRIPT_DIR/build/cedar_wasm_bg.wasm"
+elif [ -f "$REPO_ROOT/cli/node_modules/@cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm" ]; then
+  CEDAR_WASM_ABS="$REPO_ROOT/cli/node_modules/@cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm"
+elif [ -f "$REPO_ROOT/hub/node_modules/@cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm" ]; then
+  CEDAR_WASM_ABS="$REPO_ROOT/hub/node_modules/@cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm"
+else
+  echo "cedar_wasm_bg.wasm missing. Run 'cd cli && npm ci' and 'cd hub && npm ci'." >&2
+  exit 1
+fi
+echo -e "${GREEN}✓${NC} cedar_wasm_bg.wasm: ${DIM}$CEDAR_WASM_ABS${NC}"
+
+# Write a platform-specific sea-config with pty.node, spawn-helper, and cedar_wasm_bg.wasm assets injected.
 # We keep the tracked sea-config.json minimal; this generated file lives in
 # build/ and is gitignored.
 GEN_CONFIG="$SCRIPT_DIR/build/sea-config.generated.json"
@@ -114,7 +127,8 @@ cat > "$GEN_CONFIG" <<EOF
   "useCodeCache": true,
   "assets": {
     "pty.node": "$PTY_PREBUILD_ABS",
-    "spawn-helper": "$SPAWN_HELPER_ABS"
+    "spawn-helper": "$SPAWN_HELPER_ABS",
+    "cedar_wasm_bg.wasm": "$CEDAR_WASM_ABS"
   }
 }
 EOF

@@ -20,7 +20,7 @@
 import esbuild from 'esbuild';
 import { fileURLToPath } from 'url';
 import { dirname, join, resolve } from 'path';
-import { readFileSync, mkdirSync, existsSync } from 'fs';
+import { readFileSync, mkdirSync, existsSync, copyFileSync } from 'fs';
 
 // This script lives in cli/ so `import esbuild from 'esbuild'` resolves against
 // cli/node_modules. The output still goes to packaging/sea/build/ so the SEA
@@ -63,6 +63,48 @@ const nodePtyUtilsPath = (() => {
 })();
 console.log(`[bundle] shim target: ${nodePtyUtilsPath}`);
 console.log(`[bundle] shim source: ${shimPath}`);
+
+// Locate official @cedar-policy/cedar-wasm binary so we can:
+//   1. Copy cedar_wasm_bg.wasm alongside packaging/sea/build/main.cjs for direct `node main.cjs` execution.
+//   2. Embed cedar_wasm_bg.wasm as a Node 22 SEA raw asset (`getRawAsset('cedar_wasm_bg.wasm')`).
+const cedarWasmBinaryPath = (() => {
+  const candidates = [
+    join(repoRoot, 'cli', 'node_modules', '@cedar-policy', 'cedar-wasm', 'nodejs', 'cedar_wasm_bg.wasm'),
+    join(repoRoot, 'hub', 'node_modules', '@cedar-policy', 'cedar-wasm', 'nodejs', 'cedar_wasm_bg.wasm'),
+    join(repoRoot, 'node_modules', '@cedar-policy', 'cedar-wasm', 'nodejs', 'cedar_wasm_bg.wasm'),
+  ];
+  for (const c of candidates) if (existsSync(c)) return c;
+  throw new Error('[bundle] Cannot find @cedar-policy/cedar-wasm/nodejs/cedar_wasm_bg.wasm — run `npm ci` in cli/ and hub/');
+})();
+const cedarWasmOutPath = join(outDir, 'cedar_wasm_bg.wasm');
+copyFileSync(cedarWasmBinaryPath, cedarWasmOutPath);
+console.log(`[bundle] copied cedar_wasm_bg.wasm → ${cedarWasmOutPath}`);
+
+const cedarWasmShimPlugin = {
+  name: 'cedar-wasm-sea-shim',
+  setup(build) {
+    build.onLoad({ filter: /@cedar-policy[/\\]cedar-wasm[/\\]nodejs[/\\]cedar_wasm\.js$/ }, async (args) => {
+      const normalized = readFileSync(args.path, 'utf-8').replace(/\r\n/g, '\n');
+      const needle = "const wasmPath = `${__dirname}/cedar_wasm_bg.wasm`;\nconst wasmBytes = require('fs').readFileSync(wasmPath);";
+      if (!normalized.includes(needle)) {
+        throw new Error(`[bundle] Unexpected @cedar-policy/cedar-wasm loader layout in ${args.path}`);
+      }
+      const replacement = `const wasmBytes = (() => {
+  try {
+    const sea = require('node:sea');
+    if (sea && typeof sea.isSea === 'function' && sea.isSea()) {
+      return Buffer.from(sea.getRawAsset('cedar_wasm_bg.wasm'));
+    }
+  } catch {}
+  return require('fs').readFileSync(require('path').join(__dirname, 'cedar_wasm_bg.wasm'));
+})();`;
+      return {
+        contents: normalized.replace(needle, replacement),
+        loader: 'js',
+      };
+    });
+  },
+};
 
 const nodePtyShimPlugin = {
   name: 'node-pty-shim',
@@ -114,7 +156,7 @@ await esbuild.build({
     // Injected into cli/src/main.ts
     __ANYAGENT_VERSION__: JSON.stringify(version),
   },
-  plugins: [nodePtyShimPlugin],
+  plugins: [nodePtyShimPlugin, cedarWasmShimPlugin],
   // SEA wants a single file — don't split
   splitting: false,
   // Slight win: strip legal comments (license text) from transitive deps

@@ -6,6 +6,7 @@
 
 use crate::config::{LocalAgentConfig, McpProxyConfig, McpProxyEntry, resolve_validated_cwd};
 use crate::sandbox::wrap_with_sandbox;
+use crate::worktree::{format_worktree_report, WorktreeSession};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::env;
@@ -118,23 +119,54 @@ fn cap_head_tail(s: &str) -> String {
 // Driver 1: `exec`
 // ---------------------------------------------------------------------------
 
+async fn kill_child_tree(child: &mut Child, pid: Option<u32>) {
+    #[cfg(unix)]
+    if let Some(p) = pid {
+        if p > 1 {
+            unsafe {
+                let _ = libc::kill(-(p as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+}
+
 pub fn spawn_exec_task(
     agent: LocalAgentConfig,
     task_id: String,
     execution_id: Option<String>,
     context: Option<String>,
     requested_cwd: Option<String>,
+    requested_worktree: bool,
     tx: mpsc::UnboundedSender<WorkerOutbound>,
     mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
     on_done: oneshot::Sender<()>,
 ) -> Result<Option<u32>, String> {
-    let cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let base_cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let use_worktree = requested_worktree || agent.worktree.unwrap_or(false);
+    let mut wt_session = if use_worktree {
+        Some(WorktreeSession::create(&base_cwd, &task_id)?)
+    } else {
+        None
+    };
+
+    let cwd = wt_session
+        .as_ref()
+        .map(|wt| wt.worktree_cwd.clone())
+        .unwrap_or(base_cwd);
+
+    let wt_allowed = wt_session
+        .as_ref()
+        .map(|wt| wt.sandbox_allowed_cwds(agent.allowed_cwds.as_deref()));
+    let effective_allowed = wt_allowed.as_deref().or(agent.allowed_cwds.as_deref());
+
     let wrapped = wrap_with_sandbox(
         &agent.binary,
         &agent.args,
         &agent.sandbox,
         &cwd,
-        agent.allowed_cwds.as_deref(),
+        effective_allowed,
         agent.container.as_ref(),
     )?;
 
@@ -146,6 +178,8 @@ pub fn spawn_exec_task(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    #[cfg(unix)]
+    cmd.process_group(0);
 
     let mut child = cmd
         .spawn()
@@ -217,15 +251,17 @@ pub fn spawn_exec_task(
         });
 
         let mut killed = false;
+        let mut timed_out = false;
         let exit_code: i32 = loop {
             tokio::select! {
                 status = child.wait() => {
-                    break status.ok().and_then(|s| s.code()).unwrap_or(if killed { 137 } else { 1 });
+                    break status.ok().and_then(|s| s.code()).unwrap_or(if timed_out { 124 } else if killed { 137 } else { 1 });
                 }
                 ctrl = ctrl_rx.recv() => {
                     if let Some(TaskControl::Kill) = ctrl {
                         killed = true;
-                        let _ = child.kill().await;
+                        kill_child_tree(&mut child, pid).await;
+                        break 137;
                     }
                 }
                 _ = async {
@@ -235,7 +271,9 @@ pub fn spawn_exec_task(
                     }
                 } => {
                     killed = true;
-                    let _ = child.kill().await;
+                    timed_out = true;
+                    kill_child_tree(&mut child, pid).await;
+                    break 124;
                 }
             }
         };
@@ -246,7 +284,55 @@ pub fn spawn_exec_task(
         let out_str = stdout_buf.lock().await.trim().to_string();
         let err_str = stderr_buf.lock().await.trim().to_string();
 
-        if exit_code == 0 {
+        let mut final_exit = exit_code;
+        if let Some(mut wt) = wt_session.take() {
+            if !killed && exit_code == 0 {
+                let primary = if !out_str.is_empty() {
+                    out_str.as_str()
+                } else {
+                    err_str.as_str()
+                };
+                let outcome = wt
+                    .capture_diff_and_verify(
+                        agent.verify_command.as_deref(),
+                        agent.env_allowlist.as_deref(),
+                    )
+                    .await;
+                let report = format_worktree_report(primary, &outcome);
+                wt.cleanup();
+
+                if let Some(ref v) = outcome.verified {
+                    if !v.passed {
+                        final_exit = if v.exit_code != 0 { v.exit_code } else { 1 };
+                        let msg = format!("Exit {final_exit}: {}", cap_head_tail(&report));
+                        send_output(
+                            &tx,
+                            &task_id,
+                            execution_id.as_deref(),
+                            "error",
+                            json!({ "message": msg }),
+                        );
+                        send_exit(&tx, Some(&task_id), execution_id.as_deref(), final_exit);
+                        let _ = on_done.send(());
+                        return;
+                    }
+                }
+
+                send_output(
+                    &tx,
+                    &task_id,
+                    execution_id.as_deref(),
+                    "result",
+                    json!({ "text": cap_head_tail(&report) }),
+                );
+                send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+                let _ = on_done.send(());
+                return;
+            }
+            wt.cleanup();
+        }
+
+        if final_exit == 0 {
             let text = if !out_str.is_empty() {
                 cap_head_tail(&out_str)
             } else {
@@ -254,18 +340,23 @@ pub fn spawn_exec_task(
             };
             send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": text }));
         } else {
-            let msg = if killed {
+            let msg = if timed_out {
+                format!(
+                    "Process timed out after {}ms",
+                    timeout_ms.unwrap_or_default()
+                )
+            } else if killed {
                 "Task killed or timed out".to_string()
             } else if !err_str.is_empty() {
                 cap_head_tail(&err_str)
             } else if !out_str.is_empty() {
                 cap_head_tail(&out_str)
             } else {
-                format!("Process exited with code {exit_code}")
+                format!("Process exited with code {final_exit}")
             };
             send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": msg }));
         }
-        send_exit(&tx, Some(&task_id), execution_id.as_deref(), exit_code);
+        send_exit(&tx, Some(&task_id), execution_id.as_deref(), final_exit);
         let _ = on_done.send(());
     });
 
@@ -283,6 +374,7 @@ pub fn spawn_pty_task(
     execution_id: Option<String>,
     context: Option<String>,
     requested_cwd: Option<String>,
+    requested_worktree: bool,
     tx: mpsc::UnboundedSender<WorkerOutbound>,
     mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
     on_done: oneshot::Sender<()>,
@@ -290,7 +382,17 @@ pub fn spawn_pty_task(
     use std::os::fd::FromRawFd;
     use std::os::unix::process::CommandExt;
 
-    let cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let base_cwd = resolve_validated_cwd(&agent, requested_cwd.as_deref())?;
+    let use_worktree = requested_worktree || agent.worktree.unwrap_or(false);
+    let mut wt_session = if use_worktree {
+        Some(WorktreeSession::create(&base_cwd, &task_id)?)
+    } else {
+        None
+    };
+    let cwd = wt_session
+        .as_ref()
+        .map(|wt| wt.worktree_cwd.clone())
+        .unwrap_or(base_cwd);
     let mut master_fd: libc::c_int = -1;
     let mut slave_fd: libc::c_int = -1;
     let mut ws = libc::winsize {
@@ -397,15 +499,18 @@ pub fn spawn_pty_task(
     });
 
     tokio::spawn(async move {
+        let mut killed = false;
         let exit_code = loop {
             tokio::select! {
                 status = child.wait() => {
-                    break status.ok().and_then(|s| s.code()).unwrap_or(1);
+                    break status.ok().and_then(|s| s.code()).unwrap_or(if killed { 137 } else { 1 });
                 }
                 ctrl = ctrl_rx.recv() => {
                     match ctrl {
                         Some(TaskControl::Kill) => {
-                            let _ = child.kill().await;
+                            killed = true;
+                            kill_child_tree(&mut child, pid).await;
+                            break 137;
                         }
                         Some(TaskControl::Stdin(data)) => {
                             unsafe {
@@ -431,12 +536,55 @@ pub fn spawn_pty_task(
         unsafe { libc::close(master_fd) };
         let acc = read_handle.await.unwrap_or_default();
         *cap_clone.lock().await = acc.clone();
-        if exit_code == 0 {
+
+        let mut final_exit = exit_code;
+        if let Some(mut wt) = wt_session.take() {
+            if !killed && exit_code == 0 {
+                let outcome = wt
+                    .capture_diff_and_verify(
+                        agent.verify_command.as_deref(),
+                        agent.env_allowlist.as_deref(),
+                    )
+                    .await;
+                let report = format_worktree_report(acc.trim(), &outcome);
+                wt.cleanup();
+
+                if let Some(ref v) = outcome.verified {
+                    if !v.passed {
+                        final_exit = if v.exit_code != 0 { v.exit_code } else { 1 };
+                        send_output(
+                            &tx,
+                            &task_id,
+                            execution_id.as_deref(),
+                            "error",
+                            json!({ "message": format!("Exit {final_exit}: {}", cap_head_tail(&report)) }),
+                        );
+                        send_exit(&tx, Some(&task_id), execution_id.as_deref(), final_exit);
+                        let _ = on_done.send(());
+                        return;
+                    }
+                }
+
+                send_output(
+                    &tx,
+                    &task_id,
+                    execution_id.as_deref(),
+                    "result",
+                    json!({ "text": cap_head_tail(&report) }),
+                );
+                send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+                let _ = on_done.send(());
+                return;
+            }
+            wt.cleanup();
+        }
+
+        if final_exit == 0 {
             send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(acc.trim()) }));
         } else {
-            send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": format!("PTY exited with code {exit_code}") }));
+            send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": format!("PTY exited with code {final_exit}") }));
         }
-        send_exit(&tx, Some(&task_id), execution_id.as_deref(), exit_code);
+        send_exit(&tx, Some(&task_id), execution_id.as_deref(), final_exit);
         let _ = on_done.send(());
     });
 
@@ -450,11 +598,12 @@ pub fn spawn_pty_task(
     execution_id: Option<String>,
     context: Option<String>,
     requested_cwd: Option<String>,
+    requested_worktree: bool,
     tx: mpsc::UnboundedSender<WorkerOutbound>,
     ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
     on_done: oneshot::Sender<()>,
 ) -> Result<Option<u32>, String> {
-    spawn_exec_task(agent, task_id, execution_id, context, requested_cwd, tx, ctrl_rx, on_done)
+    spawn_exec_task(agent, task_id, execution_id, context, requested_cwd, requested_worktree, tx, ctrl_rx, on_done)
 }
 
 // ---------------------------------------------------------------------------
@@ -735,6 +884,8 @@ impl McpProxyManager {
                     cwd: None,
                     allowed_cwds: None,
                     env_allowlist: None,
+                    worktree: None,
+                    verify_command: None,
                     http: None,
                     mcp: Some(entry.config.clone()),
                     input_schema: schema,

@@ -82,6 +82,11 @@ async function main(): Promise<number> {
       return await runRecipes(rest);
     }
 
+    case 'demo-security': {
+      const { runDemoSecurity } = await import('./commands/demo-security.js');
+      return await runDemoSecurity(rest);
+    }
+
     case 'version':
     case '--version':
     case '-v':
@@ -124,6 +129,7 @@ COMMANDS
   doctor               Check a worker .env / anyagent.yaml + OS sandbox
   service              Install/uninstall/inspect SEA-aware launchd or systemd service
   recipes              List, inspect, verify, or apply signed worker recipes
+  demo-security        Run offline <1s live self-test of AnyAgent's 3 Zero-Trust engines
   version              Print version
   help                 Show this help
 

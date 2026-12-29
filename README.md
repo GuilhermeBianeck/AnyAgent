@@ -1,7 +1,7 @@
 <h1 align="center">AnyAgent</h1>
 
 <p align="center">
-  <strong>The simplest way to make your agents work together as MCP tools.</strong>
+  <strong>Self-hosted Zero-Trust fabric for multi-machine AI agents &amp; MCP tools.</strong>
 </p>
 
 <p align="center">
@@ -16,13 +16,14 @@
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
   <img src="https://img.shields.io/badge/node-%3E%3D22.5-brightgreen" alt="Node.js" />
+  <img src="https://img.shields.io/badge/rust-worker--lite%20%3C3MB-DEA584" alt="Rust Worker-Lite" />
   <img src="https://img.shields.io/badge/MCP-compatible-purple" alt="MCP" />
-  <img src="https://img.shields.io/badge/self--hosted-privacy--first-orange" alt="Self-hosted" />
+  <img src="https://img.shields.io/badge/self--hosted-zero--trust-orange" alt="Self-hosted Zero-Trust" />
 </p>
 
 ---
 
-Run agents on your machines — Claude Code, local LLMs, shell scripts, anything. AnyAgent connects them all to a single hub and exposes each one as an MCP tool that Claude Code, Cursor, or any MCP client can call. Manage the fleet from your terminal or Telegram.
+Bridge your heterogeneous private hardware — **Mac (Apple Silicon) + Linux GPU + Edge Rust workers (`< 3 MB` RSS)** — into one governed MCP & A2A fabric with an active **MCP Tool-Poisoning Firewall**, **Reversible RAM-Only Privacy Vault**, **Verified Git-Worktree Councils**, **official `@cedar-policy/cedar-wasm` policy-as-code**, and **Ed25519 Execution Receipts**. Expose Claude Code, Codex, local Ollama/vLLM, and scripts across all your machines as Zero-Trust MCP tools — 100% MIT Open Source, zero cloud lock-in.
 
 ```
  Claude Code ─── MCP ───→  AnyAgent Hub  ←── WebSocket ──── Workers
@@ -40,8 +41,8 @@ Run agents on your machines — Claude Code, local LLMs, shell scripts, anything
 | **1. Ed25519 Verifiable Execution Receipts** | Standard logs can be altered and don't prove which pinned binary/policy ran | Every task dispatch, denial, and completion appends an **Ed25519-signed hash-chained receipt** (`prevHash → receiptHash`) committing `intentSha256`, pinned `agentDefinitionHash`, policy decision, and `outputSha256` — verifiable offline via `/.well-known/jwks.json` & `anyagent ctl receipts verify`. |
 | **2. MCP Tool-Poisoning & Indirect Prompt Injection Firewall** | AI clients trust MCP tool descriptions and inter-agent outputs blindly | Scans raw worker/`mcp-proxy` tool metadata for Unicode Tag/Bidi smuggling & `<IMPORTANT>` hijacks (**auto-quarantining** poisoned tools before any client sees them), wraps pipeline handoffs in cryptographic nonce boundaries (`<untrusted_agent_data nonce="...">`), and halts injected handoffs fail-closed. |
 | **3. Reversible RAM-Only Privacy Vault** | Cloud apps see raw secrets; naive `[REDACTED]` breaks generated code | `PRIVACY_SHIELD=pseudonymize` replaces secrets with ephemeral RAM-only `__AA_VAULT_*__` tokens before hitting cloud models and **rehydrates returned code locally** (or forces `local_only` to Ollama/vLLM / `block` fail-closed). |
-| **4. Verified Git-Worktree Diff Council** | Parallel agents collide on files; prose councils don't verify code | Runs parallel agents (Claude, Codex, local Ollama) in isolated ephemeral `git worktree add --detach` sandboxes, captures real unified `git diff HEAD`, runs worker-allowlisted `verifyCommand` (`shell: false`), and ranks candidates by **passing tests** while keeping your repo spotless. |
-| **5. Zero-Trust Multi-Machine Physical Fabric (`< 3 MB` Rust + Node + Python)** | Cloud/IDE tools live in one host or vendor cloud | Bridges Mac (Xcode/Apple Silicon) + Linux RTX GPU (Ollama/vLLM/ComfyUI) + Raspberry Pi (`anyagent-worker-lite` **`3 MB` RSS**) + VPS with mutual Ed25519 auth, OS/OCI container sandboxes, Cedar policy-as-code, cross-harness 429 failover, local SQLite Memory Vault, and Zero-Knowledge Blind E2E Relay. |
+| **4. Verified Git-Worktree Diff Council** | Parallel agents collide on files; prose councils don't verify code | Both Node workers and `< 3 MB` Rust `anyagent-worker-lite` run parallel agents (Claude, Codex, local Ollama) in isolated ephemeral `git worktree add --detach` sandboxes, capture real unified `git diff HEAD`, run worker-allowlisted `verifyCommand` (`shell: false`), and rank candidates by **passing tests** while keeping your repo spotless. |
+| **5. Zero-Trust Multi-Machine Physical Fabric (`< 3 MB` Rust + Node + Python)** | Cloud/IDE tools live in one host or vendor cloud | Bridges Mac (Xcode/Apple Silicon) + Linux RTX GPU (Ollama/vLLM/ComfyUI) + Raspberry Pi (`anyagent-worker-lite` **`< 3 MB` RSS**) + VPS with mutual Ed25519 auth, OS/OCI container sandboxes, official `@cedar-policy/cedar-wasm` policy-as-code, OIDC + PKCE (`S256`) + JWKS SSO, cross-harness 429 failover, local SQLite Memory Vault, and Zero-Knowledge Blind E2E Relay. |
 
 ---
 
@@ -64,6 +65,7 @@ Run agents on your machines — Claude Code, local LLMs, shell scripts, anything
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/GuilhermeBianeck/AnyAgent/main/packaging/sea/install.sh | bash
+anyagent demo-security   # optional: verify all 3 Zero-Trust defenses offline in <1 second
 anyagent quickstart
 ```
 
@@ -85,6 +87,7 @@ anyagent worker join URI --recipe ollama,codex  # pair + apply SHA-256 verified 
 anyagent ctl status      # headless control over admin.sock (workers, agents, run, logs -f, pair, policy, pause/panic)
 anyagent ctl console-link # mint a single-use Operator Console magic login link (works on localhost, LAN & Firefox)
 anyagent service install hub  # install SEA-aware launchd (macOS) or systemd --user (Linux) service
+anyagent demo-security   # offline <1s live self-test: MCP tool-poisoning quarantine, RAM privacy vault & Ed25519 receipts
 anyagent recipes list    # list, show, verify, or apply curated worker recipes
 anyagent pair            # print a fresh pair code
 anyagent wire-mcp ...    # inject the anyagent entry into an MCP config
@@ -93,7 +96,7 @@ anyagent --help
 ```
 
 > **Polyglot Workers, Edge Binary, Companions & 60s Demo:**
-> - **Native Rust Edge Worker (`< 3 MB` RSS):** [`worker-lite/`](worker-lite/) (`anyagent-worker-lite`) — `1.9 MB` static binary with all 4 drivers (`exec`/`pty`/`http`/`mcp-proxy`) + OS & OCI/microVM container sandboxing (`sandbox: container`).
+> - **Native Rust Edge Worker (`< 3 MB` RSS):** [`worker-lite/`](worker-lite/) (`anyagent-worker-lite`) — `1.9 MB` static binary with all 4 drivers (`exec`/`pty`/`http`/`mcp-proxy`), isolated ephemeral Git worktrees + deterministic `verifyCommand` verification, and OS & OCI/microVM container sandboxing (`sandbox: container`).
 > - **Python SDK:** [`python-sdk/`](python-sdk/) (`pip install anyagent-worker`) — async Protocol v3 worker with mutual Ed25519 auth, parallel `TaskHandle`, and Ollama/vLLM/ComfyUI/PyTorch examples.
 > - **Zero-Knowledge Blind E2E Relay & Native Companions:** [`relay/`](relay/) (`X25519` + `HKDF-SHA256` + `AES-256-GCM`), Apple macOS Menu Bar + iOS SwiftUI ([`companions/apple/`](companions/apple/)), and Android Kotlin ([`companions/android/`](companions/android/)).
 > - **Protocol Spec & Audit Scope:** [`docs/PROTOCOL-v3.md`](docs/PROTOCOL-v3.md) | [`@anyagent/protocol`](protocol/) | [`docs/SECURITY-AUDIT-SCOPE.md`](docs/SECURITY-AUDIT-SCOPE.md) | [`docs/DEMO-60S.md`](docs/DEMO-60S.md) | [`packaging/homebrew/anyagent.rb`](packaging/homebrew/anyagent.rb).
@@ -330,9 +333,8 @@ Plus: inline buttons for pairing approval, task approval/deny/trust, retry, canc
 | `UI_TRUST_TAILSCALE_PROXY` | `0` | Set `=1` to trust `Tailscale-User-Login` from strict loopback peers (`UI_TAILSCALE_ALLOWED_USERS` allowlist optional) |
 | `UI_REQUIRE_STEPUP` | `0` | Set `=1` to require fresh passkey or `MCP_TOKEN` step-up on privilege-widening mutations |
 | `DATABASE_URL` | — | Optional `postgres://...` URL enabling PostgreSQL HA `StorageAdapter` + `LISTEN`/`NOTIFY` cross-replica `EventBus` sync (`HA_REPLICA_ID`, `PG_HA_CHANNEL`) |
-| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_REDIRECT_URI` | — | Optional Enterprise OIDC SSO (PKCE `S256` + JWKS verification) mapped to RBAC roles (`admin`/`operator`/`viewer`) |
-| `SAML_IDP_CERT_PEM` / `SAML_ENTITY_ID` | — | Optional SAML 2.0 XML RSA-SHA256 Assertion Consumer (`/auth/saml/acs`) |
-| `CEDAR_POLICY_FILE` | — | Optional Cedar Policy-as-Code file (forbid-overrides-permit; also manageable via `/api/cedar` and `/v1/cedar`) |
+| `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_REDIRECT_URI` | — | Optional Enterprise OIDC SSO (Authorization Code + PKCE `S256` + JWKS verification) mapped to RBAC roles (`admin`/`operator`/`viewer`) |
+| `CEDAR_POLICY_FILE` | — | Optional Cedar Policy-as-Code file evaluated by the official `@cedar-policy/cedar-wasm` engine (forbid-overrides-permit; also manageable via `/api/cedar` and `/v1/cedar`) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | — | Optional OTLP/HTTP trace collector URL (`/v1/traces`); Prometheus metrics exposed at `/metrics` and cost/latency analytics at `/api/telemetry` (`AGENT_COST_USD_PER_1K`) |
 | `BLIND_RELAY_URL` / `BLIND_RELAY_RECIPIENT_PUBKEY` | — | Optional Zero-Knowledge Blind E2E Wakeup Relay (`X25519` + `HKDF-SHA256` + `AES-256-GCM`) for native Apple/Android companions |
 | `PRIVACY_SHIELD` | `redact` | Secret shield before cloud dispatch: `pseudonymize` (reversible RAM-only vault + local rehydration), `redact`, `local_only`, `block`, `warn`, or `off` |

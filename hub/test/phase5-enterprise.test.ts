@@ -1,10 +1,9 @@
 /**
  * Phase 5 (P5.2) Optional Team & HA Layer Tests:
- *  - PostgreSQL Wire Protocol v3 + LISTEN/NOTIFY cross-replica EventBus fanout
+ *  - PostgreSQL Wire Protocol v3 + LISTEN/NOTIFY cross-replica EventBus fanout (zero ping-pong)
  *  - Multi-User RBAC (viewer / operator / admin) enforcement across Console routes
- *  - OIDC Authorization Code + PKCE S256 + RS256 JWKS verification E2E
- *  - SAML 2.0 XML RSA-SHA256 Assertion Consumer (valid + tamper rejection)
- *  - Cedar Policy-as-Code engine (forbid-overrides-permit + live dispatch guard)
+ *  - OIDC Authorization Code + PKCE S256 + RS256 JWKS verification E2E (custom SAML ACS removed)
+ *  - Official `@cedar-policy/cedar-wasm` Policy-as-Code engine (forbid-overrides-permit, hierarchy, has/like/unless/sets + live dispatch guard)
  *  - OpenTelemetry OTLP/HTTP JSON trace export + Prometheus `/metrics` + cost/latency
  */
 import './helpers/isolate.js';
@@ -16,7 +15,7 @@ import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto
 
 import { startConsoleServer, type ConsoleServerHandle } from '../src/console.js';
 import { buildSessionCookie, createConsoleSession } from '../src/console-auth.js';
-import { setPrincipalRole } from '../src/enterprise-auth.js';
+import { setPrincipalRole, verifyJwtWithJwks } from '../src/enterprise-auth.js';
 import { setCedarPolicySource, evaluateCedarPolicies, parseCedarPolicies } from '../src/cedar.js';
 import { startTelemetry, stopTelemetry, resetTelemetryForTest, flushOtelSpans } from '../src/otel.js';
 import { PostgresStorageAdapter } from '../src/storage-adapter.js';
@@ -45,8 +44,6 @@ after(async () => {
   delete process.env.OIDC_ISSUER;
   delete process.env.OIDC_CLIENT_ID;
   delete process.env.OIDC_REDIRECT_URI;
-  delete process.env.SAML_IDP_CERT_PEM;
-  delete process.env.SAML_ENTITY_ID;
   delete process.env.OTEL_EXPORTER_OTLP_ENDPOINT;
   delete process.env.AGENT_COST_USD_PER_1K;
   setHubPaused(false);
@@ -156,7 +153,7 @@ test('P5.2 PostgresStorageAdapter connects over PG wire v3, bootstraps schema, a
     assert.ok(queriesSeen.some(q => q.includes('CREATE TABLE IF NOT EXISTS anyagent_ha_events')));
     assert.ok(queriesSeen.some(q => q === 'LISTEN aa_ha'));
 
-    // Verify cross-replica NOTIFY delivery triggers remote EventBus re-emission (deduping self-echo)
+    // Verify cross-replica NOTIFY delivery triggers remote EventBus re-emission (deduping self-echo & preventing ping-pong)
     let observedCount = 0;
     const unsub = eventBus.on('hub.paused_changed', (d) => {
       if (d.paused) observedCount++;
@@ -166,10 +163,18 @@ test('P5.2 PostgresStorageAdapter connects over PG wire v3, bootstraps schema, a
       event: 'hub.paused_changed',
       data: { paused: true },
     });
-    await new Promise(r => setTimeout(r, 80));
+
+    const deadline = Date.now() + 2_000;
+    while (observedCount < 1 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    // Wait an extra 60ms to prove replicaA never ping-ponged a 2nd NOTIFY back to replicaB
+    await new Promise(r => setTimeout(r, 60));
     unsub();
-    // replicaB receives and re-emits once; replicaA ignores its own originReplicaId!
     assert.equal(observedCount, 1);
+    const notifyQueries = queriesSeen.filter(q => q.startsWith('NOTIFY aa_ha'));
+    assert.equal(notifyQueries.length, 1, 'Expected exactly 1 NOTIFY without ping-pong echo');
+    assert.match(notifyQueries[0], /"eventId":"[0-9a-f]{16}"/);
   } finally {
     await replicaA.close();
     await replicaB.close();
@@ -215,14 +220,12 @@ test('P5.2 Multi-User RBAC enforces viewer, operator, and admin permissions on C
 });
 
 // ---------------------------------------------------------------------------
-// 3. Enterprise OIDC (PKCE S256 + RS256 JWKS) & SAML 2.0 XML Signature ACS
+// 3. Enterprise OIDC (PKCE S256 + RS256 JWKS) & Removal of Custom SAML XML ACS
 // ---------------------------------------------------------------------------
 
-test('P5.2 Enterprise SSO: OIDC PKCE S256 + RS256 JWKS login and SAML 2.0 RSA-SHA256 ACS verification', async () => {
-  // Generate RSA keypair for mock IdP (used for both OIDC JWKS and SAML XML Signature)
+test('P5.2 Enterprise SSO: OIDC PKCE S256 + RS256 JWKS login succeeds, tampered JWTs fail closed, and legacy /auth/saml/acs is not exposed', async () => {
   const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
   const pubJwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'idp-rsa-1', alg: 'RS256', use: 'sig' };
-  const pubPem = publicKey.export({ format: 'pem', type: 'spki' }).toString();
 
   // --- OIDC mock provider ---
   let expectedChallenge = '';
@@ -279,10 +282,12 @@ test('P5.2 Enterprise SSO: OIDC PKCE S256 + RS256 JWKS login and SAML 2.0 RSA-SH
 
   await new Promise<void>(r => oidcIdp.listen(0, '127.0.0.1', () => r()));
   const idpPort = (oidcIdp.address() as net.AddressInfo).port;
-  process.env.OIDC_ISSUER = `http://127.0.0.1:${idpPort}`;
+  const issuerUrl = `http://127.0.0.1:${idpPort}`;
+  process.env.OIDC_ISSUER = issuerUrl;
   process.env.OIDC_CLIENT_ID = 'anyagent-console';
   process.env.OIDC_REDIRECT_URI = `${ui.url}/auth/oidc/callback`;
 
+  let oidcCookie = '';
   try {
     const startRes = await fetch(`${ui.url}/auth/oidc/login`, { redirect: 'manual' });
     assert.equal(startRes.status, 302);
@@ -294,9 +299,11 @@ test('P5.2 Enterprise SSO: OIDC PKCE S256 + RS256 JWKS login and SAML 2.0 RSA-SH
 
     const cbRes = await fetch(`${ui.url}/auth/oidc/callback?code=code_123&state=${encodeURIComponent(state)}`, { redirect: 'manual' });
     assert.equal(cbRes.status, 302);
-    const oidcCookie = cbRes.headers.get('set-cookie')!.split(';')[0];
+    oidcCookie = cbRes.headers.get('set-cookie')!.split(';')[0];
     const me = await apiJson('/api/auth/me', { cookie: oidcCookie });
     assert.equal(me.data.authenticated, true);
+    assert.equal(me.data.oidcEnabled, true);
+    assert.equal(me.data.samlEnabled, undefined);
     assert.equal(me.data.principal.principal, 'oidc:alice@corp.io');
     assert.equal(me.data.principal.role, 'operator');
     assert.equal(me.data.principal.authMethod, 'oidc');
@@ -304,43 +311,66 @@ test('P5.2 Enterprise SSO: OIDC PKCE S256 + RS256 JWKS login and SAML 2.0 RSA-SH
     await new Promise<void>(r => oidcIdp.close(() => r()));
   }
 
-  // --- SAML 2.0 XML RSA-SHA256 Assertion Consumer ---
-  process.env.SAML_IDP_CERT_PEM = pubPem;
-  process.env.SAML_ENTITY_ID = 'urn:anyagent:console';
+  // Tampered JWT payload MUST fail closed during JWKS verification
+  const hdr = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'idp-rsa-1', typ: 'JWT' })).toString('base64url');
+  const validPay = Buffer.from(JSON.stringify({
+    iss: issuerUrl,
+    sub: 'u-123',
+    aud: 'anyagent-console',
+    email: 'alice@corp.io',
+    nonce: 'n-1',
+    exp: Math.floor(Date.now() / 1000) + 300,
+  })).toString('base64url');
+  const validSig = cryptoSign('sha256', Buffer.from(`${hdr}.${validPay}`, 'ascii'), privateKey).toString('base64url');
+  const tamperedPay = Buffer.from(JSON.stringify({
+    iss: issuerUrl,
+    sub: 'u-123',
+    aud: 'anyagent-console',
+    email: 'evil-admin@corp.io',
+    nonce: 'n-1',
+    exp: Math.floor(Date.now() / 1000) + 300,
+  })).toString('base64url');
+  assert.throws(
+    () => verifyJwtWithJwks(`${hdr}.${tamperedPay}.${validSig}`, { keys: [pubJwk as any] }, { issuer: issuerUrl, audience: 'anyagent-console', nonce: 'n-1' }),
+    /signature verification failed/,
+  );
 
-  const notAfter = new Date(Date.now() + 300_000).toISOString();
-  const unsignedAssertion = `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion"><saml:Subject><saml:NameID>bob@corp.io</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="${notAfter}"><saml:AudienceRestriction><saml:Audience>urn:anyagent:console</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="Role"><saml:AttributeValue>admin</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>`;
-  const digestB64 = createHash('sha256').update(unsignedAssertion, 'utf-8').digest('base64');
-  const signedInfo = `<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Reference><ds:DigestValue>${digestB64}</ds:DigestValue></ds:Reference></ds:SignedInfo>`;
-  const sigB64 = cryptoSign('sha256', Buffer.from(signedInfo, 'utf-8'), privateKey).toString('base64');
-  const signatureXml = `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">${signedInfo}<ds:SignatureValue>${sigB64}</ds:SignatureValue></ds:Signature>`;
-  const signedAssertion = unsignedAssertion.replace('</saml:Assertion>', `${signatureXml}</saml:Assertion>`);
-  const samlB64 = Buffer.from(`<samlp:Response>${signedAssertion}</samlp:Response>`, 'utf-8').toString('base64');
-
-  const samlOk = await apiJson('/auth/saml/acs', { method: 'POST', body: { SAMLResponse: samlB64 } });
-  assert.equal(samlOk.status, 200);
-  assert.equal(samlOk.data.principal.principal, 'saml:bob@corp.io');
-  assert.equal(samlOk.data.principal.role, 'admin');
-
-  // Tampered assertion MUST be rejected fail-closed!
-  const tamperedB64 = Buffer.from(`<samlp:Response>${signedAssertion.replace('bob@corp.io', 'evil@corp.io')}</samlp:Response>`, 'utf-8').toString('base64');
-  const samlBad = await apiJson('/auth/saml/acs', { method: 'POST', body: { SAMLResponse: tamperedB64 } });
-  assert.equal(samlBad.status, 400);
+  // Custom SAML 2.0 ACS endpoint is removed (unauthenticated -> 401 auth gate; authenticated -> 404)
+  const samlUnauth = await apiJson('/auth/saml/acs', { method: 'POST', body: { SAMLResponse: 'PHNhbWw+PC9zYW1sPg==' } });
+  assert.equal(samlUnauth.status, 401);
+  const samlAuthed = await apiJson('/auth/saml/acs', { method: 'POST', cookie: oidcCookie, body: { SAMLResponse: 'PHNhbWw+PC9zYW1sPg==' } });
+  assert.equal(samlAuthed.status, 404);
 });
 
 // ---------------------------------------------------------------------------
-// 4. Cedar Policy-as-Code + Live Dispatch Guard
+// 4. Official `@cedar-policy/cedar-wasm` Policy-as-Code + Live Dispatch Guard
 // ---------------------------------------------------------------------------
 
-test('P5.2 Cedar Policy-as-Code enforces forbid-overrides-permit and blocks live task dispatch', async () => {
+test('P5.2 Official Cedar-WASM enforces forbid-overrides-permit, entity hierarchy, has/like/unless/sets, and blocks live task dispatch', async () => {
+  // Invalid Cedar syntax MUST throw fail-closed via official checkParsePolicySet
+  assert.throws(() => parseCedarPolicies('forbid (principal, action == );'), /Invalid Cedar policy syntax/);
+
   const policies = parseCedarPolicies(`
     @id("permit-operators")
     permit (
       principal in Role::"operator",
       action == Action::"run",
-      resource
+      resource in Node::"mac"
     ) when {
-      context.surface == "console"
+      context has surface &&
+      ["console", "cli"].contains(context.surface)
+    } unless {
+      resource in Sandbox::"untrusted"
+    };
+
+    @id("approval-prod-mcp")
+    @require_approval("true")
+    permit (
+      principal in Group::"secops",
+      action == Action::"run",
+      resource in Agent::"coder@mac"
+    ) when {
+      context has surface && context.surface == "mcp"
     };
 
     @id("forbid-rm-rf")
@@ -349,24 +379,44 @@ test('P5.2 Cedar Policy-as-Code enforces forbid-overrides-permit and blocks live
       action == Action::"run",
       resource
     ) when {
-      context.intent like "*rm -rf*"
+      context has intent && context.intent like "*rm -rf*"
     };
   `);
-  assert.equal(policies.length, 2);
+  assert.equal(policies.length, 3);
 
   const allowed = evaluateCedarPolicies(policies, {
     principal: { id: 'bob', role: 'operator' },
     action: 'run',
-    resource: { name: 'coder', nodeAlias: 'mac' },
+    resource: { name: 'coder', nodeAlias: 'mac', driver: 'exec', sandbox: 'standard' },
     context: { surface: 'console', intent: 'run unit tests' },
   });
   assert.equal(allowed.decision, 'permit');
+  assert.deepEqual(allowed.matchedPolicyIds, ['permit-operators']);
 
-  // Strict Cedar forbid-overrides-permit!
-  const forbidden = evaluateCedarPolicies(policies, {
+  // `unless` clause blocks untrusted sandbox (abstains since no permit matches and no forbid matched)
+  const unlessBlocked = evaluateCedarPolicies(policies, {
     principal: { id: 'bob', role: 'operator' },
     action: 'run',
-    resource: { name: 'coder', nodeAlias: 'mac' },
+    resource: { name: 'coder', nodeAlias: 'mac', driver: 'exec', sandbox: 'untrusted' },
+    context: { surface: 'console', intent: 'run unit tests' },
+  });
+  assert.equal(unlessBlocked.decision, 'abstain');
+
+  // `@require_approval("true")` + `Group` + `Agent::"coder@mac"` hierarchy
+  const needsApproval = evaluateCedarPolicies(policies, {
+    principal: { id: 'alice', role: 'viewer', groups: ['secops'] },
+    action: 'run',
+    resource: { name: 'coder', nodeAlias: 'mac', driver: 'exec', sandbox: 'standard' },
+    context: { surface: 'mcp', intent: 'inspect deployment' },
+  });
+  assert.equal(needsApproval.decision, 'require_approval');
+  assert.deepEqual(needsApproval.matchedPolicyIds, ['approval-prod-mcp']);
+
+  // Strict Cedar forbid-overrides-permit (even when both permit and require_approval match)!
+  const forbidden = evaluateCedarPolicies(policies, {
+    principal: { id: 'bob', role: 'operator', groups: ['secops'] },
+    action: 'run',
+    resource: { name: 'coder', nodeAlias: 'mac', driver: 'exec', sandbox: 'standard' },
     context: { surface: 'console', intent: 'please rm -rf /' },
   });
   assert.equal(forbidden.decision, 'forbid');
@@ -374,6 +424,15 @@ test('P5.2 Cedar Policy-as-Code enforces forbid-overrides-permit and blocks live
 
   // Live enforcement inside startAgentForTask via Console PUT /api/cedar
   const adminCookie = buildSessionCookie(createConsoleSession('cedar-admin', 'admin_token', true, 'admin').rawSessionId, false).split(';')[0];
+
+  // Invalid syntax via Console API fails closed with 400
+  const invalidPut = await apiJson('/api/cedar', {
+    method: 'PUT',
+    cookie: adminCookie,
+    body: { source: 'permit (broken cedar syntax' },
+  });
+  assert.equal(invalidPut.status, 400);
+
   const putRes = await apiJson('/api/cedar', {
     method: 'PUT',
     cookie: adminCookie,
@@ -381,7 +440,7 @@ test('P5.2 Cedar Policy-as-Code enforces forbid-overrides-permit and blocks live
       source: `
         @id("block-dangerous")
         forbid (principal, action == Action::"run", resource == Agent::"cedar-worker") when {
-          context.intent contains "DROP TABLE"
+          context has intent && context.intent like "*DROP TABLE*"
         };
       `,
     },

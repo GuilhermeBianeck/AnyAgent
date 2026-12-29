@@ -1,5 +1,6 @@
-# Build AnyAgent SEA binaries for all supported platforms and publish to a
-# GitHub Release whenever a tag like `v1.2.3` is pushed.
+# Build AnyAgent SEA binaries (plus native Rust anyagent-worker-lite binaries)
+# for all supported platforms and publish to a GitHub Release whenever a tag
+# like `v1.0.0` is pushed.
 #
 # Each platform builds on its own native runner (SEA cannot cross-compile —
 # the blob is injected into that OS's `node` binary). We produce:
@@ -9,7 +10,12 @@
 #   anyagent-linux-x64
 #   anyagent-linux-arm64
 #
-# …plus a .sha256 sidecar for each so the installer can verify integrity.
+#   anyagent-worker-lite-darwin-arm64
+#   anyagent-worker-lite-darwin-x64
+#   anyagent-worker-lite-linux-x64
+#   anyagent-worker-lite-linux-arm64
+#
+# …plus a .sha256 sidecar for each and an updated Homebrew formula (anyagent.rb).
 
 name: release
 
@@ -30,9 +36,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14         # Apple Silicon runner
+          - os: macos-15         # Apple Silicon runner
             triple: darwin-arm64
-          - os: macos-13         # Intel runner (still maintained for cross-arch)
+          - os: macos-15-intel   # Intel macOS runner (replaces retired macos-13)
             triple: darwin-x64
           - os: ubuntu-24.04
             triple: linux-x64
@@ -51,31 +57,61 @@ jobs:
           node-version: '22.x'
           cache: npm
           cache-dependency-path: |
+            protocol/package-lock.json
+            sdk/package-lock.json
             hub/package-lock.json
+            worker/package-lock.json
             cli/package-lock.json
 
-      - name: Install hub + cli + worker deps
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies (worker-lite/Cargo.lock)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            worker-lite/target/
+          key: ${{ runner.os }}-${{ matrix.triple }}-cargo-${{ hashFiles('worker-lite/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.triple }}-cargo-
+
+      - name: Install protocol + sdk + hub + worker + cli deps
         # Worker deps are required because the SEA build embeds node-pty's
         # prebuilds (pty.node + spawn-helper) as SEA assets for the target
-        # platform. Also build the sdk since the worker imports it.
+        # platform. Build protocol first since sdk, hub, and worker depend on it.
         run: |
+          (cd protocol && npm ci && npm run build)
           (cd sdk && npm ci && npm run build)
           (cd hub && npm ci)
           (cd worker && npm ci)
           (cd cli && npm ci)
 
-      - name: Build SEA binary
-        run: ./packaging/sea/build.sh
+      - name: Build SEA binary & smoke-test security engines
+        run: |
+          ./packaging/sea/build.sh
+          "./dist/anyagent-${{ matrix.triple }}" --version
+          "./dist/anyagent-${{ matrix.triple }}" demo-security
 
-      - name: Compute checksum
+      - name: Build native Rust worker-lite binary
+        run: |
+          cargo build --release --manifest-path worker-lite/Cargo.toml
+          cp worker-lite/target/release/anyagent-worker-lite "dist/anyagent-worker-lite-${{ matrix.triple }}"
+          chmod +x "dist/anyagent-worker-lite-${{ matrix.triple }}"
+
+      - name: Compute checksums
         shell: bash
         run: |
           cd dist
-          if command -v shasum >/dev/null; then
-            shasum -a 256 "anyagent-${{ matrix.triple }}" > "anyagent-${{ matrix.triple }}.sha256"
-          else
-            sha256sum "anyagent-${{ matrix.triple }}" > "anyagent-${{ matrix.triple }}.sha256"
-          fi
+          for bin in "anyagent-${{ matrix.triple }}" "anyagent-worker-lite-${{ matrix.triple }}"; do
+            if command -v shasum >/dev/null; then
+              shasum -a 256 "$bin" > "${bin}.sha256"
+            else
+              sha256sum "$bin" > "${bin}.sha256"
+            fi
+          done
           ls -la
 
       - name: Upload artifact (for workflow_dispatch testing)
@@ -85,6 +121,8 @@ jobs:
           path: |
             dist/anyagent-${{ matrix.triple }}
             dist/anyagent-${{ matrix.triple }}.sha256
+            dist/anyagent-worker-lite-${{ matrix.triple }}
+            dist/anyagent-worker-lite-${{ matrix.triple }}.sha256
           if-no-files-found: error
 
   publish:
@@ -120,6 +158,14 @@ jobs:
             dist/anyagent-linux-x64.sha256
             dist/anyagent-linux-arm64
             dist/anyagent-linux-arm64.sha256
+            dist/anyagent-worker-lite-darwin-arm64
+            dist/anyagent-worker-lite-darwin-arm64.sha256
+            dist/anyagent-worker-lite-darwin-x64
+            dist/anyagent-worker-lite-darwin-x64.sha256
+            dist/anyagent-worker-lite-linux-x64
+            dist/anyagent-worker-lite-linux-x64.sha256
+            dist/anyagent-worker-lite-linux-arm64
+            dist/anyagent-worker-lite-linux-arm64.sha256
             dist/anyagent.rb
           generate_release_notes: true
           fail_on_unmatched_files: true

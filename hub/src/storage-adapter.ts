@@ -346,6 +346,13 @@ CREATE TABLE IF NOT EXISTS anyagent_rbac_roles (
 );
 `;
 
+const MAX_SEEN_EVENT_IDS = 2048;
+
+// Module-level re-emission depth guard so NO PostgresStorageAdapter instance in
+// the current process re-publishes an EventBus event originating from a remote
+// PostgreSQL NOTIFY (prevents ping-pong echoes when multiple instances share eventBus).
+let remoteReemitDepth = 0;
+
 export class PostgresStorageAdapter implements StorageAdapter {
   readonly backend = 'postgres' as const;
   readonly replicaId: string;
@@ -354,7 +361,7 @@ export class PostgresStorageAdapter implements StorageAdapter {
   private queryClient: PgWireClient | null = null;
   private listenClient: PgWireClient | null = null;
   private unsubBus: (() => void) | null = null;
-  private reemittingRemote = false;
+  private readonly seenEventIds = new Set<string>();
 
   constructor(
     databaseUrl: string,
@@ -363,6 +370,17 @@ export class PostgresStorageAdapter implements StorageAdapter {
     this.cfg = parsePostgresUrl(databaseUrl);
     this.replicaId = opts?.replicaId || process.env.HA_REPLICA_ID?.trim() || `hub_${randomBytes(4).toString('hex')}`;
     this.channel = (opts?.channel || process.env.PG_HA_CHANNEL?.trim() || 'anyagent_events').replace(/[^a-zA-Z0-9_]/g, '');
+  }
+
+  private recordSeenEventId(eventId: string): boolean {
+    if (this.seenEventIds.has(eventId)) return false;
+    this.seenEventIds.add(eventId);
+    while (this.seenEventIds.size > MAX_SEEN_EVENT_IDS) {
+      const oldest = this.seenEventIds.keys().next().value;
+      if (oldest === undefined) break;
+      this.seenEventIds.delete(oldest);
+    }
+    return true;
   }
 
   async init(): Promise<void> {
@@ -375,20 +393,25 @@ export class PostgresStorageAdapter implements StorageAdapter {
     this.listenClient.onNotification((ch, payload) => {
       if (ch !== this.channel) return;
       try {
-        const parsed = JSON.parse(payload) as { originReplicaId?: string; envelope?: BusEnvelope };
+        const parsed = JSON.parse(payload) as {
+          eventId?: string;
+          originReplicaId?: string;
+          envelope?: BusEnvelope;
+        };
         if (!parsed.envelope || parsed.originReplicaId === this.replicaId) return;
-        this.reemittingRemote = true;
+        if (parsed.eventId && !this.recordSeenEventId(parsed.eventId)) return;
+        remoteReemitDepth++;
         try {
           eventBus.emit(parsed.envelope.event as HubBusEventName, parsed.envelope.data as never);
         } finally {
-          this.reemittingRemote = false;
+          remoteReemitDepth--;
         }
       } catch { /* ignore malformed notify */ }
     });
     await this.listenClient.query(`LISTEN ${this.channel}`);
 
     this.unsubBus = eventBus.onAny((env) => {
-      if (this.reemittingRemote) return;
+      if (remoteReemitDepth > 0) return;
       void this.publishReplicaEvent(env).catch(() => { /* best effort */ });
     });
   }
@@ -416,7 +439,9 @@ export class PostgresStorageAdapter implements StorageAdapter {
 
   async publishReplicaEvent(env: BusEnvelope): Promise<void> {
     if (!this.queryClient?.isConnected()) return;
-    const msg = JSON.stringify({ originReplicaId: this.replicaId, envelope: env });
+    const eventId = randomBytes(8).toString('hex');
+    this.recordSeenEventId(eventId);
+    const msg = JSON.stringify({ eventId, originReplicaId: this.replicaId, envelope: env });
     // Escape single quotes safely for SQL literal in NOTIFY
     const escaped = msg.replace(/'/g, "''");
     if (Buffer.byteLength(escaped, 'utf-8') > 7500) return; // PG NOTIFY 8KB limit guard

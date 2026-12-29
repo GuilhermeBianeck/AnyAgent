@@ -1,4 +1,4 @@
-# Build, audit, and test every package on each push and PR.
+# Build, audit, and test every package (TypeScript, Rust, Python, Relay, SEA) on each push and PR.
 # Release binaries are built separately by release.yml on version tags.
 
 name: ci
@@ -29,13 +29,34 @@ jobs:
             sdk/package-lock.json
             worker/package-lock.json
             cli/package-lock.json
+            relay/package-lock.json
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies (worker-lite/Cargo.lock)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            worker-lite/target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('worker-lite/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Worker-Lite (Rust) — test & build release binary
+        run: |
+          cargo test --manifest-path worker-lite/Cargo.toml
+          cargo build --release --manifest-path worker-lite/Cargo.toml
 
       - name: Protocol — install, build, audit, test
         working-directory: protocol
         run: |
           npm ci
           npm run build
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=low
           npm test
 
       - name: SDK — install, build, audit, test
@@ -43,8 +64,15 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=low
           npm test
+
+      - name: Relay — audit & syntax check
+        working-directory: relay
+        run: |
+          npm ci
+          npm audit --audit-level=low
+          node --check src/index.mjs
 
       - name: Hub — install, build, typecheck tests, audit, test
         working-directory: hub
@@ -52,7 +80,7 @@ jobs:
           npm ci
           npm run build
           npm run typecheck:test
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=low
           npm test
 
       - name: Worker — install, build, audit, test
@@ -60,7 +88,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=low
           npm test
 
       - name: CLI — install, typecheck, bundle, audit, test
@@ -68,7 +96,7 @@ jobs:
         run: |
           npm ci
           npm run build
-          npm audit --omit=dev --audit-level=high
+          npm audit --audit-level=low
           npm test
 
       - name: Shell scripts — syntax check
@@ -84,7 +112,8 @@ jobs:
           .ci-venv/bin/pip install --quiet -e python-sdk
           .ci-venv/bin/python -m unittest discover -s python-sdk/tests -v
 
-      - name: Signed Recipes Registry & SEA Bundle — manifest integrity check
+      - name: Signed Recipes Registry, Security Self-Test & SEA Bundle — manifest integrity check
         run: |
           node packaging/sea/build/main.cjs recipes verify
           node packaging/sea/build/main.cjs service install hub --dry-run --platform linux
+          node packaging/sea/build/main.cjs demo-security

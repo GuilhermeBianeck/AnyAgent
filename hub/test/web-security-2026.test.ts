@@ -4,7 +4,7 @@
  *      PWA Service Worker relative-path enforcement, and login brute-force lockout (429).
  *   2. WebAuthn Phishing-Resistance: rejects mismatched `clientData.origin` and `rpIdHash`.
  *   3. OAuth 2.1 Consent Form anti-clickjacking CSP + single-use CSRF token + RFC 7591 flood limit.
- *   4. SAML 2.0 XXE, XML Signature Wrapping (XSW), and Assertion Replay defenses.
+ *   4. Enterprise SSO hardening: custom SAML XML ACS surface removed (401/404) & OIDC JWKS rejects alg:none, tampered JWTs, and claim spoofing.
  *   5. A2A Push Webhook SSRF (IPv4/IPv6-mapped metadata, RFC1918 LAN, redirect pivot) & MCP auth lockout.
  *   6. Blind E2E Relay bounded RAM channel eviction, SSE subscriber cap, and strict headers.
  */
@@ -18,7 +18,7 @@ import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from
 import { startConsoleServer, type ConsoleServerHandle } from '../src/console.js';
 import { isWebhookUrlAllowed } from '../src/a2a.js';
 import { resetHttpRateLimitersForTest } from '../src/http-security.js';
-import { resetSamlReplayCacheForTest } from '../src/enterprise-auth.js';
+import { verifyJwtWithJwks } from '../src/enterprise-auth.js';
 import { startMcp, type McpHarness } from './helpers/mcp.js';
 import { startGateway, connectWorker, type Gateway, type FakeWorker } from './helpers/worker.js';
 import { startBlindRelayServer } from '../../relay/src/index.mjs';
@@ -50,15 +50,11 @@ before(async () => {
 
 beforeEach(() => {
   resetHttpRateLimitersForTest();
-  resetSamlReplayCacheForTest();
 });
 
 after(async () => {
   resetHttpRateLimitersForTest();
-  resetSamlReplayCacheForTest();
   delete process.env.A2A_ENABLED;
-  delete process.env.SAML_IDP_CERT_PEM;
-  delete process.env.SAML_ENTITY_ID;
   await ui.close();
   await worker.close();
   await gw.close();
@@ -327,61 +323,73 @@ test('3. OAuth 2.1 consent form enforces anti-clickjacking CSP, single-use CSRF 
   assert.equal(saw429, true, 'RFC 7591 Dynamic Client Registration flood must be rate-limited');
 });
 
-test('4. SAML 2.0 ACS blocks replay attacks, XXE DTD/ENTITY payloads, and XML Signature Wrapping (XSW)', async () => {
-  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  process.env.SAML_IDP_CERT_PEM = publicKey.export({ format: 'pem', type: 'spki' }).toString();
-  process.env.SAML_ENTITY_ID = 'urn:anyagent:console';
+test('4. Enterprise SSO hardening: legacy /auth/saml/acs XML surface is not exposed (401/404) & OIDC JWKS blocks alg:none and tampered JWTs', async () => {
+  // Unauthenticated POST /auth/saml/acs hits the strict auth gate (401)
+  const unauthSaml = await fetch(`${ui.url}/auth/saml/acs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ SAMLResponse: Buffer.from('<samlp:Response/>').toString('base64') }),
+  });
+  assert.equal(unauthSaml.status, 401);
 
-  const notAfter = new Date(Date.now() + 300_000).toISOString();
-  const buildSignedAssertion = (id: string, email: string) => {
-    const unsigned = `<saml:Assertion xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="${id}"><saml:Subject><saml:NameID>${email}</saml:NameID></saml:Subject><saml:Conditions NotOnOrAfter="${notAfter}"><saml:AudienceRestriction><saml:Audience>urn:anyagent:console</saml:Audience></saml:AudienceRestriction></saml:Conditions><saml:AttributeStatement><saml:Attribute Name="Role"><saml:AttributeValue>operator</saml:AttributeValue></saml:Attribute></saml:AttributeStatement></saml:Assertion>`;
-    const digest = createHash('sha256').update(unsigned, 'utf-8').digest('base64');
-    const signedInfo = `<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:Reference URI="#${id}"><ds:DigestValue>${digest}</ds:DigestValue></ds:Reference></ds:SignedInfo>`;
-    const sig = cryptoSign('sha256', Buffer.from(signedInfo, 'utf-8'), privateKey).toString('base64');
-    return unsigned.replace('</saml:Assertion>', `<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">${signedInfo}<ds:SignatureValue>${sig}</ds:SignatureValue></ds:Signature></saml:Assertion>`);
+  // Authenticated POST /auth/saml/acs falls through to 404 (no XML parser exposed)
+  const loginRes = await fetch(`${ui.url}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-AnyAgent-CSRF': '1' },
+    body: JSON.stringify({ adminToken: ADMIN_TOKEN }),
+  });
+  assert.equal(loginRes.status, 200);
+  const cookie = (loginRes.headers.get('set-cookie') ?? '').split(';')[0];
+
+  const authedSaml = await fetch(`${ui.url}/auth/saml/acs`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie, 'X-AnyAgent-CSRF': '1' },
+    body: JSON.stringify({ SAMLResponse: Buffer.from('<samlp:Response/>').toString('base64') }),
+  });
+  assert.equal(authedSaml.status, 404);
+
+  // OIDC JWKS verifier rejects alg:none, foreign signing keys, tampered payloads, and mismatched iss/aud/nonce
+  const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const { privateKey: attackerKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pubJwk = { ...(publicKey.export({ format: 'jwk' }) as Record<string, unknown>), kid: 'k1', alg: 'RS256' };
+  const expected = { issuer: 'https://idp.corp.example', audience: 'anyagent-console', nonce: 'nonce-abc' };
+
+  const basePayload = {
+    iss: 'https://idp.corp.example',
+    sub: 'user-1',
+    aud: 'anyagent-console',
+    email: 'secops@corp.example',
+    nonce: 'nonce-abc',
+    exp: Math.floor(Date.now() / 1000) + 300,
   };
 
-  const validAssertion = buildSignedAssertion('_id_valid_1', 'secops@corp.io');
-  const validSaml = Buffer.from(`<samlp:Response>${validAssertion}</samlp:Response>`, 'utf-8').toString('base64');
+  // alg: "none" downgrade attack MUST fail closed
+  const noneHdr = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+  const payB64 = Buffer.from(JSON.stringify(basePayload)).toString('base64url');
+  assert.throws(
+    () => verifyJwtWithJwks(`${noneHdr}.${payB64}.`, { keys: [pubJwk as any] }, expected),
+    /Unsupported JWT algorithm "none"/,
+  );
 
-  // 1st submission succeeds
-  const first = await fetch(`${ui.url}/auth/saml/acs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ SAMLResponse: validSaml }),
-  });
-  assert.equal(first.status, 200);
+  // Signed by foreign RSA key MUST fail closed
+  const rsHdr = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'k1', typ: 'JWT' })).toString('base64url');
+  const attackerSig = cryptoSign('sha256', Buffer.from(`${rsHdr}.${payB64}`, 'ascii'), attackerKey).toString('base64url');
+  assert.throws(
+    () => verifyJwtWithJwks(`${rsHdr}.${payB64}.${attackerSig}`, { keys: [pubJwk as any] }, expected),
+    /signature verification failed/,
+  );
 
-  // Replay of exact same assertion MUST fail (400)
-  const replay = await fetch(`${ui.url}/auth/saml/acs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ SAMLResponse: validSaml }),
-  });
-  assert.equal(replay.status, 400);
-  const replayBody = await replay.json() as { error: string };
-  assert.match(replayBody.error, /replay/i);
+  // Tampered claim with legitimate signature MUST fail closed
+  const legitSig = cryptoSign('sha256', Buffer.from(`${rsHdr}.${payB64}`, 'ascii'), privateKey).toString('base64url');
+  const escalatedPay = Buffer.from(JSON.stringify({ ...basePayload, groups: ['anyagent-admins'] })).toString('base64url');
+  assert.throws(
+    () => verifyJwtWithJwks(`${rsHdr}.${escalatedPay}.${legitSig}`, { keys: [pubJwk as any] }, expected),
+    /signature verification failed/,
+  );
 
-  // XXE / DTD payload MUST fail closed
-  const xxeXml = `<!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><samlp:Response>${buildSignedAssertion('_id_xxe', 'xxe@corp.io')}</samlp:Response>`;
-  const xxeRes = await fetch(`${ui.url}/auth/saml/acs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ SAMLResponse: Buffer.from(xxeXml, 'utf-8').toString('base64') }),
-  });
-  assert.equal(xxeRes.status, 400);
-  assert.match(((await xxeRes.json()) as { error: string }).error, /DTD\/ENTITY/i);
-
-  // XML Signature Wrapping (XSW: unsigned evil admin assertion prepended before genuine signed assertion) MUST fail closed
-  const unsignedEvil = `<saml:Assertion ID="_evil"><saml:Subject><saml:NameID>attacker@corp.io</saml:NameID></saml:Subject></saml:Assertion>`;
-  const xswXml = `<samlp:Response>${unsignedEvil}${buildSignedAssertion('_id_legit_2', 'victim@corp.io')}</samlp:Response>`;
-  const xswRes = await fetch(`${ui.url}/auth/saml/acs`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ SAMLResponse: Buffer.from(xswXml, 'utf-8').toString('base64') }),
-  });
-  assert.equal(xswRes.status, 400);
-  assert.match(((await xswRes.json()) as { error: string }).error, /Multiple SAML Assertions/i);
+  // Valid token passes cleanly
+  const verifiedClaims = verifyJwtWithJwks(`${rsHdr}.${payB64}.${legitSig}`, { keys: [pubJwk as any] }, expected);
+  assert.equal(verifiedClaims.email, 'secops@corp.example');
 });
 
 test('5. A2A SSRF blocks IPv4/IPv6-mapped metadata, RFC1918 LAN, and HTTP redirect pivots; MCP locks out Bearer brute-force', async () => {

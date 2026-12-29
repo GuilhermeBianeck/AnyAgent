@@ -79,6 +79,8 @@ pub struct LocalAgentConfig {
     pub cwd: Option<String>,
     pub allowed_cwds: Option<Vec<String>>,
     pub env_allowlist: Option<Vec<String>>,
+    pub worktree: Option<bool>,
+    pub verify_command: Option<Vec<String>>,
     pub http: Option<HttpDriverConfig>,
     #[allow(dead_code)]
     pub mcp: Option<McpProxyConfig>,
@@ -155,6 +157,10 @@ struct RawAgent {
     allowed_cwds: Option<Vec<String>>,
     #[serde(rename = "envAllowlist")]
     env_allowlist: Option<Vec<String>>,
+    #[serde(default)]
+    worktree: Option<bool>,
+    #[serde(default, rename = "verifyCommand")]
+    verify_command: Option<Vec<String>>,
     http: Option<HttpDriverConfig>,
     mcp: Option<McpProxyConfig>,
     #[serde(rename = "inputSchema")]
@@ -258,6 +264,28 @@ pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String
             continue;
         }
 
+        let verify_command = match raw.verify_command {
+            Some(cmd) => {
+                if cmd.is_empty() {
+                    return Err(format!(
+                        "Invalid agent \"{name}\": \"verifyCommand\" must be a non-empty array of strings"
+                    ));
+                }
+                if cmd[0].trim().is_empty() {
+                    return Err(format!(
+                        "Invalid agent \"{name}\": \"verifyCommand\" binary (first element) must be non-empty"
+                    ));
+                }
+                if cmd.iter().any(|part| part.contains('\0')) {
+                    return Err(format!(
+                        "Invalid agent \"{name}\": \"verifyCommand\" must not contain NUL bytes"
+                    ));
+                }
+                Some(cmd)
+            }
+            None => None,
+        };
+
         agents.push(LocalAgentConfig {
             name,
             driver: raw.driver,
@@ -274,6 +302,8 @@ pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String
             cwd: raw.cwd.filter(|s| !s.trim().is_empty()),
             allowed_cwds: raw.allowed_cwds,
             env_allowlist: raw.env_allowlist,
+            worktree: raw.worktree,
+            verify_command,
             http: raw.http,
             mcp: raw.mcp,
             input_schema: raw.input_schema,
@@ -302,6 +332,48 @@ pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String
         agents,
         mcp_proxies,
     })
+}
+
+fn canonicalize_for_boundary(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if let Ok(real) = fs::canonicalize(&normalized) {
+        return real;
+    }
+    let mut trailing: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = normalized.as_path();
+    while !cur.exists() {
+        let Some(parent) = cur.parent() else {
+            return normalized;
+        };
+        if parent == cur {
+            return normalized;
+        }
+        if let Some(name) = cur.file_name() {
+            trailing.push(name.to_os_string());
+        }
+        cur = parent;
+    }
+    let mut base = fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf());
+    for seg in trailing.into_iter().rev() {
+        base.push(seg);
+    }
+    base
 }
 
 pub fn resolve_validated_cwd(
@@ -342,9 +414,9 @@ pub fn resolve_validated_cwd(
     } else {
         default_cwd.join(req)
     };
-    let canon_target = fs::canonicalize(&candidate).unwrap_or(candidate);
+    let canon_target = canonicalize_for_boundary(&candidate);
     for root in allowed {
-        let canon_root = fs::canonicalize(&root).unwrap_or(root);
+        let canon_root = canonicalize_for_boundary(&root);
         if canon_target == canon_root || canon_target.starts_with(&canon_root) {
             return Ok(canon_target);
         }
@@ -418,4 +490,89 @@ pub fn write_join_env(path: &Path, parsed: &ParsedJoinUri) -> Result<(), String>
         updates.push(("WS_SECRET", secret));
     }
     upsert_dotenv_0600(path, &updates, &["NODE_ID", "PRIVATE_KEY_HEX"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_verify_command_and_worktree_from_yaml() {
+        let yaml = r#"
+worker:
+  name: edge-node-1
+  maxConcurrency: 4
+agents:
+  - name: fixer-sh
+    driver: exec
+    binary: /bin/sh
+    args: ["-c", "echo ok"]
+    worktree: true
+    verifyCommand: ["sh", "-c", "test -f fixed.txt"]
+  - name: checker-git
+    driver: exec
+    binary: /usr/bin/git
+    args: ["status"]
+    verifyCommand: ["git", "status"]
+"#;
+        let parsed = parse_worker_yaml(yaml).expect("valid anyagent.yaml");
+        assert_eq!(parsed.agents.len(), 2);
+
+        let a0 = &parsed.agents[0];
+        assert_eq!(a0.name, "fixer-sh");
+        assert_eq!(a0.worktree, Some(true));
+        assert_eq!(
+            a0.verify_command.as_deref(),
+            Some(&["sh".to_string(), "-c".to_string(), "test -f fixed.txt".to_string()][..])
+        );
+
+        let a1 = &parsed.agents[1];
+        assert_eq!(a1.name, "checker-git");
+        assert_eq!(a1.worktree, None);
+        assert_eq!(
+            a1.verify_command.as_deref(),
+            Some(&["git".to_string(), "status".to_string()][..])
+        );
+    }
+
+    #[test]
+    fn rejects_empty_or_blank_verify_command_arrays() {
+        let empty_arr_yaml = r#"
+agents:
+  - name: bad-empty
+    binary: /bin/sh
+    verifyCommand: []
+"#;
+        let err = parse_worker_yaml(empty_arr_yaml).expect_err("empty verifyCommand must fail");
+        assert!(
+            err.contains("verifyCommand"),
+            "expected verifyCommand error, got: {err}"
+        );
+
+        let blank_bin_yaml = r#"
+agents:
+  - name: bad-bin
+    binary: /bin/sh
+    verifyCommand: ["   ", "status"]
+"#;
+        let err2 = parse_worker_yaml(blank_bin_yaml).expect_err("blank verifyCommand binary must fail");
+        assert!(
+            err2.contains("verifyCommand"),
+            "expected verifyCommand binary error, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn resolve_validated_cwd_blocks_traversal_outside_allowed_roots() {
+        let yaml = r#"
+agents:
+  - name: scoped
+    binary: /bin/sh
+    cwd: /tmp
+    allowedCwds: ["/tmp"]
+"#;
+        let settings = parse_worker_yaml(yaml).unwrap();
+        let agent = &settings.agents[0];
+        assert!(resolve_validated_cwd(agent, Some("/tmp/../../etc")).is_err());
+    }
 }

@@ -72,6 +72,8 @@ pub fn build_bwrap_args(
             rw_dirs.push(PathBuf::from(d));
         }
     }
+    rw_dirs.sort_by_key(|p| p.as_os_str().len());
+    rw_dirs.dedup();
     for dir in rw_dirs {
         if dir.exists() {
             let s = dir.to_string_lossy().to_string();

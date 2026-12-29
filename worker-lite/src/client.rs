@@ -305,9 +305,10 @@ async fn connect_once(
                             let execution_id = params.get("executionId").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let context = params.get("context").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let cwd = params.get("cwd").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            let worktree = params.get("worktree").and_then(|x| x.as_bool()).unwrap_or(false);
                             let tool_args = params.get("toolArgs").cloned();
 
-                            // Fail-closed local agent resolution (SEC-03: never execute arbitrary Hub binary/args)
+                            // Fail-closed local agent resolution (SEC-03: never execute arbitrary Hub binary/args/verifyCommand)
                             let matched = agents.iter().find(|a| {
                                 if let Some(aname) = req_agent {
                                     a.name == aname
@@ -333,9 +334,9 @@ async fn connect_once(
 
                             let spawn_res = match agent.driver.as_str() {
                                 "http" => spawn_http_task(agent, task_id.clone(), execution_id.clone(), context, out_tx.clone(), ctrl_rx, done_tx),
-                                "pty" => spawn_pty_task(agent, task_id.clone(), execution_id.clone(), context, cwd, out_tx.clone(), ctrl_rx, done_tx),
+                                "pty" => spawn_pty_task(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, out_tx.clone(), ctrl_rx, done_tx),
                                 "mcp-proxy" => proxy_mgr.spawn_proxy_task(agent, task_id.clone(), execution_id.clone(), context, tool_args, out_tx.clone(), done_tx),
-                                _ => spawn_exec_task(agent, task_id.clone(), execution_id.clone(), context, cwd, out_tx.clone(), ctrl_rx, done_tx),
+                                _ => spawn_exec_task(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, out_tx.clone(), ctrl_rx, done_tx),
                             };
 
                             match spawn_res {
