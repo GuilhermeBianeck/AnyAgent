@@ -28,7 +28,7 @@ No inbound firewall rules on workers, no SSH keys, no cloud relay. Every worker 
 ```bash
 # Machine 1 — Linux GPU Box (Ollama + ComfyUI, or <3 MB Rust worker-lite)
 anyagent worker join anyagent://join/<TOKEN_1> --recipe ollama,comfyui
-# (Or custom Python PyTorch/vLLM worker: pip install "git+https://github.com/GuilhermeBianeck/AnyAgent.git#subdirectory=python-sdk")
+# (Or custom Python PyTorch/vLLM worker: pip install anyagent-worker)
 
 # Machine 2 — Cloud VPS (OpenAI Codex CLI, sandboxed with bubblewrap)
 anyagent worker join anyagent://join/<TOKEN_2> --recipe codex

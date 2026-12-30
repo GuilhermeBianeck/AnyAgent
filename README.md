@@ -112,8 +112,9 @@ cd AnyAgent
 docker pull ghcr.io/guilhermebianeck/anyagent/hub:latest
 docker pull ghcr.io/guilhermebianeck/anyagent/worker:latest
 
-# Python Worker SDK (async Protocol v3 worker):
-pip install "git+https://github.com/GuilhermeBianeck/AnyAgent.git#subdirectory=python-sdk"
+# Python & TypeScript Worker SDKs (Protocol v3):
+pip install anyagent-worker
+npm install @gbianeck/anyagent-sdk
 ```
 
 ---
@@ -204,7 +205,7 @@ See [`anyagent.yaml.example`](anyagent.yaml.example) and [`recipes/`](recipes/) 
 | [`worker-lite/`](worker-lite/) | `1.9 MB` static Rust Worker (`< 3 MB` RSS) with full 4-driver, OS/container sandbox, and verified Git worktree parity |
 | [`cli/`](cli/) | Unified `anyagent` CLI & Node 22 Single-Executable Application (SEA) bundler (`hub`, `worker`, `ctl`, `quickstart`, `recipes`, `doctor`, `service`, `wire-mcp`, `demo-security`) |
 | [`sdk/`](sdk/) | TypeScript Worker SDK (`npm install @gbianeck/anyagent-sdk` — Protocol v3 mutual-Ed25519 handshake, task handles, structured outputs) |
-| [`python-sdk/`](python-sdk/) | Async Python Worker SDK (`anyagent-worker`) for PyTorch, vLLM, ComfyUI, and ML pipelines |
+| [`python-sdk/`](python-sdk/) | Async Python Worker SDK (`pip install anyagent-worker` — PyTorch, vLLM, ComfyUI, and ML pipelines) |
 | [`recipes/`](recipes/) | SHA-256 manifest-pinned worker recipes bundled directly into the CLI & SEA binary |
 
 ---
