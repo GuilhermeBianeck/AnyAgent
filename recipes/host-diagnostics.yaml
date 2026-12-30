@@ -1,0 +1,36 @@
+# Recipe: Read-only Docker & Linux/macOS host diagnostics (shell:false, strict sandbox)
+name: host-diagnostics
+driver: exec
+description: Read-only Docker container list, stats, and disk-usage diagnostics
+capabilities: [docker, diagnostics, linux, ops, readonly]
+agents:
+  - name: docker-ps
+    driver: exec
+    binary: docker
+    args: ["ps", "--format", "table {{.Names}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}"]
+    description: List running Docker containers (read-only)
+    capabilities: [docker, diagnostics, ops, readonly]
+    contextAware: false
+    concurrency: 2
+    sandbox: strict
+    parser: plain
+  - name: docker-stats
+    driver: exec
+    binary: docker
+    args: ["stats", "--no-stream", "--format", "table {{.Name}}\t{{.CPUPerc}}\t{{.MemUsage}}\t{{.PIDs}}"]
+    description: Snapshot Docker container CPU and memory stats (read-only)
+    capabilities: [docker, diagnostics, ops, readonly]
+    contextAware: false
+    concurrency: 2
+    sandbox: strict
+    parser: plain
+  - name: disk-usage
+    driver: exec
+    binary: df
+    args: ["-h"]
+    description: Check host filesystem disk usage (read-only)
+    capabilities: [diagnostics, linux, ops, readonly]
+    contextAware: false
+    concurrency: 2
+    sandbox: strict
+    parser: plain

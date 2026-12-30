@@ -68,7 +68,7 @@ test('v1.1.0 Recipes: official recipes use fixed non-hanging args, llama3.2 defa
 
     const verified = verifyAllRecipes();
     assert.equal(verified.ok, true, `Embedded recipes verify failed: ${verified.errors.join('; ')}`);
-    assert.equal(verified.checked.length, 10);
+    assert.equal(verified.checked.length, 14);
   } finally {
     process.chdir(prevCwd);
     if (prevEnv === undefined) delete process.env.ANYAGENT_RECIPES_DIR;

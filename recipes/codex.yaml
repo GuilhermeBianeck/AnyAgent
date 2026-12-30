@@ -8,6 +8,7 @@ agents:
     driver: exec
     binary: codex
     args: ["exec", "--full-auto", "--skip-git-repo-check", "-"]
+    resumeArgs: ["exec", "resume", "{{session_id}}", "--full-auto", "--skip-git-repo-check", "-"]
     parser: auto
     description: OpenAI Codex CLI coding assistant
     capabilities: [coding, testing, refactoring, patch]

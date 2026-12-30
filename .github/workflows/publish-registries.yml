@@ -23,14 +23,34 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Check if server.json version is already published on Official MCP Registry
+        id: check_mcp
+        run: |
+          SERVER_NAME="$(node -p 'require("./server.json").name')"
+          SERVER_VERSION="$(node -p 'require("./server.json").version')"
+          echo "Checking Official MCP Registry for ${SERVER_NAME}@${SERVER_VERSION}..."
+          RESP="$(curl -fsSL "https://registry.modelcontextprotocol.io/v0.1/servers?search=${SERVER_NAME}" || echo '{"servers":[]}')"
+          ALREADY="$(SERVER_NAME="$SERVER_NAME" SERVER_VERSION="$SERVER_VERSION" node -e '
+            const data = JSON.parse(process.argv[1]);
+            const name = process.env.SERVER_NAME;
+            const ver = process.env.SERVER_VERSION;
+            const hit = Array.isArray(data.servers) && data.servers.some(s =>
+              s && s.server && s.server.name === name && s.server.version === ver
+            );
+            console.log(hit ? "true" : "false");
+          ' "$RESP")"
+          echo "already_published=${ALREADY}" >> "$GITHUB_OUTPUT"
+          echo "already_published=${ALREADY}"
+
       - name: Build and push OCI-labeled Hub image to GHCR
+        if: steps.check_mcp.outputs.already_published != 'true'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO_LOWER: ${{ github.repository }}
           RAW_TAG: ${{ inputs.version_tag || github.ref_name }}
         run: |
           TAG="$RAW_TAG"
-          if [[ "$TAG" != v* ]]; then TAG="v1.1.0"; fi
+          if [[ "$TAG" != v* ]]; then TAG="v$(node -p 'require("./server.json").version')"; fi
           REPO="$(echo "$REPO_LOWER" | tr '[:upper:]' '[:lower:]')"
           echo "$GHCR_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
           docker buildx create --use --name anyagent-reg-builder || docker buildx use anyagent-reg-builder
@@ -43,6 +63,7 @@ jobs:
             ./hub
 
       - name: Validate & publish server.json via GitHub OIDC
+        if: steps.check_mcp.outputs.already_published != 'true'
         run: |
           curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz" | tar xz mcp-publisher
           chmod +x ./mcp-publisher
@@ -50,11 +71,14 @@ jobs:
           ./mcp-publisher login github-oidc
           ./mcp-publisher publish --skip-existing
 
+      - name: Skip notice (already published)
+        if: steps.check_mcp.outputs.already_published == 'true'
+        run: echo "Official MCP Registry already hosts this exact server.json version — skipping idempotently."
+
   pypi:
     name: PyPI (anyagent-worker via Trusted Publishing or PYPI_API_TOKEN)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    continue-on-error: true
     permissions:
       contents: read
       id-token: write
@@ -91,7 +115,21 @@ jobs:
           node-version: '22.x'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Check if @gbianeck/anyagent-sdk version already exists on npm
+        id: check_npm
+        working-directory: sdk
+        run: |
+          SDK_VERSION="$(node -p 'require("./package.json").version')"
+          EXISTING="$(npm view "@gbianeck/anyagent-sdk@${SDK_VERSION}" version 2>/dev/null || true)"
+          if [[ "$EXISTING" == "$SDK_VERSION" ]]; then
+            echo "Already published @gbianeck/anyagent-sdk@${SDK_VERSION} on npm — skipping."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build & publish @gbianeck/anyagent-sdk
+        if: steps.check_npm.outputs.already_published != 'true'
         working-directory: sdk
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

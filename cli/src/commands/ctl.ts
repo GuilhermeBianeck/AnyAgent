@@ -11,6 +11,7 @@ import { existsSync, unlinkSync, writeFileSync } from 'fs';
 import { request } from 'http';
 import { homedir, tmpdir } from 'os';
 import { join, resolve } from 'path';
+import { captureLocalDirtyPatch } from '../../../worker/src/worktree.js';
 
 interface GlobalOpts {
   socketPath: string;
@@ -193,11 +194,11 @@ SUBCOMMANDS
   status                             Hub status, fleet summary, active slots
   workers                            List paired workers and concurrency slots
   agents                             List approved agents with drivers and sandboxes
-  run <agent|route> <intent...>      Dispatch a task (--wait <ms> to block for result)
+  run <agent|route> <intent...>      Dispatch a task (--wait <ms>, --sync, --worktree, --verify <cmd>, --cwd <dir>, --session <id>)
   tasks [--limit N]                  List recent tasks
   task <task_id>                     Show a single task
-  apply <task_id> [--cwd DIR] [--check]
-                                     Fetch worktree unified diff and apply via git apply
+  apply <task_id> [--cwd DIR] [--check] [--branch [NAME]]
+                                     Fetch worktree unified diff and apply via git apply (optionally on a new branch)
   cancel <task_id>                   Cancel a queued, pending, or running task
   approvals                          List pending approval tasks + global mode
   approve <task_id> [approve|deny|trust]
@@ -209,8 +210,8 @@ SUBCOMMANDS
   audit [--limit N]                  Show recent MCP/A2A audit records
   logs [-f]                          Stream live EventBus events (SSE)
   console-link [--url http://...]    Mint a one-time Operator Console magic login link
-  council <prompt...> [--agents a,b] [--judge j] [--project p]
-                                     Run Multi-Model Council in parallel (+ optional Judge)
+  council <prompt...> [--agents a,b] [--judge j] [--project p] [--sync] [--worktree] [--verify "<cmd>"] [--cwd DIR] [--timeout MS]
+                                     Run Multi-Model Council in parallel (+ optional Judge & dirty-tree sync)
   fallback <prompt...> --agents a,b  Run prompt with automatic failover chain
   memory [list|save|search|delete]   Manage cross-model local Shared Memory Vault
   schedule [list|add|run|delete]     Manage local Scheduled Agent Cron Jobs
@@ -224,6 +225,16 @@ SUBCOMMANDS
 function getFlag(args: string[], flag: string): string | undefined {
   const i = args.indexOf(flag);
   return i >= 0 && i + 1 < args.length ? args[i + 1] : undefined;
+}
+
+function splitVerifyCommand(raw: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(raw)) !== null) {
+    tokens.push((m[1] !== undefined ? m[1].replace(/\\(["\\])/g, '$1') : m[2] ?? m[3]) ?? '');
+  }
+  return tokens.filter(Boolean);
 }
 
 export async function runCtl(argv: string[]): Promise<number> {
@@ -274,22 +285,43 @@ export async function runCtl(argv: string[]): Promise<number> {
     case 'run': {
       const agent = args[0];
       if (!agent) {
-        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>]');
+        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>] [--sync] [--worktree] [--verify <cmd>] [--cwd <dir>] [--session <id>]');
         return 1;
       }
       const waitStr = getFlag(args, '--wait');
       const timeoutMs = waitStr ? parseInt(waitStr, 10) : 0;
+      const syncDirty = args.includes('--sync');
+      const worktree = syncDirty || args.includes('--worktree');
+      const verifyRaw = getFlag(args, '--verify');
+      const verifyCmd = verifyRaw ? splitVerifyCommand(verifyRaw) : undefined;
+      const cwdArg = getFlag(args, '--cwd');
+      const sessionId = getFlag(args, '--session');
       const intentParts: string[] = [];
       for (let i = 1; i < args.length; i++) {
-        if (args[i] === '--wait') { i++; continue; }
-        intentParts.push(args[i]);
+        if (['--wait', '--verify', '--cwd', '--session'].includes(args[i]!)) { i++; continue; }
+        if (args[i] === '--sync' || args[i] === '--worktree') continue;
+        intentParts.push(args[i]!);
       }
       const intent = intentParts.join(' ').trim();
       if (!intent) {
-        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>]');
+        console.error('Usage: anyagent ctl run <agent|route> <intent...> [--wait <ms>] [--sync] [--worktree] [--verify <cmd>] [--cwd <dir>] [--session <id>]');
         return 1;
       }
-      const r = await adminRequest(opts.socketPath, 'POST', '/v1/tasks', { agent, intent, timeoutMs });
+      let basePatch: string | undefined;
+      if (syncDirty) {
+        const cap = captureLocalDirtyPatch(cwdArg ? resolve(cwdArg) : process.cwd());
+        if (cap.patch.trim()) basePatch = cap.patch;
+      }
+      const r = await adminRequest(opts.socketPath, 'POST', '/v1/tasks', {
+        agent,
+        intent,
+        timeoutMs,
+        ...(cwdArg ? { cwd: cwdArg } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(worktree ? { worktree: true } : {}),
+        ...(verifyCmd && verifyCmd.length > 0 ? { verifyCmd } : {}),
+        ...(basePatch ? { basePatch } : {}),
+      });
       return out(r.data, r.status);
     }
 
@@ -308,16 +340,63 @@ export async function runCtl(argv: string[]): Promise<number> {
     case 'apply': {
       const checkOnly = args.includes('--check');
       const targetCwd = resolve(getFlag(args, '--cwd') ?? process.cwd());
+      let requestedBranch: string | undefined;
+      let createBranch = false;
       const positional: string[] = [];
       for (let i = 0; i < args.length; i++) {
-        if (args[i] === '--cwd') { i++; continue; }
-        if (args[i] === '--check') continue;
-        positional.push(args[i]!);
+        const tok = args[i]!;
+        if (tok === '--cwd') { i++; continue; }
+        if (tok === '--check') continue;
+        if (tok.startsWith('--branch=')) {
+          createBranch = true;
+          requestedBranch = tok.slice('--branch='.length).trim();
+          continue;
+        }
+        if (tok === '--branch') {
+          createBranch = true;
+          const next = args[i + 1];
+          if (next && !next.startsWith('-')) {
+            // Disambiguate `apply --branch my-fix task_123` vs `apply task_123 --branch` vs `apply task_123 --branch my-fix`
+            if (positional.length >= 1 || i + 2 < args.length) {
+              requestedBranch = next.trim();
+              i++;
+            }
+          }
+          continue;
+        }
+        positional.push(tok);
       }
       const taskId = positional[0];
       if (!taskId) {
-        console.error('Usage: anyagent ctl apply <task_id> [--cwd <dir>] [--check]');
+        console.error('Usage: anyagent ctl apply <task_id> [--cwd <dir>] [--check] [--branch [name]]');
         return 1;
+      }
+
+      const branchName = createBranch
+        ? (requestedBranch || `anyagent/${taskId.replace(/[^A-Za-z0-9._/-]/g, '-')}`)
+        : undefined;
+
+      if (branchName !== undefined) {
+        const refCheck = spawnSync('git', ['check-ref-format', '--branch', branchName], {
+          cwd: targetCwd,
+          encoding: 'utf-8',
+        });
+        if (refCheck.status !== 0) {
+          const errMsg = `Invalid branch name "${branchName}": ${(refCheck.stderr || refCheck.stdout).trim()}`;
+          if (opts.json) return out({ ok: false, taskId, cwd: targetCwd, branch: branchName, error: errMsg }, 400);
+          console.error(`[ctl] ${errMsg}`);
+          return 1;
+        }
+        const existsRes = spawnSync('git', ['show-ref', '--verify', '--quiet', `refs/heads/${branchName}`], {
+          cwd: targetCwd,
+          encoding: 'utf-8',
+        });
+        if (existsRes.status === 0) {
+          const errMsg = `Branch "${branchName}" already exists in ${targetCwd}`;
+          if (opts.json) return out({ ok: false, taskId, cwd: targetCwd, branch: branchName, error: errMsg }, 409);
+          console.error(`[ctl] ${errMsg}`);
+          return 1;
+        }
       }
 
       let diffText: string | null = null;
@@ -367,29 +446,62 @@ export async function runCtl(argv: string[]): Promise<number> {
       const tmpPatch = join(tmpdir(), `anyagent-apply-${randomBytes(6).toString('hex')}.patch`);
       try {
         writeFileSync(tmpPatch, normalizedDiff, { mode: 0o600 });
-        const gitArgs = checkOnly
-          ? ['apply', '--check', '--whitespace=nowarn', tmpPatch]
-          : ['apply', '--whitespace=nowarn', tmpPatch];
-        const applyOut = spawnSync('git', gitArgs, { cwd: targetCwd, encoding: 'utf-8' });
-        if (applyOut.status !== 0) {
-          const errMsg = (applyOut.stderr || applyOut.stdout || 'git apply failed').trim();
+        // Always pre-flight check before creating any branch or modifying the working tree
+        const preCheckOut = spawnSync('git', ['apply', '--check', '--whitespace=nowarn', tmpPatch], {
+          cwd: targetCwd,
+          encoding: 'utf-8',
+        });
+        if (preCheckOut.status !== 0) {
+          const errMsg = (preCheckOut.stderr || preCheckOut.stdout || 'git apply --check failed').trim();
           if (opts.json) {
-            return out({ ok: false, taskId, cwd: targetCwd, check: checkOnly, error: errMsg }, 409);
+            return out({ ok: false, taskId, cwd: targetCwd, ...(branchName ? { branch: branchName } : {}), check: checkOnly, error: errMsg }, 409);
           }
           console.error(`[ctl] git apply failed in ${targetCwd}: ${errMsg}`);
           return 1;
+        }
+
+        if (!checkOnly) {
+          if (branchName) {
+            const brOut = spawnSync('git', ['checkout', '-b', branchName], { cwd: targetCwd, encoding: 'utf-8' });
+            if (brOut.status !== 0) {
+              const errMsg = (brOut.stderr || brOut.stdout || 'git checkout -b failed').trim();
+              if (opts.json) {
+                return out({ ok: false, taskId, cwd: targetCwd, branch: branchName, error: errMsg }, 409);
+              }
+              console.error(`[ctl] Failed to create branch "${branchName}": ${errMsg}`);
+              return 1;
+            }
+          }
+          const applyOut = spawnSync('git', ['apply', '--whitespace=nowarn', tmpPatch], {
+            cwd: targetCwd,
+            encoding: 'utf-8',
+          });
+          if (applyOut.status !== 0) {
+            const errMsg = (applyOut.stderr || applyOut.stdout || 'git apply failed').trim();
+            if (opts.json) {
+              return out({ ok: false, taskId, cwd: targetCwd, ...(branchName ? { branch: branchName } : {}), check: false, error: errMsg }, 409);
+            }
+            console.error(`[ctl] git apply failed in ${targetCwd}: ${errMsg}`);
+            return 1;
+          }
         }
       } finally {
         try { unlinkSync(tmpPatch); } catch { /* ignore */ }
       }
 
       if (opts.json) {
-        return out({ ok: true, taskId, cwd: targetCwd, check: checkOnly }, 200);
+        return out({
+          ok: true,
+          taskId,
+          cwd: targetCwd,
+          ...(branchName ? { branch: branchName } : {}),
+          check: checkOnly,
+        }, 200);
       }
       return out(
         checkOnly
-          ? `Patch check passed for task ${taskId} in ${targetCwd}`
-          : `Applied patch from task ${taskId} in ${targetCwd}`,
+          ? `Patch check passed for task ${taskId} in ${targetCwd}${branchName ? ` (target branch: ${branchName})` : ''}`
+          : `Applied patch from task ${taskId} in ${targetCwd}${branchName ? ` on new branch ${branchName}` : ''}`,
       );
     }
 
@@ -532,18 +644,39 @@ export async function runCtl(argv: string[]): Promise<number> {
       const agentsRaw = getFlag(args, '--agents');
       const judge = getFlag(args, '--judge');
       const project = getFlag(args, '--project');
+      const cwdArg = getFlag(args, '--cwd');
+      const verifyRaw = getFlag(args, '--verify');
+      const timeoutStr = getFlag(args, '--timeout');
+      const syncDirty = args.includes('--sync');
+      const worktree = syncDirty || args.includes('--worktree');
+      const verifyCmd = verifyRaw ? splitVerifyCommand(verifyRaw) : undefined;
+      const timeoutMs = timeoutStr ? parseInt(timeoutStr, 10) : undefined;
       const promptParts: string[] = [];
       for (let i = 0; i < args.length; i++) {
-        if (['--agents', '--judge', '--project'].includes(args[i])) { i++; continue; }
-        promptParts.push(args[i]);
+        if (['--agents', '--judge', '--project', '--cwd', '--verify', '--timeout'].includes(args[i]!)) { i++; continue; }
+        if (args[i] === '--sync' || args[i] === '--worktree') continue;
+        promptParts.push(args[i]!);
       }
       const prompt = promptParts.join(' ').trim();
-      if (!prompt) { console.error('Usage: anyagent ctl council <prompt...> [--agents a,b] [--judge j]'); return 1; }
+      if (!prompt) {
+        console.error('Usage: anyagent ctl council <prompt...> [--agents a,b] [--judge j] [--sync] [--worktree] [--verify "<cmd>"] [--cwd dir] [--timeout ms]');
+        return 1;
+      }
+      let basePatch: string | undefined;
+      if (syncDirty) {
+        const cap = captureLocalDirtyPatch(cwdArg ? resolve(cwdArg) : process.cwd());
+        if (cap.patch.trim()) basePatch = cap.patch;
+      }
       const r = await adminRequest(opts.socketPath, 'POST', '/v1/council', {
         prompt,
         agents: agentsRaw ? agentsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined,
         judge,
         project,
+        ...(cwdArg ? { cwd: cwdArg } : {}),
+        ...(worktree ? { worktree: true } : {}),
+        ...(verifyCmd && verifyCmd.length > 0 ? { verifyCmd } : {}),
+        ...(basePatch ? { basePatch } : {}),
+        ...(timeoutMs && Number.isFinite(timeoutMs) ? { timeoutMs } : {}),
       });
       return out(r.data, r.status);
     }

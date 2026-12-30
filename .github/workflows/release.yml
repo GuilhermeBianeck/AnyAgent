@@ -157,10 +157,10 @@ jobs:
       - name: List artifacts
         run: ls -la dist/
 
-      - name: Generate updated Homebrew formula
+      - name: Generate updated Homebrew formulas
         run: |
           TAG="${GITHUB_REF_NAME#v}"
-          ./packaging/homebrew/update-formula.sh "$TAG" dist dist/anyagent.rb
+          ./packaging/homebrew/update-formula.sh "$TAG" dist dist/anyagent.rb dist/anyagent-worker-lite.rb
 
       - name: Create GitHub Release + upload binaries
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
@@ -199,8 +199,32 @@ jobs:
             dist/anyagent-worker-lite-linux-arm64.tar.gz
             dist/anyagent-worker-lite-linux-arm64.tar.gz.sha256
             dist/anyagent.rb
+            dist/anyagent-worker-lite.rb
           generate_release_notes: true
           fail_on_unmatched_files: true
+
+      - name: Update GuilhermeBianeck/homebrew-tap (optional, requires HOMEBREW_TAP_TOKEN)
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
+            echo "HOMEBREW_TAP_TOKEN not configured — skipping automatic tap push (updated formulas uploaded to release assets)."
+            exit 0
+          fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/GuilhermeBianeck/homebrew-tap.git" /tmp/homebrew-tap
+          cp dist/anyagent.rb /tmp/homebrew-tap/Formula/anyagent.rb
+          cp dist/anyagent-worker-lite.rb /tmp/homebrew-tap/Formula/anyagent-worker-lite.rb
+          cd /tmp/homebrew-tap
+          if git diff --quiet; then
+            echo "homebrew-tap already up to date for ${TAG}"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/anyagent.rb Formula/anyagent-worker-lite.rb
+          git commit -m "chore: bump anyagent and anyagent-worker-lite to ${TAG}"
+          git push origin main
 
   docker:
     needs: build

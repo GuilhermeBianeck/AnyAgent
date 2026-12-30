@@ -1,0 +1,18 @@
+# Recipe: llama.cpp `llama-server` (local GGUF OpenAI-compatible HTTP)
+name: llama-server
+driver: http
+description: Local llama.cpp llama-server inference (GGUF, OpenAI-compat SSE)
+capabilities: [llm, local, gguf, llama-cpp, coding]
+agents:
+  - name: llama-server
+    driver: http
+    description: Local llama.cpp server (private, zero-cloud GGUF)
+    capabilities: [llm, local, gguf, llama-cpp, coding]
+    concurrency: 2
+    resourceLock: gpu0
+    sandbox: none
+    http:
+      url: http://127.0.0.1:8081/v1/chat/completions
+      format: openai
+      model: local-gguf
+      timeoutMs: 300000

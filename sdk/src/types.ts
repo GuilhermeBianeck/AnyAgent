@@ -111,6 +111,8 @@ export interface SpawnParams {
   worktree?: boolean; // isolated ephemeral git worktree execution + diff capture
   verifyCmd?: string[] | string; // optional allowlisted test-runner verification command (or legacy label)
   basePatch?: string; // optional unified git diff from caller's dirty workspace applied inside isolated worktree
+  sessionId?: string; // logical caller conversation session ID for stateful resume
+  resumeSessionId?: string; // worker-local native CLI session/thread ID (e.g. claude --resume / codex resume)
   interactive?: boolean; // true for TTY-attached sessions (do not send EOF)
 }
 
@@ -154,6 +156,7 @@ export interface ResultPayload {
   text: string; // markdown
   worktreeDiff?: string; // full uncapped unified git diff (up to 512 KiB)
   verifyPassed?: boolean; // deterministic verification verdict when verifyCommand/verifyCmd ran
+  workerSessionId?: string; // captured native CLI session/thread ID for subsequent resume
 }
 
 export interface ErrorPayload {

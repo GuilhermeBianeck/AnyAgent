@@ -18,20 +18,21 @@ import { runWorker } from '../src/run.js';
 
 const RECIPES_DIR = resolve(process.cwd(), '..', 'recipes');
 
-test('P3.2 Signed Recipes Registry: all 10 recipes verify cleanly against SHA-256 manifest', () => {
+test('P3.2 Signed Recipes Registry: all 14 recipes verify cleanly against SHA-256 manifest', () => {
   const listed = listRecipes(RECIPES_DIR);
-  assert.equal(listed.length, 10, 'Expected 10 curated production recipes');
+  assert.equal(listed.length, 14, 'Expected 14 curated production recipes');
   const names = listed.map(r => r.name);
   for (const expected of [
     'claude-code', 'codex', 'gemini-cli', 'ollama', 'vllm',
     'comfyui', 'aider', 'goose', 'xcode-mcp', 'postgres-mcp',
+    'mlx-lm', 'llama-server', 'playwright-mcp', 'host-diagnostics',
   ]) {
     assert.ok(names.includes(expected), `Missing recipe ${expected}`);
   }
 
   const verified = verifyAllRecipes(RECIPES_DIR);
   assert.equal(verified.ok, true, `Recipe verification failed: ${verified.errors.join('; ')}`);
-  assert.equal(verified.checked.length, 10);
+  assert.equal(verified.checked.length, 14);
 });
 
 test('P3.2 Signed Recipes Registry: tampered recipe YAML fails closed with SHA-256 mismatch', () => {

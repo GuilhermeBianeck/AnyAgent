@@ -87,7 +87,7 @@ function isLikelyDotEnvUnquotedSecret(rawRhs: string): boolean {
 const SECRET_RULES: SecretRule[] = [
   { kind: 'PEM_PRIVATE_KEY', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]{16,4096}?-----END [A-Z0-9 ]*PRIVATE KEY-----/g },
   { kind: 'ANTHROPIC_KEY', re: /\bsk-ant-[A-Za-z0-9_-]{20,}\b/g },
-  { kind: 'STRIPE_KEY', re: /\b(?:sk|rk|whsec)_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
+  { kind: 'STRIPE_KEY', re: /\b(?:(?:sk|rk)_(?:live|test)_|whsec_)[A-Za-z0-9]{16,}\b/g },
   { kind: 'OPENAI_KEY', re: /\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}\b/g },
   { kind: 'GITHUB_TOKEN', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{30,}\b/g },
   { kind: 'AWS_ACCESS_KEY', re: /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g },
@@ -99,16 +99,16 @@ const SECRET_RULES: SecretRule[] = [
     re: /\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp|amqps):\/\/[^:\s/"']*:[^@\s"']+@[^\s"'<>]+/gi,
     validate: (match) => !match.includes('[REDACTED:') && !match.includes('__AA_VAULT_'),
   },
-  // Quoted string-literal secret assignment in code or config (`JWT_SECRET = "9f8e7d6c5b4a..."`)
+  // Quoted string-literal secret assignment in code or config (`JWT_SECRET = "9f8e7d6c5b4a..."`, `API_KEY = "..."`)
   {
     kind: 'ENV_SECRET',
-    re: /\b([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY)|(?:apiKey|api_key|clientSecret|client_secret|accessToken|access_token|jwtSecret|jwt_secret|authToken|password))\s*=\s*(["'])([^"'\r\n]{12,})\2/g,
+    re: /\b((?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN|PASSWORD|PASSWD)|(?:apiKey|api_key|clientSecret|client_secret|accessToken|access_token|jwtSecret|jwt_secret|authToken|password))\s*=\s*(["'])([^"'\r\n]{12,})\2/g,
     validate: (_match, _lhs, _quote, val) => isLikelyLiteralSecretValue(val),
   },
   // Start-of-line `.env` / `export KEY=value` unquoted secret assignment
   {
     kind: 'ENV_SECRET',
-    re: /^[ \t]*(?:export[ \t]+)?([A-Z][A-Z0-9_]*(?:API_KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_KEY))[ \t]*=[ \t]*([^\s"'#;()][^\s"'#;]*)$/gm,
+    re: /^[ \t]*(?:export[ \t]+)?((?:[A-Z][A-Z0-9_]*_)?(?:API_KEY|SECRET_KEY|ACCESS_KEY|PRIVATE_KEY|SECRET|TOKEN|PASSWORD|PASSWD))[ \t]*=[ \t]*([^\s"'#;()][^\s"'#;]*)$/gm,
     validate: (_match, _lhs, rhs) => isLikelyDotEnvUnquotedSecret(rhs),
   },
 ];

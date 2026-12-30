@@ -15,7 +15,7 @@
  */
 
 import {
-  getAllAgents, getHubKv, getNodeById, getQueuedTasksByNodeId, nodeDisplayAlias,
+  getAllAgents, getAgentSession, getLatestAgentSession, getHubKv, getNodeById, getQueuedTasksByNodeId, nodeDisplayAlias,
 } from './db.js';
 import { isNodeOnline } from './gateway.js';
 import { scheduler } from './scheduler.js';
@@ -509,7 +509,7 @@ function prepareCandidate(agent: AgentRow): PreparedCandidate {
 export function routeIntent(
   intent: string,
   allow?: (agent: AgentRow) => boolean,
-  opts?: { cwd?: string; project?: string },
+  opts?: { cwd?: string; project?: string; sessionId?: string },
 ): HybridRoutingResult {
   // Stage 1 — Hard Eligibility
   const allAllowed = getAllAgents().filter(a => !allow || allow(a));
@@ -591,6 +591,16 @@ export function routeIntent(
   const k1 = 1.5;
   const b = 0.75;
   const semanticEnabled = process.env.ROUTER_LOCAL_SEMANTIC !== '0';
+  const latestAffinity = opts?.sessionId?.trim() ? getLatestAgentSession(opts.sessionId.trim()) : undefined;
+  const namedAffinityCache = new Map<string, ReturnType<typeof getAgentSession>>();
+  const getAffinityForAgent = (agentName: string) => {
+    const sid = opts?.sessionId?.trim();
+    if (!sid) return undefined;
+    if (!namedAffinityCache.has(agentName)) {
+      namedAffinityCache.set(agentName, getAgentSession(sid, agentName));
+    }
+    return namedAffinityCache.get(agentName);
+  };
 
   const scored: Array<{
     cand: PreparedCandidate;
@@ -630,6 +640,18 @@ export function routeIntent(
     if (cwdEval && cwdEval.scoreDelta !== 0) {
       matchScore += cwdEval.scoreDelta;
       if (cwdEval.reason) reasons.push(cwdEval.reason);
+    }
+
+    // 2a+. Stateful session affinity bonus (keep multi-turn session on the same online machine + CLI session)
+    if (opts?.sessionId?.trim()) {
+      const exactAff = getAffinityForAgent(c.agent.name);
+      if (latestAffinity && latestAffinity.agent_name === c.agent.name && latestAffinity.node_id === c.agent.node_id) {
+        matchScore += 15;
+        reasons.push('session-affinity');
+      } else if (exactAff && exactAff.node_id === c.agent.node_id) {
+        matchScore += 12;
+        reasons.push('session-affinity');
+      }
     }
 
     // 2b. Capability tag matches (exact stemmed & meaningful prefix >= 4 chars)

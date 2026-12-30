@@ -36,6 +36,10 @@ pub struct McpProxyConfig {
     #[serde(default, rename = "envAllowlist")]
     pub env_allowlist: Vec<String>,
     #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default, rename = "headersEnv")]
+    pub headers_env: HashMap<String, String>,
+    #[serde(default)]
     pub prefix: Option<String>,
 }
 
@@ -81,6 +85,7 @@ pub struct LocalAgentConfig {
     pub env_allowlist: Option<Vec<String>>,
     pub worktree: Option<bool>,
     pub verify_command: Option<Vec<String>>,
+    pub resume_args: Option<Vec<String>>,
     pub http: Option<HttpDriverConfig>,
     #[allow(dead_code)]
     pub mcp: Option<McpProxyConfig>,
@@ -161,6 +166,8 @@ struct RawAgent {
     worktree: Option<bool>,
     #[serde(default, rename = "verifyCommand")]
     verify_command: Option<Vec<String>>,
+    #[serde(default, rename = "resumeArgs")]
+    resume_args: Option<Vec<String>>,
     http: Option<HttpDriverConfig>,
     mcp: Option<McpProxyConfig>,
     #[serde(rename = "inputSchema")]
@@ -247,9 +254,11 @@ pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String
             let mut mcp = raw
                 .mcp
                 .clone()
-                .ok_or_else(|| format!("mcp-proxy agent \"{name}\" requires mcp.command"))?;
-            if mcp.command.as_deref().unwrap_or("").trim().is_empty() {
-                return Err(format!("mcp-proxy agent \"{name}\" requires mcp.command"));
+                .ok_or_else(|| format!("mcp-proxy agent \"{name}\" requires mcp.command or mcp.url"))?;
+            let has_cmd = !mcp.command.as_deref().unwrap_or("").trim().is_empty();
+            let has_url = !mcp.url.as_deref().unwrap_or("").trim().is_empty();
+            if !has_cmd && !has_url {
+                return Err(format!("mcp-proxy agent \"{name}\" requires mcp.command or mcp.url"));
             }
             if mcp.prefix.is_none() {
                 mcp.prefix = Some(name.clone());
@@ -304,6 +313,7 @@ pub fn parse_worker_yaml(yaml_text: &str) -> Result<LoadedWorkerSettings, String
             env_allowlist: raw.env_allowlist,
             worktree: raw.worktree,
             verify_command,
+            resume_args: raw.resume_args,
             http: raw.http,
             mcp: raw.mcp,
             input_schema: raw.input_schema,

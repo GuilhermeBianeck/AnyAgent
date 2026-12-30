@@ -8,6 +8,7 @@ agents:
     driver: exec
     binary: claude
     args: ["-p", "--permission-mode", "acceptEdits"]
+    resumeArgs: ["-p", "--permission-mode", "acceptEdits", "--resume", "{{session_id}}"]
     parser: auto
     description: Claude Code CLI coding assistant
     capabilities: [coding, refactoring, debugging, git, review]

@@ -72,6 +72,8 @@ export interface LocalAgentConfig extends AgentDef {
   worktree?: boolean;
   /** Worker-local verification command (argv array, shell: false) run inside worktree after exit. */
   verifyCommand?: string[];
+  /** Optional complete argv override used when resuming a native CLI session (`{{session_id}}`, optional `{{prompt}}`). */
+  resumeArgs?: string[];
   parser?: 'auto' | 'claude-stream-json' | 'codex-json' | 'plain';
   http?: HttpDriverConfig;
   mcp?: McpProxyConfig;
@@ -112,7 +114,7 @@ const KNOWN_AGENT_KEYS = [
   'name', 'driver', 'binary', 'args', 'description', 'capabilities',
   'contextAware', 'concurrency', 'resourceLock', 'timeoutMs', 'sandbox',
   'container', 'cwd', 'allowedCwds', 'envAllowlist', 'worktree',
-  'verifyCommand', 'parser', 'http', 'mcp', 'inputSchema',
+  'verifyCommand', 'resumeArgs', 'parser', 'http', 'mcp', 'inputSchema',
 ] as const;
 const KNOWN_HTTP_KEYS = ['url', 'method', 'format', 'model', 'headers', 'headersEnv', 'stream', 'timeoutMs'] as const;
 const KNOWN_MCP_KEYS = ['command', 'args', 'cwd', 'envAllowlist', 'url', 'headersEnv', 'prefix', 'capabilities'] as const;
@@ -373,6 +375,7 @@ export function normalizeAgentEntry(
     envAllowlist: a.envAllowlist !== undefined ? asStringArray(a.envAllowlist, 'envAllowlist', name) : undefined,
     worktree: a.worktree === true ? true : undefined,
     verifyCommand: a.verifyCommand !== undefined ? asStringArray(a.verifyCommand, 'verifyCommand', name) : undefined,
+    resumeArgs: a.resumeArgs !== undefined ? asStringArray(a.resumeArgs, 'resumeArgs', name) : undefined,
     parser: typeof a.parser === 'string' ? (a.parser as LocalAgentConfig['parser']) : 'auto',
     http: driver === 'http' ? (a.http as HttpDriverConfig) : undefined,
     mcp: driver === 'mcp-proxy' ? (a.mcp as McpProxyConfig) : undefined,

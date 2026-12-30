@@ -9,8 +9,9 @@
   <a href="docs/demo/anyagent-walkthrough.mp4">2m33s Video Walkthrough</a> &middot;
   <a href="#when-to-use-anyagent-vs-remote-ssh">When to Use</a> &middot;
   <a href="#mcp-tools--patch-sync">MCP Tools</a> &middot;
+  <a href="#benchmarks">Benchmarks</a> &middot;
   <a href="#4-view-operator-console">Console (:3030)</a> &middot;
-  <a href="#security-architecture">Security</a>
+  <a href="docs/LAUNCH-KIT.md">Launch Kit</a>
 </p>
 
 <p align="center">
@@ -50,11 +51,12 @@
 
 - **Editing one remote codebase interactively?** Use **Tailscale + Cursor / VS Code Remote-SSH**. Nothing beats an editor buffer sitting directly on the remote disk.
 - **Need your laptop's Claude Code or Cursor to bridge multiple physical machines at once — without trusting poisoned MCP servers or leaking `.env` secrets to cloud APIs?** That is what **AnyAgent** does:
-  1. **Cross-Machine Hardware & MCP Mesh (`< 3 MB` Rust + Node + Python):** Expose a Mac Studio's Xcode MCP, a Linux RTX workstation's Ollama/ComfyUI, and a headless server's tools through one token-lean MCP endpoint (`< 1,300` tokens in `smart` mode) with **zero inbound worker firewall ports**.
-  2. **Cross-Machine Dirty-Tree Git Worktree Councils & 1-Command Patch Apply:** Sync uncommitted local changes (`base_patch`) into isolated detached `git worktree` sandboxes across local + remote agents, score candidates by allowlisted test execution (`verifyCommand`, `shell: false`), and apply the winning unified diff locally with `anyagent ctl apply <taskId>`.
-  3. **Active MCP Tool-Poisoning Quarantine:** Scans raw worker and `mcp-proxy` metadata for invisible Unicode Tag/Bidi smuggling and prompt hijacks, auto-quarantining hostile tools before any IDE client sees them.
-  4. **Reversible RAM-Only Privacy Vault (`PRIVACY_SHIELD=pseudonymize`):** Replaces API keys, Stripe keys, PEM keys, and DB URIs with ephemeral RAM-only `__AA_VAULT_*__` tokens before cloud egress (scrubbing task records before SQLite writes) and rehydrates returned code locally in memory.
-  5. **Offline-Verifiable Ed25519 Execution Receipts:** Every dispatch, policy denial, and output hash is recorded in an Ed25519-signed hash-chained receipt (`anyagent ctl receipts verify`).
+  1. **Direct `mcp-proxy` Hardware & MCP Mesh (`2.89 MB` Rust + Node + Python):** Project a Mac Studio's Xcode MCP, a headless Playwright MCP, a local Postgres MCP, and local `mlx-lm` / `vLLM` / `llama-server` / `Ollama` models through one MCP endpoint with their **native upstream JSON Schemas** (zero inner-LLM wrapper tax) and **zero inbound worker firewall ports**.
+  2. **Native MCP SSE Streaming & Stateful Session Affinity:** `POST /mcp` streams `notifications/progress` and coalesced ANSI-stripped log chunks when clients pass a `progressToken` (or `X-AnyAgent-Stream: 1`). Logical `session_id`s stick to the same online machine and resume native `claude --resume` / `codex exec resume` sessions automatically.
+  3. **Dirty-Tree Git Worktree Councils & 1-Command Branch Apply:** `anyagent ctl council --sync --verify "npm test"` captures tracked, staged, **and newly created untracked files** (via a temporary `GIT_INDEX_FILE` that never mutates `.git/index`), executes candidates in parallel detached `git worktree` sandboxes, and lands the winning diff onto a clean branch with `anyagent ctl apply <taskId> --branch`.
+  4. **Active MCP Tool-Poisoning Quarantine:** Scans raw worker and `mcp-proxy` metadata (plus structured `toolArgs`) for invisible Unicode Tag/Bidi smuggling and prompt hijacks, auto-quarantining hostile tools before any IDE client sees them (**100% recall, 0% FPR** in [`benchmarks/`](benchmarks/README.md)).
+  5. **Reversible RAM-Only Privacy Vault (`PRIVACY_SHIELD=pseudonymize`):** Replaces API keys, Stripe keys (`sk_live_`, `rk_test_`, `whsec_`), PEM keys, `.env` secrets, and DB URIs with ephemeral RAM-only `__AA_VAULT_*__` tokens before cloud egress (**0% leak rate, 100% exact rehydration** in [`benchmarks/`](benchmarks/README.md)).
+  6. **Offline-Verifiable Ed25519 Execution Receipts:** Every dispatch, policy denial, and output hash is recorded in an Ed25519-signed hash-chained receipt (`anyagent ctl receipts verify`).
 
 > Full competitive analysis: [`docs/REALITY-CHECK-2026-12.md`](docs/REALITY-CHECK-2026-12.md).
 >
@@ -129,9 +131,12 @@ anyagent worker join <URI> --recipe ollama,codex
 anyagent ctl status                   # headless Fleet/Task control over Unix admin.sock
 anyagent ctl pair                     # mint a self-authorizing Ed25519 Join URI (auto-detects Tailscale/LAN IP)
 anyagent ctl console-link             # mint a single-use Operator Console login URL
-anyagent ctl apply <taskId>           # apply a task's verified git worktree diff cleanly to your local repo
+anyagent ctl council "<prompt>" --sync --verify "npm test"
+                                      # sync tracked+untracked dirty tree, run parallel worktree council
+anyagent ctl apply <taskId> --branch [name]
+                                      # pre-check & apply winning diff onto a new local Git branch
 anyagent ctl receipts verify          # verify Ed25519 hash-chained execution receipts offline
-anyagent recipes list                 # list, show, verify, or apply bundled SHA-256 pinned worker recipes
+anyagent recipes list                 # list, show, verify, or apply 14 bundled SHA-256 pinned recipes
 anyagent doctor [PATH]                # validate worker directory / anyagent.yaml / .env + OS sandbox
 anyagent service install hub|worker   # install launchd (macOS) or systemd --user (Linux) service
 anyagent demo-security                # offline <100ms self-test of Firewall, RAM Vault & Ed25519 Receipts
@@ -148,11 +153,24 @@ AnyAgent exposes three token-lean modes (`MCP_TOOL_MODE` or `?mode=smart|compact
 
 | Tool | Highlights |
 |---|---|
-| `anyagent_route` | 3-stage hybrid load-aware router (exact mention, capabilities + BM25 + offline semantic, free slots, EWMA health, and `cwd` compatibility). |
-| `anyagent_<name>` / `anyagent_run` | Call an agent directly (`timeout_ms` up to `600000`; `session_id` opts into isolated multi-turn context without cross-task bleed). |
+| `anyagent_route` | 3-stage hybrid load-aware router (exact mention, capabilities + BM25 + offline semantic, free slots, EWMA health, `cwd` compatibility, and stateful `session_id` affinity). |
+| `anyagent_<name>` / `anyagent_run` | Call an agent directly (`timeout_ms` up to `600000`; `session_id` keeps affinity and resumes native `claude --resume` / `codex exec resume` sessions). `mcp-proxy` tools expose their **native upstream JSON Schemas** directly (no `intent` wrapper required; legacy `{ intent, arguments }` still unwraps cleanly) and stream progress over SSE when `progressToken` or `X-AnyAgent-Stream: 1` is sent. |
 | `anyagent_task_status` / `anyagent_task` | Live rolling partial `stdout` tail while `running`, optional `wait_ms` long-polling, `input` for task-scoped PTY stdin, `cancel`, and uncapped `worktreeDiff`. |
-| `anyagent_orchestrate` | `council` (+ Judge, `worktree`, `verify_cmd`, `base_patch` dirty-tree sync), `pipeline` (`{{input}}`/`{{prev}}`), or `failover` (`fallback`) chain. |
+| `anyagent_orchestrate` | `council` (+ Judge, `worktree`, `verify_cmd`, `base_patch` dirty-tree sync, live SSE progress), `pipeline` (`{{input}}`/`{{prev}}`), or `failover` (`fallback`) chain. |
 | `anyagent_memory` | Local SQLite Shared Memory Vault (`save`, `search`, `list`, `delete`) gated by `--allow-context` / admin tokens. |
+
+---
+
+## Benchmarks
+
+Reproducible results from [`npm run benchmark`](benchmarks/README.md) (`Node v22.22.2`, `darwin/arm64`, `Apple M5`, [`benchmarks/results.json`](benchmarks/results.json)):
+
+| Suite | Metric | Measured |
+|---|---|---:|
+| **OWASP MCP Tool-Poisoning Firewall** | Recall (`28/28`) / FPR (`0/18`) / F1 | **100% / 0% / 100%** (`1.4 µs` p50) |
+| **RAM-Only Privacy Vault (`pseudonymize`)** | Leak Rate (`0/23`) / Rehydration (`21/21`) / FPR (`0/12`) | **0% / 100% / 0%** (`5.7 µs` p50) |
+| **Rust `anyagent-worker-lite`** | Idle RSS / Post-Load RSS (`20` runs) | **2.89 MB / 3.34 MB** |
+| | Dispatch round-trip (`p50` / `p95` / `p99`) | **1.86 ms / 3.24 ms / 4.69 ms** |
 
 ---
 
@@ -206,12 +224,15 @@ See [`anyagent.yaml.example`](anyagent.yaml.example) and [`recipes/`](recipes/) 
 | [`cli/`](cli/) | Unified `anyagent` CLI & Node 22 Single-Executable Application (SEA) bundler (`hub`, `worker`, `ctl`, `quickstart`, `recipes`, `doctor`, `service`, `wire-mcp`, `demo-security`) |
 | [`sdk/`](sdk/) | TypeScript Worker SDK (`npm install @gbianeck/anyagent-sdk` — Protocol v3 mutual-Ed25519 handshake, task handles, structured outputs) |
 | [`python-sdk/`](python-sdk/) | Async Python Worker SDK (`pip install anyagent-worker` — PyTorch, vLLM, ComfyUI, and ML pipelines) |
-| [`recipes/`](recipes/) | SHA-256 manifest-pinned worker recipes bundled directly into the CLI & SEA binary |
+| [`recipes/`](recipes/) | 14 SHA-256 manifest-pinned worker recipes bundled directly into the CLI & SEA binary (`claude-code`, `codex`, `gemini-cli`, `aider`, `goose`, `ollama`, `vllm`, `mlx-lm`, `llama-server`, `comfyui`, `xcode-mcp`, `postgres-mcp`, `playwright-mcp`, `host-diagnostics`) |
+| [`benchmarks/`](benchmarks/) | Reproducible OWASP MCP tool-poisoning, RAM Privacy Vault, and Rust `worker-lite` RSS/latency benchmark suite |
 
 ---
 
 ## Documentation
 
+- [Reproducible Benchmarks](benchmarks/README.md)
+- [Launch Kit (Show HN / Reddit)](docs/LAUNCH-KIT.md)
 - [60-Second Multi-Machine Demo](docs/DEMO-60S.md)
 - [2026 Competitive Reality Check](docs/REALITY-CHECK-2026-12.md)
 - [Protocol v3 Wire Specification](docs/PROTOCOL-v3.md)

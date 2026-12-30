@@ -84,16 +84,271 @@ function resolveEffectiveWaitMs(timeoutMs?: number, isAsync?: boolean, serverDef
  * sending a progressToken. The spec requires `progress` to strictly increase,
  * so it counts updates; the human-readable state goes in `message`.
  */
-function progressReporter(ctx: ToolExtra | undefined): ProgressFn | undefined {
-  const token = ctx?.mcpReq._meta?.progressToken;
-  if (token === undefined || !ctx) return undefined;
+/**
+ * Stream/progress reporter for a call. Active when the client sent either a
+ * `progressToken` in `_meta` (emits `notifications/progress`) OR explicitly
+ * requested SSE streaming via `Accept: text/event-stream` (without
+ * `application/json`) or `x-anyagent-stream: 1` (emits `notifications/message`
+ * log frames). Never emits unsolicited SSE frames for JSON-only callers.
+ */
+interface StreamReporter {
+  notify(message: string, opts?: { progress?: number; total?: number; stream?: string }): void;
+  attachTask(taskId: string): () => void;
+}
+
+function createStreamReporter(ctx: ToolExtra | undefined, streamRequested?: boolean): StreamReporter | undefined {
+  if (!ctx) return undefined;
+  const token = ctx.mcpReq._meta?.progressToken;
+  const useProgress = token !== undefined;
+  const useLogStream = !useProgress && streamRequested === true;
+  if (!useProgress && !useLogStream) return undefined;
+
   let seq = 0;
-  return (message: string) => {
-    ctx.mcpReq.notify({
-      method: 'notifications/progress',
-      params: { progressToken: token, progress: ++seq, message },
-    }).catch(() => { /* client went away */ });
+  const notify = (message: string, opts?: { progress?: number; total?: number; stream?: string }): void => {
+    const clean = message.trimEnd();
+    if (!clean) return;
+    if (useProgress) {
+      seq = Math.max(seq + 1, typeof opts?.progress === 'number' && opts.progress > seq ? opts.progress : seq + 1);
+      ctx.mcpReq.notify({
+        method: 'notifications/progress',
+        params: {
+          progressToken: token,
+          progress: seq,
+          ...(typeof opts?.total === 'number' ? { total: opts.total } : {}),
+          message: clean.slice(0, 1024),
+        },
+      }).catch(() => { /* client went away */ });
+    } else {
+      ctx.mcpReq.notify({
+        method: 'notifications/message',
+        params: {
+          level: 'info',
+          logger: 'anyagent',
+          data: {
+            seq: ++seq,
+            stream: opts?.stream ?? 'status',
+            message: clean.slice(0, 1024),
+          },
+        },
+      }).catch(() => { /* client went away */ });
+    }
   };
+
+  const attachTask = (taskId: string): (() => void) => {
+    let chunkBuf = '';
+    let chunkStream = 'stdout';
+    let flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const flushChunk = (): void => {
+      if (flushTimer) {
+        clearTimeout(flushTimer);
+        flushTimer = null;
+      }
+      if (!chunkBuf) return;
+      const text = chunkBuf;
+      chunkBuf = '';
+      for (let i = 0; i < text.length; i += 512) {
+        notify(text.slice(i, i + 512), { stream: chunkStream });
+      }
+    };
+
+    const unsubOutput = onStructuredOutput((_nodeId, p) => {
+      if (p.taskId !== taskId) return;
+      const msg = describeOutput(p);
+      if (msg) {
+        const progPayload = p.type === 'progress' ? (p.payload as { current?: number; total?: number }) : undefined;
+        notify(msg, {
+          stream: p.type,
+          progress: progPayload?.current,
+          total: progPayload?.total,
+        });
+      }
+    });
+
+    const unsubChunk = eventBus.on('task.chunk', (evt) => {
+      if (evt.taskId !== taskId || !evt.text) return;
+      const stripped = stripTerminalControl(evt.text);
+      if (!stripped) return;
+      if (chunkBuf && chunkStream !== evt.stream) {
+        flushChunk();
+      }
+      chunkStream = evt.stream;
+      chunkBuf += stripped;
+      if (chunkBuf.includes('\n') || chunkBuf.length >= 512) {
+        flushChunk();
+      } else if (!flushTimer) {
+        flushTimer = setTimeout(flushChunk, 120);
+        flushTimer.unref?.();
+      }
+    });
+
+    return () => {
+      unsubOutput();
+      unsubChunk();
+      flushChunk();
+    };
+  };
+
+  return { notify, attachTask };
+}
+
+/**
+ * Recursively normalize an upstream `mcp-proxy` JSON Schema so strict clients
+ * (OpenAI / Gemini / Anthropic) accept it cleanly (root object + array items).
+ */
+function normalizeSchemaNode(node: unknown, depth = 0): unknown {
+  if (depth > 8 || node === null || typeof node !== 'object') return node;
+  if (Array.isArray(node)) return node.slice(0, 64).map(v => normalizeSchemaNode(v, depth + 1));
+  const src = node as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+    if (k === 'properties' && v && typeof v === 'object' && !Array.isArray(v)) {
+      const propsOut: Record<string, unknown> = {};
+      for (const [pk, pv] of Object.entries(v as Record<string, unknown>)) {
+        if (pk === '__proto__' || pk === 'constructor' || pk === 'prototype') continue;
+        propsOut[pk] = normalizeSchemaNode(pv, depth + 1);
+      }
+      out.properties = propsOut;
+    } else if (k === 'items') {
+      out.items = normalizeSchemaNode(v, depth + 1);
+    } else {
+      out[k] = v;
+    }
+  }
+  if (out.type === 'array' && out.items === undefined) {
+    out.items = {};
+  }
+  return out;
+}
+
+export function normalizeUpstreamJsonSchema(rawJson: string | undefined): Record<string, unknown> {
+  if (!rawJson || !rawJson.trim()) {
+    return { type: 'object', properties: {} };
+  }
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { type: 'object', properties: {} };
+    }
+    const normalized = normalizeSchemaNode(parsed, 0) as Record<string, unknown>;
+    if (normalized.type !== 'object') normalized.type = 'object';
+    if (!normalized.properties || typeof normalized.properties !== 'object' || Array.isArray(normalized.properties)) {
+      normalized.properties = {};
+    }
+    return normalized;
+  } catch {
+    return { type: 'object', properties: {} };
+  }
+}
+
+export function jsonSchemaToZodObject(schema: Record<string, unknown>): z.ZodObject<Record<string, z.ZodTypeAny>> {
+  const props = (schema.properties && typeof schema.properties === 'object' && !Array.isArray(schema.properties))
+    ? (schema.properties as Record<string, Record<string, unknown>>)
+    : {};
+  const required = new Set<string>(
+    Array.isArray(schema.required) ? schema.required.filter((k): k is string => typeof k === 'string') : [],
+  );
+  const shape: Record<string, z.ZodTypeAny> = {};
+  for (const [key, def] of Object.entries(props)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const p = def && typeof def === 'object' ? def : {};
+    let field: z.ZodTypeAny;
+    if (Array.isArray(p.enum) && p.enum.length > 0 && p.enum.every(v => typeof v === 'string')) {
+      field = z.enum(p.enum as [string, ...string[]]);
+    } else if (p.type === 'string') {
+      field = z.string();
+    } else if (p.type === 'integer') {
+      field = z.number().int();
+    } else if (p.type === 'number') {
+      field = z.number();
+    } else if (p.type === 'boolean') {
+      field = z.boolean();
+    } else if (p.type === 'array') {
+      field = z.array(z.unknown());
+    } else if (p.type === 'object') {
+      field = z.record(z.string(), z.unknown());
+    } else {
+      field = z.unknown();
+    }
+    if (typeof p.description === 'string' && p.description.trim()) {
+      field = field.describe(p.description.trim());
+    }
+    // Keep Zod runtime fields optional so legacy `{ intent, arguments }` wrappers
+    // can reach `extractMcpProxyCallArgs` and be unwrapped; `required` is strictly
+    // enforced both on `tools/list` JSON Schema and inside the handler after unwrap.
+    void required;
+    field = field.optional();
+    shape[key] = field;
+  }
+  // `z.looseObject` validates known upstream fields while allowing extra properties
+  // (including optional `_anyagent_timeout_ms` / `_anyagent_async` control overrides
+  // and legacy `{ intent, arguments }` wrapper payloads).
+  return z.looseObject(shape);
+}
+
+const LEGACY_WRAPPER_KEYS = new Set(['intent', 'arguments', 'timeout_ms', 'async', 'session_id', 'cwd']);
+
+function extractMcpProxyCallArgs(
+  rawArgs: Record<string, unknown>,
+  nativeSchema: Record<string, unknown>,
+): {
+  toolArgs: Record<string, unknown>;
+  timeoutMs?: number;
+  isAsync?: boolean;
+  cwd?: string;
+  sessionId?: string;
+} {
+  const copy: Record<string, unknown> = { ...rawArgs };
+  let timeoutMs: number | undefined;
+  let isAsync: boolean | undefined;
+  let cwd: string | undefined;
+  let sessionId: string | undefined;
+
+  if (typeof copy._anyagent_timeout_ms === 'number' && Number.isFinite(copy._anyagent_timeout_ms)) {
+    timeoutMs = copy._anyagent_timeout_ms;
+  }
+  delete copy._anyagent_timeout_ms;
+  if (typeof copy._anyagent_async === 'boolean') {
+    isAsync = copy._anyagent_async;
+  }
+  delete copy._anyagent_async;
+
+  const props = (nativeSchema.properties && typeof nativeSchema.properties === 'object' && !Array.isArray(nativeSchema.properties))
+    ? (nativeSchema.properties as Record<string, unknown>)
+    : {};
+  const keys = Object.keys(copy);
+  const schemaHasIntent = Object.prototype.hasOwnProperty.call(props, 'intent');
+
+  // Backward compatibility for legacy `{ intent, arguments }` callers on tools whose
+  // native schema doesn't define `intent`.
+  if (
+    !schemaHasIntent &&
+    keys.length > 0 &&
+    keys.every(k => LEGACY_WRAPPER_KEYS.has(k)) &&
+    typeof copy.intent === 'string'
+  ) {
+    if (typeof copy.timeout_ms === 'number' && timeoutMs === undefined) timeoutMs = copy.timeout_ms;
+    if (typeof copy.async === 'boolean' && isAsync === undefined) isAsync = copy.async;
+    if (typeof copy.cwd === 'string') cwd = copy.cwd;
+    if (typeof copy.session_id === 'string') sessionId = copy.session_id;
+
+    if (copy.arguments && typeof copy.arguments === 'object' && !Array.isArray(copy.arguments)) {
+      return { toolArgs: copy.arguments as Record<string, unknown>, timeoutMs, isAsync, cwd, sessionId };
+    }
+    const trimmed = copy.intent.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return { toolArgs: parsed as Record<string, unknown>, timeoutMs, isAsync, cwd, sessionId };
+        }
+      } catch { /* fall through */ }
+    }
+    return { toolArgs: { input: copy.intent }, timeoutMs, isAsync, cwd, sessionId };
+  }
+
+  return { toolArgs: copy, timeoutMs, isAsync, cwd, sessionId };
 }
 
 function describeOutput(p: OutputParams): string | undefined {
@@ -552,6 +807,7 @@ const taskOutOfScope = taskOutOfScopeFor;
 interface HandleCallOptions {
   explicitAlias?: string;
   progress?: ProgressFn;
+  stream?: StreamReporter;
   toolArgs?: Record<string, unknown>;
   sessionId?: string;
   cwd?: string;
@@ -572,10 +828,11 @@ async function handleToolCall(
   routingMethod: 'matched' | 'explicit',
   options?: HandleCallOptions,
 ): Promise<ToolResult> {
+  const sessionId = options?.sessionId?.trim() ? options.sessionId.trim().slice(0, 128) : undefined;
   const { getAgentByNameAndAlias } = await import('./db.js');
   const agent = options?.explicitAlias
     ? getAgentByNameAndAlias(agentName, options.explicitAlias)
-    : resolveShortFormAgent(agentName, { cwd: options?.cwd });
+    : resolveShortFormAgent(agentName, { cwd: options?.cwd, sessionId });
   if (!agent) {
     const hint = options?.explicitAlias
       ? `Agent "${agentName}@${options.explicitAlias}" not found (alias may be stale — try anyagent_list_agents).`
@@ -586,7 +843,6 @@ async function handleToolCall(
     return deniedResult(`Token "${scope.token}" may not call ${agent.name}@${aliasOf(agent)}.`, `out of scope: ${agent.name}@${aliasOf(agent)}`);
   }
 
-  const sessionId = options?.sessionId?.trim() ? options.sessionId.trim().slice(0, 128) : undefined;
   const taskId = createTaskId();
   insertTask(taskId, 'mcp', intent, 0, 0, scope.token, {
     conversationSessionId: sessionId,
@@ -639,15 +895,23 @@ async function handleToolCall(
   // Blocking mode (default 60s unless async=true or timeout_ms=0 or MCP_DEFAULT_WAIT_MS=0)
   if (effectiveWaitMs > 0) {
     const ranOn = result.nodeAlias ? ` (${result.agentName}@${result.nodeAlias})` : '';
+    const stream = options?.stream;
     const progress = options?.progress;
-    let unsubscribe: (() => void) | undefined;
-    if (progress) {
+    let detachStream: (() => void) | undefined;
+    if (stream) {
+      stream.notify(result.outcome === 'queued'
+        ? `Queued on ${result.agentName}@${result.nodeAlias} (position ${result.queuePosition ?? '?'})`
+        : result.outcome === 'pending_approval'
+        ? `Waiting for operator approval for ${result.agentName}@${result.nodeAlias}`
+        : `Started on ${result.agentName}@${result.nodeAlias}`);
+      detachStream = stream.attachTask(taskId);
+    } else if (progress) {
       progress(result.outcome === 'queued'
         ? `Queued on ${result.agentName}@${result.nodeAlias} (position ${result.queuePosition ?? '?'})`
         : result.outcome === 'pending_approval'
         ? `Waiting for operator approval for ${result.agentName}@${result.nodeAlias}`
         : `Started on ${result.agentName}@${result.nodeAlias}`);
-      unsubscribe = onStructuredOutput((_nodeId, p) => {
+      detachStream = onStructuredOutput((_nodeId, p) => {
         if (p.taskId !== taskId) return;
         const msg = describeOutput(p);
         if (msg) progress(msg);
@@ -657,7 +921,7 @@ async function handleToolCall(
     try {
       completed = await waitForTask(taskId, effectiveWaitMs);
     } finally {
-      unsubscribe?.();
+      detachStream?.();
     }
     if (completed) {
       const out = attachDecision(taskToOutput(completed));
@@ -712,6 +976,7 @@ class ToolRegistry {
     readonly ctx: TokenScope,
     readonly mode: McpToolMode,
     readonly defaultWaitMsOverride?: number,
+    readonly streamRequested?: boolean,
   ) {}
 
   claim(name: string): boolean {
@@ -910,7 +1175,7 @@ function registerStaticTools(reg: ToolRegistry): void {
           const explicitAlias = atIdx > 0 ? args.agent.slice(atIdx + 1) : undefined;
           return handleToolCall(scope, agentName, args.intent, args.timeout_ms, 'explicit', {
             explicitAlias,
-            progress: progressReporter(extra),
+            stream: createStreamReporter(extra, reg.streamRequested),
             toolArgs: args.arguments,
             sessionId: args.session_id,
             cwd: args.cwd,
@@ -939,13 +1204,13 @@ function registerStaticTools(reg: ToolRegistry): void {
           worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
           timeout_ms?: number; async?: boolean;
         }, extra) => {
-          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd });
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd, sessionId: args.session_id });
           if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
           const agent = routing.agent ?? routing.agents?.[0];
           if (!agent) return textResult('No matching agent found.', undefined, true);
           return handleToolCall(scope, agent.name, args.intent, args.timeout_ms, 'matched', {
             explicitAlias: aliasOf(agent),
-            progress: progressReporter(extra),
+            stream: createStreamReporter(extra, reg.streamRequested),
             sessionId: args.session_id,
             cwd: args.cwd,
             worktree: args.worktree,
@@ -1002,13 +1267,13 @@ function registerStaticTools(reg: ToolRegistry): void {
           worktree?: boolean; verify_cmd?: string[]; base_patch?: string;
           timeout_ms?: number; async?: boolean;
         }, extra) => {
-          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd });
+          const routing = findAgentByCapability(args.intent, a => scopeAllows(scope, a.name, aliasOf(a), a.node_id), { cwd: args.cwd, sessionId: args.session_id });
           if (routing.type === 'none') return textResult('No online agents available.', undefined, true);
           const agent = routing.agent ?? routing.agents?.[0];
           if (!agent) return textResult('No matching agent found.', undefined, true);
           return handleToolCall(scope, agent.name, args.intent, args.timeout_ms, 'matched', {
             explicitAlias: aliasOf(agent),
-            progress: progressReporter(extra),
+            stream: createStreamReporter(extra, reg.streamRequested),
             sessionId: args.session_id,
             cwd: args.cwd,
             worktree: args.worktree,
@@ -1129,7 +1394,8 @@ function registerStaticTools(reg: ToolRegistry): void {
         verify_cmd?: string[];
         base_patch?: string;
         timeout_ms?: number;
-      }) => {
+      }, extra) => {
+        const stream = createStreamReporter(extra, reg.streamRequested);
         const allowAgent = (a: AgentRow): boolean => {
           const n = getNodeById(a.node_id);
           const alias = n ? nodeDisplayAlias(n) : a.node_id.slice(0, 8);
@@ -1142,6 +1408,7 @@ function registerStaticTools(reg: ToolRegistry): void {
           project: args.project,
           privacyMode: args.privacy,
           allowAgent,
+          onProgress: stream ? (msg: string) => stream.notify(msg) : undefined,
         };
         const normalizedMode = args.mode === 'failover' ? 'fallback' : args.mode;
         if (normalizedMode === 'council') {
@@ -1285,101 +1552,66 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
     timeout_ms?: number; async?: boolean;
   };
 
-  if (mode === 'smart') {
-    // Smart mode: emit `anyagent_<name>` when unique across fleet; emit `anyagent_<name>_<alias>`
-    // ONLY on collision (>1 machine) or when the token is pinned to `name@alias`.
-    for (const [name, variants] of byName.entries()) {
-      const collides = variants.length > 1;
-      const canShort = scopeAllowsAnyNode(scope, name);
-
-      if (!collides && canShort) {
-        const a = variants[0];
-        const toolName = shortToolName(name);
-        if (!reg.claim(toolName)) continue;
-        const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-        server.registerTool(
-          toolName,
-          {
-            title: name,
-            description: `${a.description || name}${caps}`,
-            annotations: RUNS_AGENT,
-            inputSchema: AGENT_INPUT_SCHEMA,
-            _meta: TASK_CARD_META,
-          },
-          reg.handler(toolName, async (args: AgentArgs, extra) =>
-            handleToolCall(scope, name, args.intent, args.timeout_ms, 'explicit', {
-              progress: progressReporter(extra),
-              toolArgs: args.arguments,
-              sessionId: args.session_id,
-              cwd: args.cwd,
-              worktree: args.worktree,
-              verifyCmd: args.verify_cmd,
-              basePatch: args.base_patch,
-              isAsync: args.async,
-              defaultWaitMs: reg.defaultWaitMsOverride,
-              mode: reg.mode,
-            }),
-          ),
-        );
-      } else {
-        for (const a of variants) {
-          const toolName = explicitToolName(a.name, a.nodeAlias);
-          if (!reg.claim(toolName)) continue;
-          const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-          server.registerTool(
-            toolName,
-            {
-              title: `${a.name}@${a.nodeAlias}`,
-              description: `${a.description || a.name} (${a.nodeAlias})${caps}`,
-              annotations: RUNS_AGENT,
-              inputSchema: AGENT_INPUT_SCHEMA,
-              _meta: TASK_CARD_META,
-            },
-            reg.handler(toolName, async (args: AgentArgs, extra) =>
-              handleToolCall(scope, a.name, args.intent, args.timeout_ms, 'explicit', {
-                explicitAlias: a.nodeAlias,
-                progress: progressReporter(extra),
-                toolArgs: args.arguments,
-                sessionId: args.session_id,
-                cwd: args.cwd,
-                worktree: args.worktree,
-                verifyCmd: args.verify_cmd,
-                basePatch: args.base_patch,
-                isAsync: args.async,
-                defaultWaitMs: reg.defaultWaitMsOverride,
-                mode: reg.mode,
-              }),
-            ),
-          );
-        }
-      }
+  const registerSingleAgent = (
+    a: ReturnType<typeof getAgentList>[number],
+    toolName: string,
+    title: string,
+    description: string,
+    explicitAlias?: string,
+  ): void => {
+    if (!reg.claim(toolName)) return;
+    if (a.driver === 'mcp-proxy') {
+      const nativeSchema = normalizeUpstreamJsonSchema(a.inputSchemaJson);
+      server.registerTool(
+        toolName,
+        {
+          title,
+          description,
+          annotations: RUNS_AGENT,
+          inputSchema: jsonSchemaToZodObject(nativeSchema),
+          ...(includeOutputSchema ? { outputSchema: z.object(TASK_OUTPUT_SHAPE) } : {}),
+          _meta: TASK_CARD_META,
+        },
+        reg.handler(toolName, async (rawArgs: Record<string, unknown>, extra) => {
+          const extracted = extractMcpProxyCallArgs(rawArgs ?? {}, nativeSchema);
+          if (Array.isArray(nativeSchema.required)) {
+            const missing = nativeSchema.required.filter(
+              (k): k is string => typeof k === 'string' && (extracted.toolArgs[k] === undefined || extracted.toolArgs[k] === null),
+            );
+            if (missing.length > 0) {
+              return textResult(`Missing required argument(s) for ${a.name}: ${missing.join(', ')}`, undefined, true);
+            }
+          }
+          const summaryIntent = `mcp-proxy ${a.name} ${JSON.stringify(extracted.toolArgs)}`.slice(0, 500);
+          return handleToolCall(scope, a.name, summaryIntent, extracted.timeoutMs, 'explicit', {
+            explicitAlias,
+            stream: createStreamReporter(extra, reg.streamRequested),
+            toolArgs: extracted.toolArgs,
+            sessionId: extracted.sessionId,
+            cwd: extracted.cwd,
+            isAsync: extracted.isAsync,
+            defaultWaitMs: reg.defaultWaitMsOverride,
+            mode: reg.mode,
+          });
+        }),
+      );
+      return;
     }
-    return;
-  }
 
-  // Explicit mode: full legacy surface (both short-form and per-machine tools)
-  for (const [name, variants] of byName.entries()) {
-    if (!scopeAllowsAnyNode(scope, name)) continue;
-    const toolName = shortToolName(name);
-    if (!reg.claim(toolName)) continue;
-    const caps = variants[0].capabilities.length > 0 ? ` [${variants[0].capabilities.join(', ')}]` : '';
-    const nodeCount = variants.length;
-    const nodeHint = nodeCount > 1
-      ? ` (${nodeCount} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')})`
-      : '';
     server.registerTool(
       toolName,
       {
-        title: name,
-        description: `${variants[0].description || name}${caps}${nodeHint}`,
+        title,
+        description,
         annotations: RUNS_AGENT,
         inputSchema: AGENT_INPUT_SCHEMA,
         ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
         _meta: TASK_CARD_META,
       },
       reg.handler(toolName, async (args: AgentArgs, extra) =>
-        handleToolCall(scope, name, args.intent, args.timeout_ms, 'explicit', {
-          progress: progressReporter(extra),
+        handleToolCall(scope, a.name, args.intent, args.timeout_ms, 'explicit', {
+          explicitAlias,
+          stream: createStreamReporter(extra, reg.streamRequested),
           toolArgs: args.arguments,
           sessionId: args.session_id,
           cwd: args.cwd,
@@ -1392,37 +1624,55 @@ function registerDynamicAgentTools(reg: ToolRegistry): void {
         }),
       ),
     );
+  };
+
+  if (mode === 'smart') {
+    // Smart mode: emit `anyagent_<name>` when unique across fleet; emit `anyagent_<name>_<alias>`
+    // ONLY on collision (>1 machine) or when the token is pinned to `name@alias`.
+    for (const [name, variants] of byName.entries()) {
+      const collides = variants.length > 1;
+      const canShort = scopeAllowsAnyNode(scope, name);
+
+      if (!collides && canShort) {
+        const a = variants[0];
+        const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+        registerSingleAgent(a, shortToolName(name), name, `${a.description || name}${caps}`);
+      } else {
+        for (const a of variants) {
+          const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+          registerSingleAgent(
+            a,
+            explicitToolName(a.name, a.nodeAlias),
+            `${a.name}@${a.nodeAlias}`,
+            `${a.description || a.name} (${a.nodeAlias})${caps}`,
+            a.nodeAlias,
+          );
+        }
+      }
+    }
+    return;
+  }
+
+  // Explicit mode: full legacy surface (both short-form and per-machine tools)
+  for (const [name, variants] of byName.entries()) {
+    if (!scopeAllowsAnyNode(scope, name)) continue;
+    const a = variants[0];
+    const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+    const nodeCount = variants.length;
+    const nodeHint = nodeCount > 1
+      ? ` (${nodeCount} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')})`
+      : '';
+    registerSingleAgent(a, shortToolName(name), name, `${a.description || name}${caps}${nodeHint}`);
   }
 
   for (const a of agents) {
-    const toolName = explicitToolName(a.name, a.nodeAlias);
-    if (!reg.claim(toolName)) continue;
     const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
-    server.registerTool(
-      toolName,
-      {
-        title: `${a.name} on ${a.nodeAlias}`,
-        description: `${a.description || a.name} on ${a.nodeAlias}${caps}`,
-        annotations: RUNS_AGENT,
-        inputSchema: AGENT_INPUT_SCHEMA,
-        ...(includeOutputSchema ? { outputSchema: TASK_OUTPUT_SHAPE } : {}),
-        _meta: TASK_CARD_META,
-      },
-      reg.handler(toolName, async (args: AgentArgs, extra) =>
-        handleToolCall(scope, a.name, args.intent, args.timeout_ms, 'explicit', {
-          explicitAlias: a.nodeAlias,
-          progress: progressReporter(extra),
-          toolArgs: args.arguments,
-          sessionId: args.session_id,
-          cwd: args.cwd,
-          worktree: args.worktree,
-          verifyCmd: args.verify_cmd,
-          basePatch: args.base_patch,
-          isAsync: args.async,
-          defaultWaitMs: reg.defaultWaitMsOverride,
-          mode: reg.mode,
-        }),
-      ),
+    registerSingleAgent(
+      a,
+      explicitToolName(a.name, a.nodeAlias),
+      `${a.name} on ${a.nodeAlias}`,
+      `${a.description || a.name} on ${a.nodeAlias}${caps}`,
+      a.nodeAlias,
     );
   }
 }
@@ -1460,12 +1710,13 @@ export function buildMcpServer(
   ctx: TokenScope = ADMIN_SCOPE,
   mode: McpToolMode = resolveConfiguredToolMode(),
   defaultWaitMsOverride?: number,
+  streamRequested?: boolean,
 ): McpServer {
   const server = new McpServer(
     { name: 'anyagent-hub', title: 'AnyAgent', version: getBuildInfo().version },
-    { capabilities: { tools: {}, resources: {} } },
+    { capabilities: { tools: {}, resources: {}, logging: {} } },
   );
-  const reg = new ToolRegistry(server, ctx, mode, defaultWaitMsOverride);
+  const reg = new ToolRegistry(server, ctx, mode, defaultWaitMsOverride, streamRequested);
   registerStaticTools(reg);
   registerDynamicAgentTools(reg);
   registerMcpAppResources(server, mode);
@@ -1642,21 +1893,27 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
         if (!collides && canShort) {
           const a = variants[0];
           const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+          const schema = a.driver === 'mcp-proxy'
+            ? normalizeUpstreamJsonSchema(a.inputSchemaJson)
+            : JSON_SCHEMA_AGENT_LEAN;
           add({
             name: shortToolName(name),
             title: name,
             description: `${a.description || name}${caps}`,
-            inputSchema: JSON_SCHEMA_AGENT_LEAN,
+            inputSchema: schema,
             annotations: RUNS_AGENT,
           });
         } else {
           for (const a of variants) {
             const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+            const schema = a.driver === 'mcp-proxy'
+              ? normalizeUpstreamJsonSchema(a.inputSchemaJson)
+              : JSON_SCHEMA_AGENT_LEAN;
             add({
               name: explicitToolName(a.name, a.nodeAlias),
               title: `${a.name}@${a.nodeAlias}`,
               description: `${a.description || a.name} (${a.nodeAlias})${caps}`,
-              inputSchema: JSON_SCHEMA_AGENT_LEAN,
+              inputSchema: schema,
               annotations: RUNS_AGENT,
             });
           }
@@ -1665,15 +1922,19 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
     } else {
       for (const [name, variants] of byName.entries()) {
         if (!scopeAllowsAnyNode(scope, name)) continue;
-        const caps = variants[0].capabilities.length > 0 ? ` [${variants[0].capabilities.join(', ')}]` : '';
+        const a = variants[0];
+        const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
         const nodeHint = variants.length > 1
           ? ` (${variants.length} machines: ${variants.map(v => v.nodeAlias).sort().join(', ')})`
           : '';
+        const schema = a.driver === 'mcp-proxy'
+          ? normalizeUpstreamJsonSchema(a.inputSchemaJson)
+          : JSON_SCHEMA_AGENT_LEAN;
         add({
           name: shortToolName(name),
           title: name,
-          description: `${variants[0].description || name}${caps}${nodeHint}`,
-          inputSchema: JSON_SCHEMA_AGENT_LEAN,
+          description: `${a.description || name}${caps}${nodeHint}`,
+          inputSchema: schema,
           outputSchema: JSON_SCHEMA_TASK_OUTPUT,
           annotations: RUNS_AGENT,
           _meta: TASK_CARD_META,
@@ -1681,11 +1942,14 @@ function getCachedToolsEntry(scope: TokenScope, mode: McpToolMode): CachedToolsE
       }
       for (const a of agents) {
         const caps = a.capabilities.length > 0 ? ` [${a.capabilities.join(', ')}]` : '';
+        const schema = a.driver === 'mcp-proxy'
+          ? normalizeUpstreamJsonSchema(a.inputSchemaJson)
+          : JSON_SCHEMA_AGENT_LEAN;
         add({
           name: explicitToolName(a.name, a.nodeAlias),
           title: `${a.name} on ${a.nodeAlias}`,
           description: `${a.description || a.name} on ${a.nodeAlias}${caps}`,
-          inputSchema: JSON_SCHEMA_AGENT_LEAN,
+          inputSchema: schema,
           outputSchema: JSON_SCHEMA_TASK_OUTPUT,
           annotations: RUNS_AGENT,
           _meta: TASK_CARD_META,
@@ -1858,6 +2122,10 @@ function modeFromAuth(authInfo: AuthInfo | undefined): McpToolMode {
   return (authInfo?.extra?.anyagentMode as McpToolMode | undefined) ?? resolveConfiguredToolMode();
 }
 
+function streamRequestedFromAuth(authInfo: AuthInfo | undefined): boolean {
+  return authInfo?.extra?.anyagentStream === true;
+}
+
 export function mcpServerRunning(): boolean {
   return running;
 }
@@ -1920,7 +2188,12 @@ export function createMcpServer(
   const useTls = Boolean(tlsCertFile && tlsKeyFile);
 
   const mcpHandler = createMcpHandler(
-    (ctx) => buildMcpServer(scopeFromAuth(ctx.authInfo), modeFromAuth(ctx.authInfo), opts?.defaultWaitMs),
+    (ctx) => buildMcpServer(
+      scopeFromAuth(ctx.authInfo),
+      modeFromAuth(ctx.authInfo),
+      opts?.defaultWaitMs,
+      streamRequestedFromAuth(ctx.authInfo),
+    ),
     { legacy: 'stateless', maxRequestBodySize: MAX_BODY_SIZE, onerror: (e) => console.error('[mcp]', e.message) },
   );
   const nodeHandler = toNodeHandler(mcpHandler, { maxRequestBodySize: MAX_BODY_SIZE });
@@ -2300,11 +2573,16 @@ export function createMcpServer(
       }
     }
 
+    const accept = (req.headers.accept ?? '').toLowerCase();
+    const streamRequested =
+      (accept.includes('text/event-stream') && !accept.includes('application/json')) ||
+      req.headers['x-anyagent-stream'] === '1';
+
     const auth: AuthInfo = {
       token: '', // never forwarded; the scope below is what the factory needs
       clientId: scope.token,
       scopes: scope.readonly ? ['read'] : ['read', 'run'],
-      extra: { anyagentScope: scope, anyagentMode: reqMode },
+      extra: { anyagentScope: scope, anyagentMode: reqMode, anyagentStream: streamRequested },
     };
     (req as IncomingMessage & { auth?: AuthInfo }).auth = auth;
 

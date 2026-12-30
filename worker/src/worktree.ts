@@ -12,9 +12,9 @@
  */
 
 import { spawnSync } from 'child_process';
-import { existsSync, rmSync, writeFileSync, unlinkSync } from 'fs';
+import { copyFileSync, existsSync, openSync, readSync, closeSync, lstatSync, rmSync, writeFileSync, unlinkSync } from 'fs';
 import { tmpdir } from 'os';
-import { basename, join } from 'path';
+import { basename, join, resolve } from 'path';
 import { randomBytes } from 'crypto';
 import { sanitizeEnv } from './terminal.js';
 
@@ -107,6 +107,142 @@ export function findGitRoot(cwd: string): string | null {
   if (res.status !== 0) return null;
   const root = res.stdout.trim();
   return root || null;
+}
+
+export interface DirtyPatchCapture {
+  patch: string;
+  trackedFiles: number;
+  untrackedFiles: string[];
+  skippedFiles: string[];
+}
+
+function isBinaryFilePrefix(filePath: string): boolean {
+  let fd = -1;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(8192);
+    const bytesRead = readSync(fd, buf, 0, buf.length, 0);
+    return buf.subarray(0, bytesRead).includes(0);
+  } catch {
+    return true;
+  } finally {
+    if (fd >= 0) {
+      try { closeSync(fd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Capture tracked, staged, AND newly created untracked local changes into a
+ * single unified `git diff HEAD` patch WITHOUT modifying the repo's real `.git/index`.
+ * Skips symlinks, directories, binary files, and files exceeding `maxFileBytes`.
+ */
+export function captureLocalDirtyPatch(
+  cwd: string,
+  opts?: { maxBytes?: number; maxFileBytes?: number },
+): DirtyPatchCapture {
+  const maxBytes = opts?.maxBytes ?? MAX_WORKTREE_DIFF_BYTES;
+  const maxFileBytes = opts?.maxFileBytes ?? 128 * 1024;
+  const repoRoot = findGitRoot(cwd);
+  if (!repoRoot) {
+    throw new Error(`Cannot capture dirty patch: "${cwd}" is not inside a Git repository`);
+  }
+
+  const indexPathRes = spawnSync('git', ['rev-parse', '--git-path', 'index'], {
+    cwd: repoRoot,
+    encoding: 'utf-8',
+    timeout: 5000,
+  });
+  const realIndexPath = indexPathRes.status === 0 && indexPathRes.stdout.trim()
+    ? resolve(repoRoot, indexPathRes.stdout.trim())
+    : join(repoRoot, '.git', 'index');
+
+  const tmpIndex = join(tmpdir(), `anyagent-idx-${randomBytes(6).toString('hex')}`);
+  const untrackedFiles: string[] = [];
+  const skippedFiles: string[] = [];
+
+  try {
+    if (existsSync(realIndexPath)) {
+      copyFileSync(realIndexPath, tmpIndex);
+    }
+
+    const lsRes = spawnSync('git', ['ls-files', '--others', '--exclude-standard', '-z'], {
+      cwd: repoRoot,
+      encoding: 'utf-8',
+      timeout: 10_000,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+    const rawUntracked = lsRes.status === 0 && lsRes.stdout
+      ? lsRes.stdout.split('\0').filter(Boolean)
+      : [];
+
+    for (const relPath of rawUntracked) {
+      const fullPath = join(repoRoot, relPath);
+      try {
+        const st = lstatSync(fullPath);
+        if (!st.isFile() || st.isSymbolicLink() || st.size > maxFileBytes || isBinaryFilePrefix(fullPath)) {
+          skippedFiles.push(relPath);
+          continue;
+        }
+        untrackedFiles.push(relPath);
+      } catch {
+        skippedFiles.push(relPath);
+      }
+    }
+
+    const gitEnv = { ...process.env, GIT_INDEX_FILE: tmpIndex };
+    const trackedStatusRes = spawnSync('git', ['diff', '--name-only', 'HEAD'], {
+      cwd: repoRoot,
+      env: gitEnv,
+      encoding: 'utf-8',
+      timeout: 10_000,
+    });
+    const trackedFiles = trackedStatusRes.status === 0 && trackedStatusRes.stdout.trim()
+      ? trackedStatusRes.stdout.trim().split('\n').filter(Boolean).length
+      : 0;
+
+    // Stage intent-to-add on the TEMP index only (never touches real `.git/index`)
+    const CHUNK_SIZE = 100;
+    for (let i = 0; i < untrackedFiles.length; i += CHUNK_SIZE) {
+      const chunk = untrackedFiles.slice(i, i + CHUNK_SIZE);
+      const addRes = spawnSync('git', ['add', '-N', '--', ...chunk], {
+        cwd: repoRoot,
+        env: gitEnv,
+        encoding: 'utf-8',
+        timeout: 10_000,
+      });
+      if (addRes.status !== 0) {
+        throw new Error(`git add -N on temp index failed: ${(addRes.stderr || addRes.stdout).trim()}`);
+      }
+    }
+
+    const diffRes = spawnSync('git', ['diff', '--no-ext-diff', 'HEAD'], {
+      cwd: repoRoot,
+      env: gitEnv,
+      encoding: 'utf-8',
+      timeout: 15_000,
+      maxBuffer: Math.max(4 * 1024 * 1024, maxBytes * 4),
+    });
+    if (diffRes.status !== 0) {
+      throw new Error(`git diff HEAD failed: ${(diffRes.stderr || diffRes.stdout).trim()}`);
+    }
+    const patch = diffRes.stdout || '';
+    const patchBytes = Buffer.byteLength(patch, 'utf-8');
+    if (patchBytes > maxBytes) {
+      throw new Error(`Dirty workspace patch (${patchBytes} bytes) exceeds ${maxBytes}-byte limit`);
+    }
+
+    return {
+      patch,
+      trackedFiles,
+      untrackedFiles,
+      skippedFiles,
+    };
+  } finally {
+    if (existsSync(tmpIndex)) {
+      try { unlinkSync(tmpIndex); } catch { /* ignore */ }
+    }
+  }
 }
 
 export function createIsolatedWorktree(

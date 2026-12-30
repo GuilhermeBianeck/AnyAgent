@@ -18,6 +18,7 @@ export interface DriverHandle {
 export interface DriverResultExtra {
   worktreeDiff?: string;
   verifyPassed?: boolean;
+  workerSessionId?: string;
 }
 
 export interface DriverCallbacks {

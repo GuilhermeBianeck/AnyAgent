@@ -83,6 +83,10 @@ export interface SpawnParams {
   verifyCmd?: string | string[];
   /** Optional uncommitted caller `git diff` applied inside the isolated ephemeral worktree before execution. */
   basePatch?: string;
+  /** Logical caller session ID for stateful affinity routing. */
+  sessionId?: string;
+  /** Worker-local native CLI session/thread ID to resume (e.g. claude --resume / codex exec resume). */
+  resumeSessionId?: string;
   /** True for interactive CLI/Telegram sessions (never send immediate Ctrl+D EOF). */
   interactive?: boolean;
 }

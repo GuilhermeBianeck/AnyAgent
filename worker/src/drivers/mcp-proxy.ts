@@ -105,6 +105,7 @@ export class McpProxyClient {
   private child: ChildProcess | null = null;
   private nextId = 1;
   private pending = new Map<number, PendingRpc>();
+  private progressListeners = new Map<string, (current: number, total: number, label?: string) => void>();
   private stdoutBuf = '';
   private initialized = false;
   private tools: McpToolDescriptor[] = [];
@@ -161,7 +162,26 @@ export class McpProxyClient {
         this.stdoutBuf = this.stdoutBuf.slice(nl + 1);
         if (!line) continue;
         try {
-          const msg = JSON.parse(line) as { id?: number; result?: unknown; error?: { code?: number; message?: string } };
+          const msg = JSON.parse(line) as {
+            id?: number;
+            method?: string;
+            params?: { progressToken?: string | number; progress?: number; total?: number; message?: string };
+            result?: unknown;
+            error?: { code?: number; message?: string };
+          };
+          if (msg.method === 'notifications/progress' && msg.params) {
+            const tokenKey = msg.params.progressToken !== undefined ? String(msg.params.progressToken) : undefined;
+            const current = typeof msg.params.progress === 'number' ? msg.params.progress : 0;
+            const total = typeof msg.params.total === 'number' ? msg.params.total : 0;
+            const label = typeof msg.params.message === 'string' ? msg.params.message : undefined;
+            if (tokenKey && this.progressListeners.has(tokenKey)) {
+              this.progressListeners.get(tokenKey)!(current, total, label);
+            } else if (this.progressListeners.size === 1) {
+              const only = this.progressListeners.values().next().value;
+              only?.(current, total, label);
+            }
+            continue;
+          }
           if (typeof msg.id === 'number' && this.pending.has(msg.id)) {
             const p = this.pending.get(msg.id)!;
             this.pending.delete(msg.id);
@@ -297,10 +317,18 @@ export class McpProxyClient {
     cb.onSpawned(this.child?.pid ?? process.pid);
 
     void (async () => {
+      const progressKey = opts.executionId ?? opts.taskId;
+      if (progressKey) {
+        this.progressListeners.set(progressKey, (cur, tot, lbl) => cb.onProgress(cur, tot, lbl));
+      }
       try {
         await this.initialize();
         const args = buildMcpToolArguments(opts.context, opts.toolArgs, agent.inputSchema);
-        const rawRes = await this.rpc('tools/call', { name: toolName, arguments: args }, controller.signal);
+        const callParams: Record<string, unknown> = { name: toolName, arguments: args };
+        if (progressKey) {
+          callParams._meta = { progressToken: progressKey };
+        }
+        const rawRes = await this.rpc('tools/call', callParams, controller.signal);
         const formatted = formatMcpCallResult(rawRes);
         const bounded = capHeadTail(formatted.text, MAX_CAPTURED_BYTES);
         if (formatted.isError) {
@@ -313,6 +341,8 @@ export class McpProxyClient {
       } catch (err) {
         cb.onError(err instanceof Error ? err.message : String(err));
         cb.onExit(1);
+      } finally {
+        if (progressKey) this.progressListeners.delete(progressKey);
       }
     })();
 

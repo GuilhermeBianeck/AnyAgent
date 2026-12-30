@@ -9,3 +9,7 @@ hub/data/
 **/*.db-shm
 .git/
 docs/
+benchmarks/
+worker-lite/target/
+packaging/sea/build/
+dist/

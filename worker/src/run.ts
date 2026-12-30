@@ -348,6 +348,8 @@ Environment variables:
               worktree: params.worktree,
               verifyCmd: normalizedVerifyCmd,
               basePatch: params.basePatch,
+              sessionId: params.sessionId,
+              resumeSessionId: params.resumeSessionId,
             },
             callbacks,
           );

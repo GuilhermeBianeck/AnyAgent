@@ -32,6 +32,7 @@ export type InputHandler = (data: string, taskId?: string, executionId?: string)
 export interface ResultExtra {
   worktreeDiff?: string;
   verifyPassed?: boolean;
+  workerSessionId?: string;
 }
 
 export interface WorkerEvents {
@@ -219,6 +220,7 @@ export function createWorker(hubUrl: string, config: WorkerConfig, events: Worke
           text: markdown,
           ...(extra?.worktreeDiff !== undefined ? { worktreeDiff: extra.worktreeDiff } : {}),
           ...(extra?.verifyPassed !== undefined ? { verifyPassed: extra.verifyPassed } : {}),
+          ...(extra?.workerSessionId !== undefined ? { workerSessionId: extra.workerSessionId } : {}),
         };
         sendOutput(currentWs, tid, 'result', payload, executionId);
       }

@@ -5,7 +5,7 @@
 
 use crate::config::{upsert_dotenv_0600, LoadedWorkerSettings, LocalAgentConfig};
 use crate::drivers::{
-    spawn_exec_task_ext, spawn_http_task, spawn_pty_task, McpProxyManager, TaskControl,
+    spawn_exec_task_with_resume, spawn_http_task, spawn_pty_task, McpProxyManager, TaskControl,
     WorkerOutbound,
 };
 use crate::protocol::{
@@ -348,6 +348,7 @@ async fn connect_once(
                             let cwd = params.get("cwd").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let worktree = params.get("worktree").and_then(|x| x.as_bool()).unwrap_or(false);
                             let base_patch = params.get("basePatch").and_then(|x| x.as_str()).map(|s| s.to_string());
+                            let resume_session_id = params.get("resumeSessionId").and_then(|x| x.as_str()).map(|s| s.to_string());
                             let verify_cmd: Option<Vec<String>> = match params.get("verifyCmd") {
                                 Some(Value::Array(arr)) => {
                                     let v: Vec<String> = arr
@@ -391,7 +392,7 @@ async fn connect_once(
                                 "http" => spawn_http_task(agent, task_id.clone(), execution_id.clone(), context, out_tx.clone(), ctrl_rx, done_tx),
                                 "pty" => spawn_pty_task(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, out_tx.clone(), ctrl_rx, done_tx),
                                 "mcp-proxy" => proxy_mgr.spawn_proxy_task(agent, task_id.clone(), execution_id.clone(), context, tool_args, out_tx.clone(), done_tx),
-                                _ => spawn_exec_task_ext(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, verify_cmd, base_patch, out_tx.clone(), ctrl_rx, done_tx),
+                                _ => spawn_exec_task_with_resume(agent, task_id.clone(), execution_id.clone(), context, cwd, worktree, verify_cmd, base_patch, resume_session_id, out_tx.clone(), ctrl_rx, done_tx),
                             };
 
                             match spawn_res {

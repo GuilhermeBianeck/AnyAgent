@@ -716,6 +716,7 @@ mod tests {
             env_allowlist: None,
             worktree: None,
             verify_command,
+            resume_args: None,
             http: None,
             mcp: None,
             input_schema: None,
@@ -1031,5 +1032,37 @@ mod tests {
         assert!(found_wt_diff.contains("+base=99"), "diff={found_wt_diff}");
         assert!(found_wt_diff.contains("+agent=100"), "diff={found_wt_diff}");
         assert_eq!(fs::read_to_string(repo.join("val.txt")).unwrap(), "base=1\nagent=0\n");
+    }
+
+    #[test]
+    fn apply_base_patch_creates_untracked_file_in_nested_subdirectory() {
+        let repo_guard = TempDirGuard::new("basepatch-untracked");
+        let repo = repo_guard.path();
+        run_git(repo, &["init"]);
+        run_git(repo, &["config", "user.email", "test@anyagent.local"]);
+        run_git(repo, &["config", "user.name", "AnyAgent Rust Test"]);
+        fs::write(repo.join("README.md"), "# base\n").unwrap();
+        run_git(repo, &["add", "."]);
+        run_git(repo, &["commit", "-m", "init"]);
+
+        let patch = concat!(
+            "diff --git a/src/new_dir/helper.rs b/src/new_dir/helper.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..e69de29\n",
+            "--- /dev/null\n",
+            "+++ b/src/new_dir/helper.rs\n",
+            "@@ -0,0 +1,2 @@\n",
+            "+pub fn answer() -> i32 { 42 }\n",
+            "+// synced untracked file\n",
+        );
+
+        let mut session = WorktreeSession::create_with_patch(repo, "task_untracked", Some(patch))
+            .expect("create worktree with untracked base_patch");
+        let created = session.worktree_path.join("src/new_dir/helper.rs");
+        assert!(created.exists(), "expected nested untracked file to be created");
+        assert!(fs::read_to_string(&created).unwrap().contains("answer() -> i32 { 42 }"));
+        // Original repo must remain untouched
+        assert!(!repo.join("src/new_dir/helper.rs").exists());
+        session.cleanup();
     }
 }

@@ -260,7 +260,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
         let agent;
         let routingMethod: 'explicit' | 'matched' | 'single' | 'user_selected' = 'explicit';
         if (!agentSpec || agentSpec === 'route') {
-          const routed = findAgentByCapability(intent, undefined, { cwd, project });
+          const routed = findAgentByCapability(intent, undefined, { cwd, project, sessionId });
           agent = routed.agent ?? routed.agents?.[0];
           routingMethod = routed.method === 'single' ? 'single' : 'matched';
           if (!agent) {
@@ -275,7 +275,7 @@ export async function startAdminSocket(opts: AdminSocketOptions = {}): Promise<A
             return;
           }
         } else {
-          agent = resolveShortFormAgent(agentSpec, { cwd, project });
+          agent = resolveShortFormAgent(agentSpec, { cwd, project, sessionId });
           if (!agent) {
             sendJson(res, 404, { error: `Agent "${agentSpec}" not found` });
             return;

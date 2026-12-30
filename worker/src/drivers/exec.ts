@@ -26,6 +26,7 @@ import type { DriverCallbacks, DriverHandle } from './types.js';
 
 export const MAX_CAPTURED_BYTES = 64 * 1024;
 const MAX_RAW_BUFFER_BYTES = 512 * 1024;
+export const VALID_SESSION_ID_RE = /^[A-Za-z0-9_.-]{4,128}$/;
 
 export interface ExecSpawnOptions {
   agent: LocalAgentConfig;
@@ -36,6 +37,8 @@ export interface ExecSpawnOptions {
   worktree?: boolean;
   verifyCmd?: string[];
   basePatch?: string;
+  sessionId?: string;
+  resumeSessionId?: string;
   killGraceMs?: number;
   artifactDir?: string;
   extraDeniedReadPaths?: string[];
@@ -51,6 +54,35 @@ export function substitutePromptArgs(args: readonly string[], prompt?: string): 
     args: args.map(a => a.split('{{prompt}}').join(promptText)),
     substituted: true,
   };
+}
+
+/**
+ * Safely inject a validated native CLI session/thread ID for resume.
+ * Rejects any ID not matching `VALID_SESSION_ID_RE` fail-closed.
+ */
+export function applyResumeArgs(
+  agent: Pick<LocalAgentConfig, 'binary' | 'resumeArgs'>,
+  baseArgs: readonly string[],
+  resumeSessionId?: string,
+): string[] {
+  const cleanId = typeof resumeSessionId === 'string' ? resumeSessionId.trim() : '';
+  if (!cleanId || !VALID_SESSION_ID_RE.test(cleanId)) {
+    return [...baseArgs];
+  }
+  if (agent.resumeArgs && agent.resumeArgs.length > 0) {
+    return agent.resumeArgs.map(a => a.split('{{session_id}}').join(cleanId));
+  }
+  if (baseArgs.some(a => a.includes('{{session_id}}'))) {
+    return baseArgs.map(a => a.split('{{session_id}}').join(cleanId));
+  }
+  const binBase = agent.binary.split(/[\\/]/).pop()?.replace(/\.exe$/i, '').toLowerCase() ?? '';
+  if (binBase === 'claude' && !baseArgs.includes('--resume') && !baseArgs.includes('-r')) {
+    return ['--resume', cleanId, ...baseArgs];
+  }
+  if (binBase === 'codex' && baseArgs[0] === 'exec' && baseArgs[1] !== 'resume') {
+    return ['exec', 'resume', cleanId, ...baseArgs.slice(1)];
+  }
+  return [...baseArgs];
 }
 
 function canonicalizePathForBoundary(p: string): string {
@@ -135,7 +167,7 @@ export function capHeadTail(text: string, maxBytes = MAX_CAPTURED_BYTES, artifac
 export function parseJsonStreamLine(
   line: string,
   mode: 'auto' | 'claude-stream-json' | 'codex-json' | 'plain',
-): { status?: string; finalText?: string; deltaText?: string } | null {
+): { status?: string; finalText?: string; deltaText?: string; sessionId?: string } | null {
   if (mode === 'plain') return null;
   const trimmed = line.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
@@ -148,10 +180,17 @@ export function parseJsonStreamLine(
     return null;
   }
 
+  const rawSid = typeof obj.session_id === 'string'
+    ? obj.session_id.trim()
+    : typeof obj.thread_id === 'string'
+      ? obj.thread_id.trim()
+      : '';
+  const sessionId = rawSid && VALID_SESSION_ID_RE.test(rawSid) ? rawSid : undefined;
+
   // Claude Code `--output-format stream-json`
   if (mode === 'claude-stream-json' || mode === 'auto') {
     if (obj.type === 'result' && typeof obj.result === 'string') {
-      return { finalText: obj.result };
+      return { finalText: obj.result, ...(sessionId ? { sessionId } : {}) };
     }
     if (obj.type === 'assistant' && obj.message && typeof obj.message === 'object') {
       const content = (obj.message as Record<string, unknown>).content;
@@ -160,29 +199,32 @@ export function parseJsonStreamLine(
           .filter((b): b is { type: string; text?: string; name?: string } => Boolean(b && typeof b === 'object'))
           .map(b => (b.type === 'text' ? b.text : b.type === 'tool_use' && b.name ? `[tool: ${b.name}]` : ''))
           .filter(Boolean);
-        if (texts.length > 0) return { status: texts[0]!.slice(0, 140), deltaText: texts.join('\n') };
+        if (texts.length > 0) return { status: texts[0]!.slice(0, 140), deltaText: texts.join('\n'), ...(sessionId ? { sessionId } : {}) };
       }
     }
     if (obj.type === 'system' && typeof obj.subtype === 'string') {
-      return { status: `claude: ${obj.subtype}` };
+      return { status: `claude: ${obj.subtype}`, ...(sessionId ? { sessionId } : {}) };
     }
   }
 
   // Codex `exec --json`
   if (mode === 'codex-json' || mode === 'auto') {
+    if (obj.type === 'thread.started') {
+      return { status: 'codex: session started', ...(sessionId ? { sessionId } : {}) };
+    }
     if (obj.type === 'item.completed' && obj.item && typeof obj.item === 'object') {
       const item = obj.item as Record<string, unknown>;
       if (item.type === 'agent_message' && typeof item.text === 'string') {
-        return { finalText: item.text };
+        return { finalText: item.text, ...(sessionId ? { sessionId } : {}) };
       }
       if (item.type === 'command_execution' && typeof item.command === 'string') {
-        return { status: `running: ${item.command.slice(0, 120)}` };
+        return { status: `running: ${item.command.slice(0, 120)}`, ...(sessionId ? { sessionId } : {}) };
       }
     }
-    if (obj.type === 'turn.started') return { status: 'codex: thinking' };
+    if (obj.type === 'turn.started') return { status: 'codex: thinking', ...(sessionId ? { sessionId } : {}) };
   }
 
-  return null;
+  return sessionId ? { sessionId } : null;
 }
 
 function signalTree(pid: number | undefined, sig: NodeJS.Signals): void {
@@ -221,7 +263,8 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
     wtSession = createIsolatedWorktree(validated.cwd, taskId, { basePatch: opts.basePatch });
   }
   const cwd = wtSession ? wtSession.worktreePath : validated.cwd;
-  const { args: effectiveArgs, substituted: hasPromptPlaceholder } = substitutePromptArgs(agent.args, context);
+  const resumedArgs = applyResumeArgs(agent, agent.args, opts.resumeSessionId);
+  const { args: effectiveArgs, substituted: hasPromptPlaceholder } = substitutePromptArgs(resumedArgs, context);
 
   let wrapped: ReturnType<typeof wrapWithSandbox>;
   try {
@@ -258,6 +301,7 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
   let stdoutLineBuf = '';
   let parsedFinalText: string | undefined;
   let parsedDeltaChunks: string[] = [];
+  let capturedSessionId: string | undefined;
   const parserMode = agent.parser ?? 'auto';
 
   const cleanupTimersAndSandbox = (): void => {
@@ -309,6 +353,7 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
         const line = stdoutLineBuf.slice(0, nl);
         stdoutLineBuf = stdoutLineBuf.slice(nl + 1);
         const ev = parseJsonStreamLine(line, parserMode);
+        if (ev?.sessionId) capturedSessionId = ev.sessionId;
         if (ev?.status) cb.onStatus(ev.status);
         if (ev?.deltaText) parsedDeltaChunks.push(ev.deltaText);
         if (ev?.finalText) parsedFinalText = ev.finalText;
@@ -344,6 +389,7 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
     // Flush trailing JSONL line if present
     if (parserMode !== 'plain' && stdoutLineBuf.trim()) {
       const ev = parseJsonStreamLine(stdoutLineBuf, parserMode);
+      if (ev?.sessionId) capturedSessionId = ev.sessionId;
       if (ev?.finalText) parsedFinalText = ev.finalText;
       else if (ev?.deltaText) parsedDeltaChunks.push(ev.deltaText);
     }
@@ -395,15 +441,18 @@ export function spawnExecDriver(opts: ExecSpawnOptions, cb: DriverCallbacks): Dr
 
     const bounded = capHeadTail(combined, MAX_CAPTURED_BYTES, artifactPath);
     if (finalExit === 0) {
-      cb.onResult(
-        bounded,
-        capturedWtOutcome
-          ? {
-              worktreeDiff: capturedWtOutcome.diff,
-              ...(capturedWtOutcome.verifyPassed !== undefined ? { verifyPassed: capturedWtOutcome.verifyPassed } : {}),
-            }
-          : undefined,
-      );
+      const resultExtra = (capturedWtOutcome || capturedSessionId)
+        ? {
+            ...(capturedWtOutcome
+              ? {
+                  worktreeDiff: capturedWtOutcome.diff,
+                  ...(capturedWtOutcome.verifyPassed !== undefined ? { verifyPassed: capturedWtOutcome.verifyPassed } : {}),
+                }
+              : {}),
+            ...(capturedSessionId ? { workerSessionId: capturedSessionId } : {}),
+          }
+        : undefined;
+      cb.onResult(bounded, resultExtra);
     } else {
       cb.onError(bounded ? `Exit ${finalExit}: ${bounded.slice(0, 2048)}` : `Process exited with code ${finalExit}`);
     }

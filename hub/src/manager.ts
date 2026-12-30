@@ -7,6 +7,7 @@
 import { randomBytes } from 'crypto';
 import {
   getAllNodes, getNodeById, getAgentByName, getAgentByNameAndNode, getAllAgents,
+  getAgentSession,
   nodeDisplayAlias,
   insertPairCode, insertTask, updateTaskStatus, getTask,
   getQueuedTasksByNodeId, getRecentTasksByChatId, getRecentTasks as dbGetAllRecentTasks,
@@ -149,7 +150,7 @@ export function createTaskId(): string {
 export function findAgentByCapability(
   intent: string,
   allow?: (agent: AgentRow) => boolean,
-  opts?: { cwd?: string; project?: string },
+  opts?: { cwd?: string; project?: string; sessionId?: string },
 ): RoutingResult {
   return routeIntent(intent, allow, opts);
 }
@@ -169,15 +170,24 @@ export function findAgentByCapability(
  */
 export function resolveShortFormAgent(
   name: string,
-  opts?: { cwd?: string; project?: string },
+  opts?: { cwd?: string; project?: string; sessionId?: string },
 ): AgentRow | undefined {
   const candidates = getAllAgents().filter(a => a.name === name);
   if (candidates.length === 0) return undefined;
+
+  const affinityNodeId = opts?.sessionId?.trim()
+    ? getAgentSession(opts.sessionId.trim(), name)?.node_id
+    : undefined;
 
   candidates.sort((a, b) => {
     const aOnline = isNodeOnline(a.node_id) ? 0 : 1;
     const bOnline = isNodeOnline(b.node_id) ? 0 : 1;
     if (aOnline !== bOnline) return aOnline - bOnline;
+    if (affinityNodeId) {
+      const aAff = a.node_id === affinityNodeId ? 0 : 1;
+      const bAff = b.node_id === affinityNodeId ? 0 : 1;
+      if (aAff !== bAff) return aAff - bAff;
+    }
     if (opts?.cwd || opts?.project) {
       const aCompat = evaluateCwdCompatibility(a.node_id, opts.cwd, opts.project);
       const bCompat = evaluateCwdCompatibility(b.node_id, opts.cwd, opts.project);
@@ -268,10 +278,55 @@ export function startAgentForTask(
   }
   const effectiveIntent = shield.sanitizedIntent;
 
+  // Wave 6.1: Inspect structured `toolArgs` (for direct `mcp-proxy` native calls)
+  // through both Privacy Shield and Prompt Injection Firewall so secrets or
+  // adversarial payloads inside structured arguments cannot bypass security gates.
+  let effectiveToolArgs = opts?.toolArgs;
+  let toolArgsJson = '';
+  if (opts?.toolArgs !== undefined) {
+    try {
+      toolArgsJson = JSON.stringify(opts.toolArgs);
+    } catch {
+      toolArgsJson = '';
+    }
+    if (toolArgsJson) {
+      const argsShield = applyPrivacyShield(toolArgsJson, agent, opts?.privacyMode, `${taskId}:args`);
+      if (!argsShield.allowed) {
+        clearStashedRawIntent(taskId);
+        clearStashedRawIntent(`${taskId}:args`);
+        updateTaskStatus(taskId, 'failed', {
+          error: argsShield.error ?? 'Tool arguments blocked by Privacy Shield',
+          agent_name: agent.name,
+          node_id: agent.node_id,
+          routing_method: routingMethod,
+        });
+        try {
+          issueExecutionReceipt({
+            taskId, phase: 'denied', principalId, surface,
+            agentName: agent.name, nodeId: agent.node_id, agentDefinitionHash: agent.definition_hash,
+            intent: shield.sanitizedIntent, policyEngine: 'privacy-shield', policyAction: 'deny',
+            privacyMode: argsShield.mode, secretsProtectedCount: argsShield.findings.length, status: 'failed',
+          });
+        } catch { /* ignore */ }
+        result.outcome = 'failed';
+        result.error = argsShield.error ?? 'Tool arguments blocked by Privacy Shield';
+        return result;
+      }
+      if (argsShield.sanitizedIntent !== toolArgsJson) {
+        try {
+          effectiveToolArgs = JSON.parse(argsShield.sanitizedIntent) as Record<string, unknown>;
+        } catch {
+          effectiveToolArgs = opts.toolArgs;
+        }
+      }
+      clearStashedRawIntent(`${taskId}:args`);
+    }
+  }
+
   // Prompt Injection Firewall: fail-closed block + Ed25519 denial receipt when mode === 'block'
   const injMode = getInjectionGuardMode();
   const injScan = injMode !== 'off'
-    ? scanTextForInjection(rawIntent)
+    ? scanTextForInjection(toolArgsJson ? `${rawIntent}\n${toolArgsJson}` : rawIntent)
     : { risk: 'clean' as const, findings: [], sanitizedText: effectiveIntent };
 
   if (injMode === 'block' && injScan.risk === 'high') {
@@ -448,21 +503,35 @@ export function startAgentForTask(
   const sessionId = opts?.conversationSessionId !== undefined
     ? opts.conversationSessionId
     : (currentTask?.conversation_session_id ?? null);
+  const cleanSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : undefined;
+  const existingSession = cleanSessionId ? getAgentSession(cleanSessionId, agent.name) : undefined;
+  const resumeSessionId =
+    existingSession &&
+    existingSession.node_id === agent.node_id &&
+    /^[A-Za-z0-9_.-]{4,128}$/.test(existingSession.worker_session_id)
+      ? existingSession.worker_session_id
+      : undefined;
   const spawnContext = opts?.interactive
     ? undefined
     : isContextAware
-      ? buildSpawnContext(chatId, effectiveIntent, { tokenLabel, allowContext: opts?.allowContext, conversationSessionId: sessionId })
+      ? buildSpawnContext(chatId, effectiveIntent, {
+          tokenLabel,
+          allowContext: opts?.allowContext,
+          conversationSessionId: resumeSessionId ? null : sessionId,
+        })
       : effectiveIntent;
   const resolvedCwd = resolveNodeCwd(opts?.cwd, agent.node_id, opts?.project);
   const ok = sendSpawn(agent.node_id, agent.binary, agentArgs, taskId, spawnContext, {
     agentName: agent.name,
     interactive: opts?.interactive,
     executionId: lease.executionId,
-    toolArgs: opts?.toolArgs,
+    toolArgs: effectiveToolArgs,
     cwd: resolvedCwd,
     worktree: opts?.worktree,
     verifyCmd: opts?.verifyCmd,
     basePatch: opts?.basePatch,
+    sessionId: cleanSessionId,
+    resumeSessionId,
   });
   clearStashedRawIntent(taskId);
   if (!ok) {
@@ -743,7 +812,18 @@ export function getWorkerList(): Array<{ nodeId: string; name: string; alias: st
   }));
 }
 
-export function getAgentList(): Array<{ name: string; description: string; capabilities: string[]; nodeId: string; nodeAlias: string; nodeName: string; online: boolean; contextAware: boolean }> {
+export function getAgentList(): Array<{
+  name: string;
+  description: string;
+  capabilities: string[];
+  nodeId: string;
+  nodeAlias: string;
+  nodeName: string;
+  online: boolean;
+  contextAware: boolean;
+  driver: string;
+  inputSchemaJson?: string;
+}> {
   // Pre-load nodes into a map so we don't N+1 across agent rows.
   const nodesByIdMap = new Map<string, { alias: string; name: string }>();
   for (const n of getAllNodes()) {
@@ -769,6 +849,8 @@ export function getAgentList(): Array<{ name: string; description: string; capab
       nodeName: nodeName ?? a.node_id,
       online: isNodeOnline(a.node_id),
       contextAware: a.context_aware !== 0,
+      driver: a.driver ?? 'exec',
+      ...(a.input_schema_json ? { inputSchemaJson: a.input_schema_json } : {}),
     };
   });
 }

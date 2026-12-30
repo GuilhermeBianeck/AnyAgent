@@ -132,6 +132,81 @@ async fn kill_child_tree(child: &mut Child, pid: Option<u32>) {
     let _ = child.wait().await;
 }
 
+pub fn is_valid_session_id(s: &str) -> bool {
+    let len = s.len();
+    (4..=128).contains(&len)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+pub fn apply_resume_args(
+    agent: &LocalAgentConfig,
+    base_args: &[String],
+    resume_session_id: Option<&str>,
+) -> Vec<String> {
+    let Some(raw) = resume_session_id else {
+        return base_args.to_vec();
+    };
+    let clean = raw.trim();
+    if !is_valid_session_id(clean) {
+        return base_args.to_vec();
+    }
+    if let Some(tpl) = &agent.resume_args {
+        if !tpl.is_empty() {
+            return tpl
+                .iter()
+                .map(|a| a.replace("{{session_id}}", clean))
+                .collect();
+        }
+    }
+    if base_args.iter().any(|a| a.contains("{{session_id}}")) {
+        return base_args
+            .iter()
+            .map(|a| a.replace("{{session_id}}", clean))
+            .collect();
+    }
+    let file_name = std::path::Path::new(&agent.binary)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&agent.binary);
+    let bin_base = file_name
+        .strip_suffix(".exe")
+        .unwrap_or(file_name)
+        .to_ascii_lowercase();
+    if bin_base == "claude" && !base_args.iter().any(|a| a == "--resume" || a == "-r") {
+        let mut out = vec!["--resume".to_string(), clean.to_string()];
+        out.extend(base_args.iter().cloned());
+        return out;
+    }
+    if bin_base == "codex"
+        && base_args.first().map(|s| s.as_str()) == Some("exec")
+        && base_args.get(1).map(|s| s.as_str()) != Some("resume")
+    {
+        let mut out = vec!["exec".to_string(), "resume".to_string(), clean.to_string()];
+        out.extend(base_args[1..].iter().cloned());
+        return out;
+    }
+    base_args.to_vec()
+}
+
+pub fn extract_session_id_from_jsonl(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let candidate = val
+        .get("session_id")
+        .or_else(|| val.get("thread_id"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())?;
+    if is_valid_session_id(candidate) {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
 pub fn substitute_prompt_args(args: &[String], prompt: Option<&str>) -> (Vec<String>, bool) {
     let has_placeholder = args.iter().any(|a| a.contains("{{prompt}}"));
     if !has_placeholder {
@@ -156,6 +231,7 @@ pub fn normalize_pty_initial_context(ctx: &str) -> &str {
     }
 }
 
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn spawn_exec_task(
     agent: LocalAgentConfig,
     task_id: String,
@@ -182,7 +258,7 @@ pub fn spawn_exec_task(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn spawn_exec_task_ext(
     agent: LocalAgentConfig,
     task_id: String,
@@ -192,6 +268,37 @@ pub fn spawn_exec_task_ext(
     requested_worktree: bool,
     requested_verify_cmd: Option<Vec<String>>,
     base_patch: Option<String>,
+    tx: mpsc::UnboundedSender<WorkerOutbound>,
+    ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
+    on_done: oneshot::Sender<()>,
+) -> Result<Option<u32>, String> {
+    spawn_exec_task_with_resume(
+        agent,
+        task_id,
+        execution_id,
+        context,
+        requested_cwd,
+        requested_worktree,
+        requested_verify_cmd,
+        base_patch,
+        None,
+        tx,
+        ctrl_rx,
+        on_done,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_exec_task_with_resume(
+    agent: LocalAgentConfig,
+    task_id: String,
+    execution_id: Option<String>,
+    context: Option<String>,
+    requested_cwd: Option<String>,
+    requested_worktree: bool,
+    requested_verify_cmd: Option<Vec<String>>,
+    base_patch: Option<String>,
+    resume_session_id: Option<String>,
     tx: mpsc::UnboundedSender<WorkerOutbound>,
     mut ctrl_rx: mpsc::UnboundedReceiver<TaskControl>,
     on_done: oneshot::Sender<()>,
@@ -232,8 +339,9 @@ pub fn spawn_exec_task_ext(
         .map(|wt| wt.sandbox_allowed_cwds(agent.allowed_cwds.as_deref()));
     let effective_allowed = wt_allowed.as_deref().or(agent.allowed_cwds.as_deref());
 
+    let resumed_args = apply_resume_args(&agent, &agent.args, resume_session_id.as_deref());
     let (effective_args, has_prompt_placeholder) =
-        substitute_prompt_args(&agent.args, context.as_deref());
+        substitute_prompt_args(&resumed_args, context.as_deref());
 
     let wrapped = match wrap_with_sandbox(
         &agent.binary,
@@ -379,6 +487,10 @@ pub fn spawn_exec_task_ext(
 
         let out_str = stdout_buf.lock().await.trim().to_string();
         let err_str = stderr_buf.lock().await.trim().to_string();
+        let captured_session_id = out_str
+            .lines()
+            .filter_map(extract_session_id_from_jsonl)
+            .last();
 
         let mut final_exit = exit_code;
         if let Some(mut wt) = wt_session.take() {
@@ -421,6 +533,9 @@ pub fn spawn_exec_task_ext(
                 if let Some(ref v) = outcome.verified {
                     result_payload["verifyPassed"] = json!(v.passed);
                 }
+                if let Some(ref sid) = captured_session_id {
+                    result_payload["workerSessionId"] = json!(sid);
+                }
                 send_output(
                     &tx,
                     &task_id,
@@ -441,7 +556,11 @@ pub fn spawn_exec_task_ext(
             } else {
                 cap_head_tail(&err_str)
             };
-            send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": text }));
+            let mut result_payload = json!({ "text": text });
+            if let Some(ref sid) = captured_session_id {
+                result_payload["workerSessionId"] = json!(sid);
+            }
+            send_output(&tx, &task_id, execution_id.as_deref(), "result", result_payload);
         } else {
             let msg = if timed_out {
                 format!(
@@ -845,7 +964,7 @@ pub fn spawn_http_task(
 }
 
 // ---------------------------------------------------------------------------
-// Driver 4: `mcp-proxy` (Stdio MCP Server Discovery + `tools/call`)
+// Driver 4: `mcp-proxy` (Stdio & Localhost HTTP MCP Discovery + `tools/call`)
 // ---------------------------------------------------------------------------
 
 struct StdioMcpConn {
@@ -888,8 +1007,9 @@ impl StdioMcpConn {
                 json!({
                     "protocolVersion": "2025-11-25",
                     "capabilities": {},
-                    "clientInfo": { "name": "anyagent-worker-lite", "version": "1.0.0" }
+                    "clientInfo": { "name": "anyagent-worker-lite", "version": "1.1.0" }
                 }),
+                None,
             )
             .await?;
         conn.notify("notifications/initialized", json!({})).await?;
@@ -912,7 +1032,12 @@ impl StdioMcpConn {
         Ok(())
     }
 
-    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+    async fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        progress_ctx: Option<(&mpsc::UnboundedSender<WorkerOutbound>, &str, Option<&str>)>,
+    ) -> Result<Value, String> {
         let id = self.next_id;
         self.next_id += 1;
         let line = serde_json::to_string(&json!({
@@ -948,6 +1073,21 @@ impl StdioMcpConn {
                 Ok(v) => v,
                 Err(_) => continue,
             };
+            if val.get("method").and_then(|x| x.as_str()) == Some("notifications/progress") {
+                if let (Some((tx, task_id, execution_id)), Some(p)) = (progress_ctx, val.get("params")) {
+                    let current = p.get("progress").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let total = p.get("total").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                    let label = p.get("message").and_then(|x| x.as_str()).unwrap_or("");
+                    send_output(
+                        tx,
+                        task_id,
+                        execution_id,
+                        "progress",
+                        json!({ "current": current, "total": total, "label": label }),
+                    );
+                }
+                continue;
+            }
             if val.get("id").and_then(|x| x.as_u64()) == Some(id) {
                 if let Some(err) = val.get("error") {
                     return Err(format!("MCP error: {err}"));
@@ -958,9 +1098,117 @@ impl StdioMcpConn {
     }
 }
 
+struct HttpMcpConn {
+    url: String,
+    headers_env: HashMap<String, String>,
+    client: reqwest::Client,
+    next_id: u64,
+}
+
+impl HttpMcpConn {
+    async fn start(cfg: &McpProxyConfig) -> Result<Self, String> {
+        let url = cfg
+            .url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "mcp-proxy http mode requires mcp.url".to_string())?;
+        let mut conn = Self {
+            url,
+            headers_env: cfg.headers_env.clone(),
+            client: reqwest::Client::new(),
+            next_id: 1,
+        };
+        let _ = conn
+            .rpc(
+                "initialize",
+                json!({
+                    "protocolVersion": "2025-11-25",
+                    "capabilities": {},
+                    "clientInfo": { "name": "anyagent-worker-lite", "version": "1.1.0" }
+                }),
+            )
+            .await?;
+        Ok(conn)
+    }
+
+    async fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut req = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/json")
+            .header("Accept", "application/json, text/event-stream");
+        for (hdr, env_var) in &self.headers_env {
+            if let Ok(secret) = env::var(env_var) {
+                if !secret.is_empty() {
+                    let val = if hdr.eq_ignore_ascii_case("authorization") && !secret.contains(' ') {
+                        format!("Bearer {secret}")
+                    } else {
+                        secret
+                    };
+                    req = req.header(hdr, val);
+                }
+            }
+        }
+        let resp = req
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": method,
+                "params": params
+            }))
+            .send()
+            .await
+            .map_err(|e| format!("Local MCP HTTP request failed: {e}"))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Local MCP HTTP read failed: {e}"))?;
+        if !status.is_success() {
+            return Err(format!("Local MCP HTTP {status} for {method}"));
+        }
+        let json_line = if text.trim_start().starts_with("data:") {
+            text.lines()
+                .rev()
+                .find(|l| l.starts_with("data:"))
+                .map(|l| l[5..].trim())
+                .unwrap_or("{}")
+        } else {
+            text.as_str()
+        };
+        let val: Value = serde_json::from_str(json_line)
+            .map_err(|e| format!("Invalid local MCP HTTP JSON: {e}"))?;
+        if let Some(err) = val.get("error") {
+            return Err(format!("MCP error: {err}"));
+        }
+        Ok(val.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+enum McpConn {
+    Stdio(StdioMcpConn),
+    Http(HttpMcpConn),
+}
+
+impl McpConn {
+    async fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        progress_ctx: Option<(&mpsc::UnboundedSender<WorkerOutbound>, &str, Option<&str>)>,
+    ) -> Result<Value, String> {
+        match self {
+            McpConn::Stdio(c) => c.rpc(method, params, progress_ctx).await,
+            McpConn::Http(c) => c.rpc(method, params).await,
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct McpProxyManager {
-    clients: Arc<HashMap<String, Arc<Mutex<StdioMcpConn>>>>,
+    clients: Arc<HashMap<String, Arc<Mutex<McpConn>>>>,
 }
 
 impl McpProxyManager {
@@ -969,8 +1217,12 @@ impl McpProxyManager {
         let mut discovered_agents = Vec::new();
 
         for entry in entries {
-            let mut conn = StdioMcpConn::start(&entry.config).await?;
-            let list_res = conn.rpc("tools/list", json!({})).await?;
+            let mut conn = if entry.config.url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false) {
+                McpConn::Http(HttpMcpConn::start(&entry.config).await?)
+            } else {
+                McpConn::Stdio(StdioMcpConn::start(&entry.config).await?)
+            };
+            let list_res = conn.rpc("tools/list", json!({}), None).await?;
             let tools = list_res
                 .get("tools")
                 .and_then(|t| t.as_array())
@@ -1006,6 +1258,7 @@ impl McpProxyManager {
                     env_allowlist: None,
                     worktree: None,
                     verify_command: None,
+                    resume_args: None,
                     http: None,
                     mcp: Some(entry.config.clone()),
                     input_schema: schema,
@@ -1062,17 +1315,24 @@ impl McpProxyManager {
                     }
                 }
             };
+            let call_params = json!({
+                "name": tool_name,
+                "arguments": arguments,
+                "_meta": { "progressToken": execution_id.as_deref().unwrap_or(&task_id) }
+            });
             let res = {
                 let mut guard = client.lock().await;
                 guard
                     .rpc(
                         "tools/call",
-                        json!({ "name": tool_name, "arguments": arguments }),
+                        call_params,
+                        Some((&tx, &task_id, execution_id.as_deref())),
                     )
                     .await
             };
             match res {
                 Ok(val) => {
+                    let is_err = val.get("isError").and_then(|x| x.as_bool()) == Some(true);
                     let text = val
                         .get("content")
                         .and_then(|c| c.as_array())
@@ -1084,8 +1344,13 @@ impl McpProxyManager {
                         })
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| val.to_string());
-                    send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(&text) }));
-                    send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+                    if is_err {
+                        send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": cap_head_tail(&text) }));
+                        send_exit(&tx, Some(&task_id), execution_id.as_deref(), 1);
+                    } else {
+                        send_output(&tx, &task_id, execution_id.as_deref(), "result", json!({ "text": cap_head_tail(&text) }));
+                        send_exit(&tx, Some(&task_id), execution_id.as_deref(), 0);
+                    }
                 }
                 Err(err) => {
                     send_output(&tx, &task_id, execution_id.as_deref(), "error", json!({ "message": err }));
@@ -1096,5 +1361,83 @@ impl McpProxyManager {
         });
 
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod wave6_tests {
+    use super::*;
+
+    fn mk_agent(binary: &str, resume_args: Option<Vec<&str>>) -> LocalAgentConfig {
+        LocalAgentConfig {
+            name: "test".into(),
+            driver: "exec".into(),
+            binary: binary.into(),
+            args: vec![],
+            description: String::new(),
+            capabilities: vec![],
+            context_aware: None,
+            concurrency: 1,
+            resource_lock: None,
+            timeout_ms: None,
+            sandbox: "none".into(),
+            container: None,
+            cwd: None,
+            allowed_cwds: None,
+            env_allowlist: None,
+            worktree: None,
+            verify_command: None,
+            resume_args: resume_args.map(|v| v.into_iter().map(|s| s.to_string()).collect()),
+            http: None,
+            mcp: None,
+            input_schema: None,
+            mcp_proxy_key: None,
+            mcp_tool_name: None,
+        }
+    }
+
+    #[test]
+    fn apply_resume_args_handles_claude_codex_custom_and_rejects_bad_ids() {
+        let claude = mk_agent("/usr/local/bin/claude", None);
+        let base_claude = vec!["-p".into(), "--permission-mode".into(), "acceptEdits".into()];
+        assert_eq!(
+            apply_resume_args(&claude, &base_claude, Some("sess_abc-123.45")),
+            vec!["--resume", "sess_abc-123.45", "-p", "--permission-mode", "acceptEdits"]
+        );
+        // Reject injection characters fail-closed
+        assert_eq!(
+            apply_resume_args(&claude, &base_claude, Some("bad;rm -rf /")),
+            base_claude
+        );
+
+        let codex = mk_agent("codex", None);
+        let base_codex = vec!["exec".into(), "--full-auto".into(), "-".into()];
+        assert_eq!(
+            apply_resume_args(&codex, &base_codex, Some("thr_987654")),
+            vec!["exec", "resume", "thr_987654", "--full-auto", "-"]
+        );
+
+        let custom = mk_agent("mycli", Some(vec!["chat", "--continue", "{{session_id}}"]));
+        assert_eq!(
+            apply_resume_args(&custom, &[], Some("sid_4242")),
+            vec!["chat", "--continue", "sid_4242"]
+        );
+    }
+
+    #[test]
+    fn extract_session_id_from_claude_and_codex_jsonl() {
+        assert_eq!(
+            extract_session_id_from_jsonl(r#"{"type":"result","session_id":"claude_sess_101","result":"ok"}"#),
+            Some("claude_sess_101".into())
+        );
+        assert_eq!(
+            extract_session_id_from_jsonl(r#"{"type":"thread.started","thread_id":"codex_thr_202"}"#),
+            Some("codex_thr_202".into())
+        );
+        assert_eq!(
+            extract_session_id_from_jsonl(r#"{"type":"result","session_id":"bad id;whoami"}"#),
+            None
+        );
+        assert_eq!(extract_session_id_from_jsonl("not json"), None);
     }
 }

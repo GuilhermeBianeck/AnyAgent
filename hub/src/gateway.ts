@@ -20,6 +20,7 @@ import {
   upsertDefaultAgent,
   getDefaultAgentByChatId,
   deleteDefaultAgentByChatId,
+  upsertAgentSession,
   updateTaskStatus,
   updateNodeRoutingMetadata,
   getRunningTasksByNodeId,
@@ -258,6 +259,8 @@ export function sendSpawn(
     worktree?: boolean;
     verifyCmd?: string | string[];
     basePatch?: string;
+    sessionId?: string;
+    resumeSessionId?: string;
   },
 ): boolean {
   const id = nodeMap.get(nodeId);
@@ -282,6 +285,8 @@ export function sendSpawn(
       ? { verifyCmd: opts.verifyCmd }
       : {}),
     ...(opts?.basePatch ? { basePatch: opts.basePatch } : {}),
+    ...(opts?.sessionId ? { sessionId: opts.sessionId } : {}),
+    ...(opts?.resumeSessionId ? { resumeSessionId: opts.resumeSessionId } : {}),
     interactive: opts?.interactive,
   };
   sendJson(session.ws, makeRpc('spawn', msg));
@@ -1027,7 +1032,7 @@ async function handleMessage(
       }
       // Update task status based on output type (cap text size to MAX_RESULT_BYTES, keep worktree_diff uncapped)
       if (params.type === 'result') {
-        const payload = params.payload as { text?: string; worktreeDiff?: string; diff?: string };
+        const payload = params.payload as { text?: string; worktreeDiff?: string; diff?: string; workerSessionId?: string };
         const fullText = typeof payload.text === 'string' ? payload.text : '';
         let extractedDiff =
           typeof payload.worktreeDiff === 'string' && payload.worktreeDiff.length > 0
@@ -1055,6 +1060,18 @@ async function handleMessage(
           result_summary: text,
           ...(rehydratedDiff ? { worktree_diff: rehydratedDiff } : {}),
         });
+        if (taskForOutput.conversation_session_id && taskForOutput.agent_name) {
+          const rawWorkerSid = typeof payload.workerSessionId === 'string' ? payload.workerSessionId.trim() : '';
+          const validWorkerSid = /^[A-Za-z0-9_.-]{4,128}$/.test(rawWorkerSid) ? rawWorkerSid : '';
+          try {
+            upsertAgentSession(
+              taskForOutput.conversation_session_id,
+              taskForOutput.agent_name,
+              session.nodeId,
+              validWorkerSid,
+            );
+          } catch { /* never block task completion on session affinity write */ }
+        }
         try {
           issueExecutionReceipt({
             taskId: params.taskId,

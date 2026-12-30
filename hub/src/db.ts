@@ -265,6 +265,17 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_tasks_session_status ON tasks(conversation_session_id, status, updated_at DESC);
   CREATE INDEX IF NOT EXISTS idx_tasks_execution_id ON tasks(execution_id);
   CREATE INDEX IF NOT EXISTS idx_sessions_node ON sessions(node_id);
+
+  -- Wave 6.3: Stateful session affinity mapping (logical session_id, agent_name) -> (node_id, native worker_session_id)
+  CREATE TABLE IF NOT EXISTS agent_sessions (
+    session_id TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    worker_session_id TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+    PRIMARY KEY (session_id, agent_name)
+  );
+  CREATE INDEX IF NOT EXISTS idx_agent_sessions_updated ON agent_sessions(session_id, updated_at DESC);
 `);
 
 // Phase 2: A2A Push Notification configs & OAuth 2.1 + PKCE tables
@@ -1208,6 +1219,60 @@ export function expireStaleApprovals(): number {
 
 export function getQueuedTasksByNodeId(nodeId: string): TaskRow[] {
   return db.prepare(`SELECT * FROM tasks WHERE node_id = ? AND status = 'queued' ORDER BY created_at ASC`).all(nodeId) as TaskRow[];
+}
+
+// --- Stateful Agent Session Affinity (Wave 6.3) ---
+
+export interface AgentSessionRow {
+  session_id: string;
+  agent_name: string;
+  node_id: string;
+  worker_session_id: string;
+  updated_at: string;
+}
+
+export function upsertAgentSession(
+  sessionId: string,
+  agentName: string,
+  nodeId: string,
+  workerSessionId?: string,
+): void {
+  const sid = sessionId.trim();
+  const name = agentName.trim();
+  const nid = nodeId.trim();
+  if (!sid || !name || !nid) return;
+  const cleanWorkerSid = typeof workerSessionId === 'string' ? workerSessionId.trim() : '';
+  const existing = getAgentSession(sid, name);
+  const nextWorkerSid = cleanWorkerSid
+    ? cleanWorkerSid
+    : existing && existing.node_id === nid
+      ? existing.worker_session_id
+      : '';
+  db.prepare(
+    `INSERT INTO agent_sessions (session_id, agent_name, node_id, worker_session_id, updated_at)
+     VALUES (?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(session_id, agent_name) DO UPDATE SET
+       node_id = excluded.node_id,
+       worker_session_id = excluded.worker_session_id,
+       updated_at = datetime('now')`
+  ).run(sid, name, nid, nextWorkerSid);
+}
+
+export function getAgentSession(sessionId: string, agentName: string): AgentSessionRow | undefined {
+  const sid = sessionId.trim();
+  const name = agentName.trim();
+  if (!sid || !name) return undefined;
+  return db.prepare(
+    `SELECT * FROM agent_sessions WHERE session_id = ? AND agent_name = ?`
+  ).get(sid, name) as AgentSessionRow | undefined;
+}
+
+export function getLatestAgentSession(sessionId: string): AgentSessionRow | undefined {
+  const sid = sessionId.trim();
+  if (!sid) return undefined;
+  return db.prepare(
+    `SELECT * FROM agent_sessions WHERE session_id = ? ORDER BY updated_at DESC, rowid DESC LIMIT 1`
+  ).get(sid) as AgentSessionRow | undefined;
 }
 
 export function cleanOldTasks(daysToKeep: number = 30): void {

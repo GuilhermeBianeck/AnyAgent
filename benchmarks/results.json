@@ -1,0 +1,57 @@
+{
+  "generatedAt": "2026-12-30T17:14:02.946Z",
+  "environment": {
+    "node": "v22.22.2",
+    "platform": "darwin/arm64",
+    "osRelease": "25.6.0",
+    "cpu": "Apple M5"
+  },
+  "suiteA_mcpPoisoningFirewall": {
+    "totalMalicious": 28,
+    "totalBenign": 18,
+    "tp": 28,
+    "fn": 0,
+    "fp": 0,
+    "tn": 18,
+    "recallPct": 100,
+    "precisionPct": 100,
+    "fprPct": 0,
+    "f1Pct": 100,
+    "latencyUs": {
+      "p50": 1.4,
+      "p99": 562.4
+    },
+    "missed": [],
+    "falsePositives": []
+  },
+  "suiteB_privacyVault": {
+    "totalSensitivePrompts": 21,
+    "totalSecrets": 23,
+    "leakedSecrets": 0,
+    "leakRatePct": 0,
+    "rehydratedExact": 21,
+    "rehydrationAccuracyPct": 100,
+    "totalBenign": 12,
+    "fp": 0,
+    "tn": 12,
+    "fprPct": 0,
+    "latencyUs": {
+      "p50": 5.7,
+      "p99": 436.4
+    },
+    "leakedCases": [],
+    "failedRehydration": [],
+    "falsePositives": []
+  },
+  "suiteC_workerLiteFootprint": {
+    "skipped": false,
+    "runs": 20,
+    "idleRssMb": 2.89,
+    "peakRssMb": 3.34,
+    "dispatchRoundTripMs": {
+      "p50": 1.86,
+      "p95": 3.24,
+      "p99": 4.69
+    }
+  }
+}

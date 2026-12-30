@@ -14,6 +14,7 @@
     "test": "npm --prefix sdk test && npm --prefix hub test && npm --prefix worker test && npm --prefix cli test",
     "test:python": "python3 -m unittest discover -s python-sdk/tests -v",
     "test:rust": "cargo test --manifest-path worker-lite/Cargo.toml",
+    "benchmark": "node --no-warnings=ExperimentalWarning benchmarks/run-benchmarks.mjs",
     "audit": "npm --prefix sdk audit --audit-level=low && npm --prefix hub audit --audit-level=low && npm --prefix worker audit --audit-level=low && npm --prefix cli audit --audit-level=low",
     "verify": "npm run build && npm run typecheck && npm run audit && npm test && npm run test:python",
     "verify:all": "npm run verify && npm run test:rust"

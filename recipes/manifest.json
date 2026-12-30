@@ -16,7 +16,7 @@
     },
     "claude-code": {
       "file": "claude-code.yaml",
-      "sha256": "e94d50e2b419f12cd188dcd03974f927073da4e3f86d57bf05dbcdd930228477",
+      "sha256": "5244c0b8e3db98efa968961e96134507b80023375ca1a9b899d9c80cd0c1c9b3",
       "driver": "exec",
       "description": "Claude Code coding agent (stream-json progress)",
       "capabilities": [
@@ -29,7 +29,7 @@
     },
     "codex": {
       "file": "codex.yaml",
-      "sha256": "3fc7b2a725bd6bb5eded1bb51cc28429361ce4905de29b4afb70e02550fe4ae3",
+      "sha256": "5250c9d01cc7fdbc3ac7f6883c382557edcfa59ffb95d6e1013249cffb1f6a32",
       "driver": "exec",
       "description": "OpenAI Codex CLI coding agent",
       "capabilities": [
@@ -74,6 +74,45 @@
         "research"
       ]
     },
+    "host-diagnostics": {
+      "file": "host-diagnostics.yaml",
+      "sha256": "3dcdef5fcd6c0cc05d2bebec34428183279106977ad4046920f47b7dc9bb7203",
+      "driver": "exec",
+      "description": "Read-only Docker container list, stats, and disk-usage diagnostics",
+      "capabilities": [
+        "docker",
+        "diagnostics",
+        "linux",
+        "ops",
+        "readonly"
+      ]
+    },
+    "llama-server": {
+      "file": "llama-server.yaml",
+      "sha256": "d5027a0da134eb8820a2fd80ad096335bc7cac642a893bd29654e4c57775b005",
+      "driver": "http",
+      "description": "Local llama.cpp llama-server inference (GGUF, OpenAI-compat SSE)",
+      "capabilities": [
+        "llm",
+        "local",
+        "gguf",
+        "llama-cpp",
+        "coding"
+      ]
+    },
+    "mlx-lm": {
+      "file": "mlx-lm.yaml",
+      "sha256": "088a5cc793bd6eaeeee3fced09b660f80f2eb0c9d257bdaba777d4e51203e5a0",
+      "driver": "http",
+      "description": "Local Apple Silicon MLX inference server (OpenAI-compat SSE)",
+      "capabilities": [
+        "llm",
+        "local",
+        "apple-silicon",
+        "mlx",
+        "coding"
+      ]
+    },
     "ollama": {
       "file": "ollama.yaml",
       "sha256": "4c160d6752ac608bc5b4916ba6be21fb23e2dbb1230e437cd0f80fcb0a56538f",
@@ -84,6 +123,19 @@
         "local",
         "summarize",
         "chat"
+      ]
+    },
+    "playwright-mcp": {
+      "file": "playwright-mcp.yaml",
+      "sha256": "f7486225f699ae17c2e41bc0fa2f38775b25e553cb9a8802a75dfdb7d2fb1899",
+      "driver": "mcp-proxy",
+      "description": "Federate headless Playwright browser automation MCP outbound over WSS",
+      "capabilities": [
+        "browser",
+        "playwright",
+        "e2e",
+        "web",
+        "screenshot"
       ]
     },
     "postgres-mcp": {

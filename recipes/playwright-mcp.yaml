@@ -1,0 +1,17 @@
+# Recipe: Headless Playwright MCP server (outbound stdio mcp-proxy)
+name: playwright-mcp
+driver: mcp-proxy
+description: Federate headless Playwright browser automation MCP outbound over WSS
+capabilities: [browser, playwright, e2e, web, screenshot]
+agents:
+  - name: playwright
+    driver: mcp-proxy
+    description: Headless Playwright MCP server (proxied outbound via AnyAgent)
+    capabilities: [browser, playwright, e2e, web, screenshot]
+    concurrency: 2
+    sandbox: standard
+    mcp:
+      command: npx
+      args: ["-y", "@playwright/mcp@latest", "--headless"]
+      prefix: playwright
+      capabilities: [browser, playwright, e2e, web, screenshot]

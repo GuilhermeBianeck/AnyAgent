@@ -1,0 +1,18 @@
+# Recipe: Apple Silicon MLX (`mlx_lm.server` OpenAI-compatible HTTP)
+name: mlx-lm
+driver: http
+description: Local Apple Silicon MLX inference server (OpenAI-compat SSE)
+capabilities: [llm, local, apple-silicon, mlx, coding]
+agents:
+  - name: mlx-lm
+    driver: http
+    description: Local Apple Silicon MLX LLM (private, zero-cloud)
+    capabilities: [llm, local, apple-silicon, mlx, coding]
+    concurrency: 2
+    resourceLock: gpu0
+    sandbox: none
+    http:
+      url: http://127.0.0.1:8080/v1/chat/completions
+      format: openai
+      model: mlx-community/Qwen2.5-Coder-32B-Instruct-4bit
+      timeoutMs: 300000

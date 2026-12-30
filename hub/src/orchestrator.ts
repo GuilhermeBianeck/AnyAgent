@@ -36,6 +36,7 @@ export interface OrchestratorMeta {
   project?: string;
   privacyMode?: PrivacyShieldMode;
   allowAgent?: (agent: AgentRow) => boolean;
+  onProgress?: (message: string) => void;
 }
 
 export interface OrchestratorExecOptions {
@@ -246,12 +247,17 @@ export async function runCouncil(params: {
   }
 
   // Fan out to all selected models in parallel (optionally in isolated Git worktrees + verifyCmd + basePatch)
+  params.meta.onProgress?.(`Council started across ${targets.length} agent(s): ${targets.map(a => agentLabel(a).fq).join(', ')}`);
   const responses = await Promise.all(
-    targets.map(agent => dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
-      worktree: params.worktree,
-      verifyCmd: params.verifyCmd,
-      basePatch: params.basePatch,
-    })),
+    targets.map(async (agent) => {
+      const r = await dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
+        worktree: params.worktree,
+        verifyCmd: params.verifyCmd,
+        basePatch: params.basePatch,
+      });
+      params.meta.onProgress?.(`Council member ${r.agent} ${r.status} (${r.durationMs}ms)`);
+      return r;
+    }),
   );
 
   let synthesis: CouncilMemberResult | undefined;
@@ -261,6 +267,7 @@ export async function runCouncil(params: {
       ? findAgentByCapability(params.prompt, params.meta.allowAgent, routingOpts).agent
       : resolveAgentSpec(params.judge.trim(), params.meta.allowAgent, routingOpts);
     if (judgeAgent) {
+      params.meta.onProgress?.(`Council judge started: ${agentLabel(judgeAgent).fq}`);
       const formatted = successful
         .map((r, i) => `### Candidate ${i + 1}: ${r.agent} (${r.durationMs}ms)\n${r.output}`)
         .join('\n\n---\n\n');
@@ -423,11 +430,13 @@ export async function runPipeline(params: {
       break;
     }
 
+    params.meta.onProgress?.(`Pipeline step ${i + 1}/${params.steps.length} started: ${stepName} (${agentLabel(agent).fq})`);
     const res = await dispatchOne(agent, promptToSend, params.meta, spec.timeoutMs ?? defaultTimeout, stepCwd, {
       worktree: spec.worktree ?? params.worktree,
       verifyCmd: spec.verifyCmd ?? params.verifyCmd,
       basePatch: spec.basePatch ?? params.basePatch,
     });
+    params.meta.onProgress?.(`Pipeline step ${i + 1}/${params.steps.length} ${res.status}: ${res.agent} (${res.durationMs}ms)`);
     stepResults.push({
       step: i + 1,
       name: stepName,
@@ -535,6 +544,8 @@ export async function runFallbackChain(params: {
   let winnerDiff: string | undefined;
 
   for (const agent of candidates) {
+    const lbl = agentLabel(agent);
+    params.meta.onProgress?.(`Failover attempting ${lbl.fq}`);
     const res = await dispatchOne(agent, fullPrompt, params.meta, timeoutMs, params.cwd, {
       worktree: params.worktree,
       verifyCmd: params.verifyCmd,
@@ -542,16 +553,19 @@ export async function runFallbackChain(params: {
     });
     const hitRateLimit = res.status === 'complete' && RATE_LIMIT_RE.test(res.output) && res.output.length < 400;
     if (hitRateLimit) {
+      params.meta.onProgress?.(`Failover ${lbl.fq} rate-limited — trying next candidate`);
       attempts.push({ ...res, status: 'rate_limited', error: 'Detected rate limit / quota error in response' });
       continue;
     }
     attempts.push(res);
     if (res.status === 'complete') {
+      params.meta.onProgress?.(`Failover won by ${res.agent} (${res.durationMs}ms)`);
       winner = res.agent;
       output = res.output;
       winnerDiff = res.worktreeDiff;
       break;
     }
+    params.meta.onProgress?.(`Failover ${res.agent} ${res.status} — trying next candidate`);
   }
 
   const status: FallbackResult['status'] = winner ? 'complete' : 'failed';
